@@ -1,0 +1,4 @@
+module CVoxFlowSharedSHM {
+    header "voxflow_ios_shm.h"
+    export *
+}

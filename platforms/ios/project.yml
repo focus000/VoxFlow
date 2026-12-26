@@ -1,0 +1,102 @@
+name: VoxFlowIOS
+options:
+  bundleIdPrefix: com.voxflow
+  deploymentTarget:
+    iOS: "18.0"
+  xcodeVersion: "16.2"
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    IPHONEOS_DEPLOYMENT_TARGET: "18.0"
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    SWIFT_UPCOMING_FEATURE_NONISOLATED_NONSENDING_BY_DEFAULT: YES
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    HEADER_SEARCH_PATHS:
+      - $(inherited)
+      - $(PROJECT_DIR)/../../include
+      - $(PROJECT_DIR)/Sources/VoxFlowSharedIPC/include
+    SWIFT_INCLUDE_PATHS:
+      - $(inherited)
+      - $(PROJECT_DIR)/../../include
+      - $(PROJECT_DIR)/Sources/VoxFlowSharedIPC/include
+
+targets:
+  VoxFlowSharedIPC:
+    type: framework
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: Sources/VoxFlowSharedIPC
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.voxflow.ios.sharedipc
+        APPLICATION_EXTENSION_API_ONLY: YES
+        DEFINES_MODULE: YES
+
+  VoxFlowKeyboardExtension:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "18.0"
+    info:
+      path: Config/VoxFlowKeyboardExtension-Info.plist
+    entitlements:
+      path: Config/VoxFlowKeyboardExtension.entitlements
+    sources:
+      - path: Sources/VoxFlowKeyboardExtension
+    dependencies:
+      - target: VoxFlowSharedIPC
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.voxflow.ios.keyboard
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+        LD_RUNPATH_SEARCH_PATHS:
+          - $(inherited)
+          - "@executable_path/Frameworks"
+          - "@executable_path/../../Frameworks"
+
+  VoxFlowLiveActivityWidget:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "18.0"
+    info:
+      path: Config/VoxFlowLiveActivityWidget-Info.plist
+    entitlements:
+      path: Config/VoxFlowLiveActivityWidget.entitlements
+    sources:
+      - path: Sources/VoxFlowLiveActivityWidget
+    dependencies:
+      - target: VoxFlowSharedIPC
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.voxflow.ios.liveactivity
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+
+  VoxFlowApp:
+    type: application
+    platform: iOS
+    deploymentTarget: "18.0"
+    info:
+      path: Config/VoxFlowApp-Info.plist
+    entitlements:
+      path: Config/VoxFlowApp.entitlements
+    sources:
+      - path: Sources/VoxFlowApp
+    dependencies:
+      - target: VoxFlowSharedIPC
+      - target: VoxFlowKeyboardExtension
+        embed: true
+      - target: VoxFlowLiveActivityWidget
+        embed: true
+      - sdk: libvoxflow_ffi.a
+        root: $(PROJECT_DIR)/build/rust-ffi
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.voxflow.ios
+        SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+        LIBRARY_SEARCH_PATHS:
+          - $(inherited)
+          - $(PROJECT_DIR)/build/rust-ffi
