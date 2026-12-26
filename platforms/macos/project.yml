@@ -1,0 +1,97 @@
+name: VoxFlowMac
+options:
+  bundleIdPrefix: com.voxflow
+  deploymentTarget:
+    macOS: "15.0"
+  xcodeVersion: "16.3"
+  minimumXcodeGenVersion: "2.40.0"
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MACOSX_DEPLOYMENT_TARGET: "15.0"
+    ARCHS: "$(ARCHS_STANDARD)"
+    ENABLE_HARDENED_RUNTIME: YES
+    HEADER_SEARCH_PATHS:
+      - "$(inherited)"
+      - "$(PROJECT_DIR)/../../include"
+    SWIFT_INCLUDE_PATHS:
+      - "$(inherited)"
+      - "$(PROJECT_DIR)/../../include"
+    LIBRARY_SEARCH_PATHS:
+      - "$(inherited)"
+      - "$(PROJECT_DIR)/build/universal"
+      - "$(PROJECT_DIR)/../../target/release"
+
+targets:
+  CoreMLANEBridge:
+    type: framework
+    platform: macOS
+    sources:
+      - path: Sources/CoreMLANEBridge
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.voxflow.macos.CoreMLANEBridge
+        DEFINES_MODULE: YES
+    dependencies:
+      - sdk: CoreML.framework
+      - sdk: CoreVideo.framework
+      - sdk: IOSurface.framework
+      - sdk: Accelerate.framework
+
+  RustCoreBridge:
+    type: framework
+    platform: macOS
+    sources:
+      - path: Sources/RustCoreBridge
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.voxflow.macos.RustCoreBridge
+        DEFINES_MODULE: YES
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lvoxflow_ffi"
+    dependencies:
+      - target: CoreMLANEBridge
+
+  VoxFlow:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources/VoxFlowMac
+    info:
+      path: Resources/Info.plist
+    entitlements:
+      path: Resources/VoxFlow.entitlements
+    settings:
+      base:
+        PRODUCT_NAME: VoxFlow
+        PRODUCT_BUNDLE_IDENTIFIER: com.voxflow.inputmethod.macos
+        SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+        INSTALL_PATH: "$(HOME)/Library/Input Methods"
+        SKIP_INSTALL: NO
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lvoxflow_ffi"
+    dependencies:
+      - target: CoreMLANEBridge
+      - target: RustCoreBridge
+      - sdk: AppKit.framework
+      - sdk: SwiftUI.framework
+      - sdk: InputMethodKit.framework
+      - sdk: AVFoundation.framework
+      - sdk: CoreAudio.framework
+      - sdk: AudioToolbox.framework
+      - sdk: IOKit.framework
+      - sdk: ApplicationServices.framework
+      - sdk: Carbon.framework
+
+  VoxFlowMacTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests/VoxFlowMacTests
+    dependencies:
+      - target: CoreMLANEBridge
+      - target: RustCoreBridge
+      - target: VoxFlow

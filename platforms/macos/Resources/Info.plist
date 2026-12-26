@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>VoxFlow</string>
+    <key>CFBundleExecutable</key>
+    <string>VoxFlow</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.voxflow.inputmethod.macos</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>VoxFlow</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>InputMethodConnectionName</key>
+    <string>com.voxflow.inputmethod.macos_Connection</string>
+    <key>InputMethodServerControllerClass</key>
+    <string>VoxFlowIMKController</string>
+    <key>InputMethodServerDelegateClass</key>
+    <string>VoxFlowIMKController</string>
+    <key>LSBackgroundOnly</key>
+    <false/>
+    <key>LSMinimumSystemVersion</key>
+    <string>15.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>VoxFlow inspects the active editor context locally to format code, terminal commands, chat, and prose accurately.</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>VoxFlow captures microphone audio locally on your Mac for instant on-device voice input. Audio never leaves this device.</string>
+    <key>NSSupportsAutomaticTermination</key>
+    <false/>
+    <key>NSSupportsSuddenTermination</key>
+    <false/>
+    <key>TISInputSourceID</key>
+    <string>com.voxflow.inputmethod.macos</string>
+    <key>TISIntendedLanguage</key>
+    <string>mul</string>
+    <key>tsInputMethodCharacterRepertoireKey</key>
+    <array>
+        <string>Latn</string>
+        <string>Hans</string>
+        <string>Hant</string>
+    </array>
+    <key>tsInputMethodIconFileKey</key>
+    <string>VoxFlowInputIcon.pdf</string>
+</dict>
+</plist>
