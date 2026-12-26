@@ -36,22 +36,37 @@ impl RawTranscript {
 }
 
 /// Provenance of a personal dictionary term.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum LexiconSource {
+    #[default]
     ManualUser,
     ImplicitAutoLearned,
     ActiveScreenEphemeral,
+}
+
+fn default_lexicon_boost_score() -> f32 {
+    2.0
+}
+
+fn default_lexicon_observation_count() -> u32 {
+    1
 }
 
 /// Personal dictionary entry used for `sherpa-ncnn` Aho-Corasick hotword biasing and Tier-1 phonetic snap.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LexiconEntry {
     pub canonical: String,
+    #[serde(default)]
     pub aliases: Vec<String>,
+    #[serde(default)]
     pub phonetic_keys: Vec<String>,
+    #[serde(default)]
     pub pinyin_key: Option<String>,
+    #[serde(default = "default_lexicon_boost_score")]
     pub boost_score: f32,
+    #[serde(default = "default_lexicon_observation_count")]
     pub observation_count: u32,
+    #[serde(default)]
     pub source: LexiconSource,
 }
 

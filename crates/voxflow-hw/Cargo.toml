@@ -7,4 +7,5 @@ rust-version.workspace = true
 description = "Silent zero-config hardware auto-profiler for VoxFlow."
 
 [dependencies]
+voxflow-ncnn-sys.workspace = true
 voxflow-types.workspace = true

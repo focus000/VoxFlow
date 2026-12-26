@@ -138,4 +138,28 @@ mod tests {
             assert!(!case.expected_exact.is_empty(), "{} empty expected_exact", case.id);
         }
     }
+
+    #[test]
+    fn lexicon_entry_deserializes_minimal_ffi_payload_with_defaults() {
+        let json = r#"[
+            {"canonical":"VoxFlow","aliases":["vox flow"],"boost_score":3.0,"observation_count":2},
+            {"canonical":"CoreML"}
+        ]"#;
+        let entries: Vec<LexiconEntry> =
+            serde_json::from_str(json).expect("minimal FFI LexiconEntry JSON must parse");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].canonical, "VoxFlow");
+        assert_eq!(entries[0].aliases, vec!["vox flow".to_owned()]);
+        assert!(entries[0].phonetic_keys.is_empty());
+        assert_eq!(entries[0].pinyin_key, None);
+        assert!((entries[0].boost_score - 3.0).abs() < 1e-6);
+        assert_eq!(entries[0].observation_count, 2);
+        assert_eq!(entries[0].source, LexiconSource::ManualUser);
+
+        assert_eq!(entries[1].canonical, "CoreML");
+        assert!(entries[1].aliases.is_empty());
+        assert!((entries[1].boost_score - 2.0).abs() < 1e-6);
+        assert_eq!(entries[1].observation_count, 1);
+        assert_eq!(entries[1].source, LexiconSource::ManualUser);
+    }
 }

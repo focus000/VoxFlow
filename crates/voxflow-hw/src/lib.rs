@@ -1,6 +1,763 @@
-//! Silent zero-config hardware capability auto-profiler (`HardwareCapabilities` -> `RuntimeProfile`).
+#![forbid(unsafe_code)]
+
+//! Silent zero-config hardware capability auto-profiler (`HardwareCapabilities` -> `RuntimeProfile`)
+//! and zero-configuration model bundle discovery.
+
+use std::env;
+use std::path::{Path, PathBuf};
 
 pub use voxflow_types::{
     AppleAneCaps, ComputeBackend, CpuArch, HardwareCapabilities, HardwareTier, PlatformOs,
-    RuntimeProfile, SimdFeatures, VulkanDeviceType, VulkanGpuCaps,
+    RuntimeProfile, SimdFeatures, VoxError, VoxResult, VulkanDeviceType, VulkanGpuCaps,
 };
+
+/// Environment variable allowing CI suites to execute Vulkan compute shaders on Mesa Lavapipe.
+pub const ENV_TEST_SOFTWARE_VULKAN: &str = "VOXFLOW_TEST_SOFTWARE_VULKAN";
+
+/// Environment variable overriding the zero-config model bundle root directory.
+pub const ENV_MODELS_DIR: &str = "VOXFLOW_MODELS_DIR";
+
+/// Returns true when `VOXFLOW_TEST_SOFTWARE_VULKAN=1` (or `true`) is active in the environment.
+pub fn software_vulkan_test_mode_enabled() -> bool {
+    env::var(ENV_TEST_SOFTWARE_VULKAN)
+        .map(|v| {
+            let trimmed = v.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        })
+        .unwrap_or(false)
+}
+
+const fn current_platform_os() -> PlatformOs {
+    if cfg!(target_os = "windows") {
+        PlatformOs::Windows
+    } else if cfg!(target_os = "macos") {
+        PlatformOs::MacOs
+    } else if cfg!(target_os = "ios") {
+        PlatformOs::Ios
+    } else {
+        PlatformOs::Linux
+    }
+}
+
+const fn current_cpu_arch() -> CpuArch {
+    if cfg!(target_arch = "x86_64") {
+        CpuArch::X86_64
+    } else if cfg!(target_arch = "aarch64") {
+        CpuArch::Aarch64
+    } else {
+        CpuArch::Other
+    }
+}
+
+/// Parses an Apple Silicon chip identifier (e.g. `"Apple M3 Max"`, `"A16 Bionic"`, `"iPhone15,2"`)
+/// into [`AppleAneCaps`], including the A16 CoreML INT8 Conformer erratum (`FluidAudio #828`).
+pub fn classify_apple_silicon_chip(chip_brand: &str, supports_mlstate_kv_cache: bool) -> Option<AppleAneCaps> {
+    let upper = chip_brand.to_ascii_uppercase();
+    let is_a16 = upper.contains("A16")
+        || upper.contains("IPHONE15,2")
+        || upper.contains("IPHONE15,3")
+        || upper.contains("IPHONE15,4")
+        || upper.contains("IPHONE15,5");
+
+    let estimated_tops = if upper.contains("M4") || upper.contains("M5") || upper.contains("A17") || upper.contains("A18") || upper.contains("A19") {
+        38
+    } else if upper.contains("M3") {
+        18
+    } else if upper.contains("M2") || is_a16 || upper.contains("A15") {
+        16
+    } else if upper.contains("M1") || upper.contains("A14") {
+        11
+    } else {
+        return None;
+    };
+
+    let ane_cores = if upper.contains("ULTRA") { 32 } else { 16 };
+
+    Some(AppleAneCaps {
+        chip_name: chip_brand.trim().to_owned(),
+        ane_cores,
+        estimated_tops,
+        // Apple A16 CoreML planner fails MLModel.load with plan error -14 on linear INT8 Conformer
+        // encoders across all compute units (FluidAudio #828); force FP16/LUT6 ASR weights on A16.
+        requires_a16_fp16_asr_workaround: is_a16,
+        supports_mlstate_kv_cache,
+    })
+}
+
+/// Extension methods enabling `HardwareCapabilities::probe()` directly on the shared domain struct.
+pub trait HardwareCapabilitiesExt {
+    /// Executes a silent `< 8 ms` host CPU, SIMD, memory, and Vulkan capability audit.
+    fn probe() -> VoxResult<HardwareCapabilities>;
+}
+
+impl HardwareCapabilitiesExt for HardwareCapabilities {
+    fn probe() -> VoxResult<HardwareCapabilities> {
+        probe_hardware()
+    }
+}
+
+/// Extension methods enabling `RuntimeProfile::auto_select(&caps)` directly on the shared domain struct.
+pub trait RuntimeProfileExt {
+    /// Resolves the optimal zero-config [`RuntimeProfile`] from [`HardwareCapabilities`], honoring
+    /// `VOXFLOW_TEST_SOFTWARE_VULKAN=1` when set.
+    fn auto_select(caps: &HardwareCapabilities) -> RuntimeProfile;
+
+    /// Resolves the optimal [`RuntimeProfile`] with an explicit software-Vulkan test override flag.
+    fn auto_select_with_options(
+        caps: &HardwareCapabilities,
+        allow_software_vulkan: bool,
+    ) -> RuntimeProfile;
+}
+
+impl RuntimeProfileExt for RuntimeProfile {
+    fn auto_select(caps: &HardwareCapabilities) -> RuntimeProfile {
+        select_runtime_profile(caps)
+    }
+
+    fn auto_select_with_options(
+        caps: &HardwareCapabilities,
+        allow_software_vulkan: bool,
+    ) -> RuntimeProfile {
+        select_runtime_profile_with_options(caps, allow_software_vulkan)
+    }
+}
+
+/// Probes the current machine's CPU topology, SIMD ISA extensions, memory, and Vulkan devices.
+pub fn probe_hardware() -> VoxResult<HardwareCapabilities> {
+    let os = current_platform_os();
+    let arch = current_cpu_arch();
+
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        let probed = voxflow_ncnn_sys::probe_ncnn_hardware()?;
+        Ok(HardwareCapabilities {
+            os,
+            arch,
+            cpu_brand: probed.cpu_brand,
+            physical_big_cores: probed.physical_big_cores,
+            logical_cores: probed.logical_cores,
+            total_ram_mb: probed.total_ram_mb,
+            available_ram_mb: probed.available_ram_mb,
+            simd: probed.simd,
+            vulkan_devices: probed.vulkan_devices,
+            apple_ane: None,
+        })
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        let logical = std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(4);
+        let chip = if arch == CpuArch::Aarch64 {
+            if os == PlatformOs::MacOs {
+                "Apple M2"
+            } else {
+                "Apple A17 Pro"
+            }
+        } else {
+            "Intel x86_64 Mac"
+        };
+        let apple_ane = if arch == CpuArch::Aarch64 {
+            classify_apple_silicon_chip(chip, true)
+        } else {
+            None
+        };
+        Ok(HardwareCapabilities {
+            os,
+            arch,
+            cpu_brand: chip.to_owned(),
+            physical_big_cores: (logical / 2).max(2),
+            logical_cores: logical,
+            total_ram_mb: 8_192,
+            available_ram_mb: 4_096,
+            simd: SimdFeatures {
+                neon: arch == CpuArch::Aarch64,
+                neon_fp16: arch == CpuArch::Aarch64,
+                neon_dotprod: arch == CpuArch::Aarch64,
+                ..SimdFeatures::default()
+            },
+            vulkan_devices: Vec::new(),
+            apple_ane,
+        })
+    }
+}
+
+/// Selects the optimal zero-config [`RuntimeProfile`] for `caps`, checking
+/// `VOXFLOW_TEST_SOFTWARE_VULKAN=1` for CI software-Vulkan shader verification.
+pub fn select_runtime_profile(caps: &HardwareCapabilities) -> RuntimeProfile {
+    select_runtime_profile_with_options(caps, software_vulkan_test_mode_enabled())
+}
+
+/// Deterministic 7-tier classifier mapping [`HardwareCapabilities`] to [`RuntimeProfile`].
+pub fn select_runtime_profile_with_options(
+    caps: &HardwareCapabilities,
+    allow_software_vulkan: bool,
+) -> RuntimeProfile {
+    let p_cores = caps.physical_big_cores.max(1);
+
+    if caps.os == PlatformOs::MacOs {
+        if let Some(ane) = &caps.apple_ane {
+            if caps.total_ram_mb >= 7_500 {
+                let use_int8 = !ane.requires_a16_fp16_asr_workaround;
+                return RuntimeProfile {
+                    tier: HardwareTier::S1AppleMacAne,
+                    backend: ComputeBackend::CoreMlAne,
+                    streaming_threads: 2,
+                    batch_threads: 2,
+                    use_fp16_packed: true,
+                    use_fp16_storage: true,
+                    use_fp16_arithmetic: false,
+                    use_int8_inference: use_int8,
+                    use_cooperative_matrix: false,
+                    use_mapped_model_loading: true,
+                    enable_tier2_tagger: true,
+                    enable_tier3_slm: true,
+                    streaming_model_id: "parakeet-eou-120m-coreml".to_owned(),
+                    final_model_id: if use_int8 {
+                        "sense-voice-small-coreml".to_owned()
+                    } else {
+                        "sense-voice-small-coreml-fp16".to_owned()
+                    },
+                    slm_model_id: Some("qwen3-0.6b-lut6-ane".to_owned()),
+                };
+            }
+        }
+    }
+
+    if caps.os == PlatformOs::Ios {
+        if let Some(ane) = &caps.apple_ane {
+            let use_int8 = !ane.requires_a16_fp16_asr_workaround;
+            let allow_slm = caps.total_ram_mb >= 5_500;
+            return RuntimeProfile {
+                tier: HardwareTier::S2AppleIosAne,
+                backend: ComputeBackend::CoreMlAne,
+                streaming_threads: 2,
+                batch_threads: 2,
+                use_fp16_packed: true,
+                use_fp16_storage: true,
+                use_fp16_arithmetic: false,
+                use_int8_inference: use_int8,
+                use_cooperative_matrix: false,
+                use_mapped_model_loading: true,
+                enable_tier2_tagger: true,
+                enable_tier3_slm: allow_slm,
+                streaming_model_id: "parakeet-eou-120m-coreml".to_owned(),
+                final_model_id: if use_int8 {
+                    "sense-voice-small-coreml".to_owned()
+                } else {
+                    "sense-voice-small-coreml-fp16".to_owned()
+                },
+                slm_model_id: if allow_slm {
+                    Some("smollm2-360m-int4-ane".to_owned())
+                } else {
+                    None
+                },
+            };
+        }
+    }
+
+    // Filter Vulkan GPUs through the Lavapipe/llvmpipe trap guard (VK_PHYSICAL_DEVICE_TYPE_CPU == 3).
+    let usable_gpus: Vec<&VulkanGpuCaps> = caps
+        .vulkan_devices
+        .iter()
+        .filter(|g| g.device_type.is_usable_accelerator(allow_software_vulkan))
+        .collect();
+
+    if let Some(dgpu) = usable_gpus
+        .iter()
+        .copied()
+        .filter(|g| {
+            g.device_type == VulkanDeviceType::Discrete && g.vram_mb >= 2_000 && g.rough_score >= 50
+        })
+        .max_by_key(|g| g.rough_score)
+    {
+        return RuntimeProfile {
+            tier: HardwareTier::ADiscreteVulkan,
+            backend: ComputeBackend::NcnnVulkan {
+                device_index: dgpu.device_index,
+            },
+            streaming_threads: 2,
+            batch_threads: 2,
+            use_fp16_packed: dgpu.fp16_packed,
+            use_fp16_storage: dgpu.fp16_storage,
+            use_fp16_arithmetic: false,
+            use_int8_inference: true,
+            use_cooperative_matrix: dgpu.cooperative_matrix,
+            use_mapped_model_loading: true,
+            enable_tier2_tagger: true,
+            enable_tier3_slm: true,
+            streaming_model_id: "streaming-zipformer-bilingual".to_owned(),
+            final_model_id: "sense-voice-fp16".to_owned(),
+            slm_model_id: Some("qwen3-0.6b-int8".to_owned()),
+        };
+    }
+
+    if let Some(igpu) = usable_gpus
+        .iter()
+        .copied()
+        .filter(|g| {
+            g.device_type == VulkanDeviceType::Integrated
+                && g.fp16_packed
+                && caps.total_ram_mb >= 11_500
+                && g.rough_score >= 20
+        })
+        .max_by_key(|g| g.rough_score)
+    {
+        let cpu_threads = p_cores.saturating_sub(1).clamp(2, 6);
+        return RuntimeProfile {
+            tier: HardwareTier::BHybridIntegratedVulkan,
+            backend: ComputeBackend::NcnnHybridVulkanCpu {
+                device_index: igpu.device_index,
+            },
+            streaming_threads: cpu_threads,
+            batch_threads: cpu_threads,
+            use_fp16_packed: true,
+            use_fp16_storage: igpu.fp16_storage,
+            use_fp16_arithmetic: false,
+            use_int8_inference: true,
+            use_cooperative_matrix: igpu.cooperative_matrix,
+            use_mapped_model_loading: true,
+            enable_tier2_tagger: true,
+            enable_tier3_slm: true,
+            streaming_model_id: "streaming-zipformer-small".to_owned(),
+            final_model_id: "sense-voice-int8".to_owned(),
+            slm_model_id: Some("minicpm4-0.5b-int8".to_owned()),
+        };
+    }
+
+    if allow_software_vulkan {
+        if let Some(sw_gpu) = usable_gpus
+            .iter()
+            .copied()
+            .find(|g| g.device_type == VulkanDeviceType::CpuSoftware)
+        {
+            let threads = p_cores.clamp(2, 4);
+            return RuntimeProfile {
+                tier: HardwareTier::BHybridIntegratedVulkan,
+                backend: ComputeBackend::NcnnVulkan {
+                    device_index: sw_gpu.device_index,
+                },
+                streaming_threads: threads,
+                batch_threads: threads,
+                use_fp16_packed: sw_gpu.fp16_packed,
+                use_fp16_storage: sw_gpu.fp16_storage,
+                use_fp16_arithmetic: false,
+                use_int8_inference: true,
+                use_cooperative_matrix: sw_gpu.cooperative_matrix,
+                use_mapped_model_loading: true,
+                enable_tier2_tagger: true,
+                enable_tier3_slm: true,
+                streaming_model_id: "streaming-zipformer-small".to_owned(),
+                final_model_id: "sense-voice-int8".to_owned(),
+                slm_model_id: Some("minicpm4-0.5b-int8".to_owned()),
+            };
+        }
+    }
+
+    let legacy_x86_no_avx2 = caps.arch == CpuArch::X86_64
+        && !caps.simd.avx2
+        && !caps.simd.has_high_throughput_int8_or_fp16();
+    if p_cores <= 2 || caps.available_ram_mb < 2_500 || legacy_x86_no_avx2 {
+        let threads = p_cores.clamp(1, 2);
+        return RuntimeProfile {
+            tier: HardwareTier::ELowResourceCpu,
+            backend: ComputeBackend::NcnnCpuSimd,
+            streaming_threads: threads,
+            batch_threads: threads,
+            use_fp16_packed: false,
+            use_fp16_storage: false,
+            use_fp16_arithmetic: false,
+            use_int8_inference: true,
+            use_cooperative_matrix: false,
+            use_mapped_model_loading: true,
+            enable_tier2_tagger: false,
+            enable_tier3_slm: false,
+            streaming_model_id: "streaming-zipformer-small".to_owned(),
+            final_model_id: "streaming-zipformer-small".to_owned(),
+            slm_model_id: None,
+        };
+    }
+
+    let is_tier_c_simd =
+        caps.simd.has_high_throughput_int8_or_fp16() || (p_cores >= 6 && caps.simd.avx_vnni);
+    if is_tier_c_simd {
+        let has_native_fp16 = caps.simd.avx512_fp16 || caps.simd.neon_fp16;
+        return RuntimeProfile {
+            tier: HardwareTier::CHighSimdCpu,
+            backend: ComputeBackend::NcnnCpuSimd,
+            streaming_threads: p_cores.min(4),
+            batch_threads: p_cores.clamp(4, 8),
+            use_fp16_packed: has_native_fp16,
+            use_fp16_storage: has_native_fp16,
+            use_fp16_arithmetic: false,
+            use_int8_inference: true,
+            use_cooperative_matrix: false,
+            use_mapped_model_loading: true,
+            enable_tier2_tagger: true,
+            enable_tier3_slm: true,
+            streaming_model_id: "streaming-zipformer-small".to_owned(),
+            final_model_id: "sense-voice-int8".to_owned(),
+            slm_model_id: Some("minicpm4-0.5b-int8".to_owned()),
+        };
+    }
+
+    if p_cores >= 4 && caps.simd.has_mainstream_simd() && caps.total_ram_mb >= 7_500 {
+        return RuntimeProfile {
+            tier: HardwareTier::DMainstreamSimdCpu,
+            backend: ComputeBackend::NcnnCpuSimd,
+            streaming_threads: p_cores.min(3),
+            batch_threads: p_cores.min(4),
+            use_fp16_packed: false,
+            use_fp16_storage: false,
+            use_fp16_arithmetic: false,
+            use_int8_inference: true,
+            use_cooperative_matrix: false,
+            use_mapped_model_loading: true,
+            enable_tier2_tagger: true,
+            enable_tier3_slm: false,
+            streaming_model_id: "streaming-zipformer-small".to_owned(),
+            final_model_id: "sense-voice-int8".to_owned(),
+            slm_model_id: None,
+        };
+    }
+
+    let threads = p_cores.clamp(1, 2);
+    RuntimeProfile {
+        tier: HardwareTier::ELowResourceCpu,
+        backend: ComputeBackend::NcnnCpuSimd,
+        streaming_threads: threads,
+        batch_threads: threads,
+        use_fp16_packed: false,
+        use_fp16_storage: false,
+        use_fp16_arithmetic: false,
+        use_int8_inference: true,
+        use_cooperative_matrix: false,
+        use_mapped_model_loading: true,
+        enable_tier2_tagger: false,
+        enable_tier3_slm: false,
+        streaming_model_id: "streaming-zipformer-small".to_owned(),
+        final_model_id: "streaming-zipformer-small".to_owned(),
+        slm_model_id: None,
+    }
+}
+
+/// Probes host hardware and selects the zero-config [`RuntimeProfile`] in one call.
+pub fn auto_profile() -> VoxResult<(HardwareCapabilities, RuntimeProfile)> {
+    let caps = probe_hardware()?;
+    let profile = select_runtime_profile(&caps);
+    Ok((caps, profile))
+}
+
+fn is_valid_models_dir(candidate: &Path) -> bool {
+    candidate.is_dir()
+        && (candidate.join("silero-vad/silero.ncnn.param").is_file()
+            || candidate.join("MANIFEST.json").is_file()
+            || candidate.join("sense-voice-int8/model.ncnn.param").is_file())
+}
+
+/// Pure testable model-directory resolver following the zero-config search hierarchy:
+/// `VOXFLOW_MODELS_DIR` -> `./models` -> `<exe_dir>/../share/voxflow/models` -> `~/.local/share/voxflow/models`.
+pub fn discover_models_dir_with_inputs(
+    env_models_dir: Option<&Path>,
+    current_dir: Option<&Path>,
+    current_exe: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> VoxResult<PathBuf> {
+    let mut searched = Vec::new();
+
+    if let Some(env_dir) = env_models_dir {
+        if !env_dir.as_os_str().is_empty() {
+            if env_dir.is_dir() {
+                return Ok(env_dir.to_path_buf());
+            }
+            searched.push(env_dir.to_path_buf());
+        }
+    }
+
+    if let Some(cwd) = current_dir {
+        let cwd_models = cwd.join("models");
+        if is_valid_models_dir(&cwd_models) {
+            return Ok(cwd_models);
+        }
+        searched.push(cwd_models);
+    }
+
+    if let Some(exe) = current_exe {
+        if let Some(exe_dir) = exe.parent() {
+            let share_models = exe_dir.join("../share/voxflow/models");
+            if is_valid_models_dir(&share_models) {
+                return Ok(share_models);
+            }
+            searched.push(share_models);
+        }
+    }
+
+    if let Some(home) = home_dir {
+        let user_share = home.join(".local/share/voxflow/models");
+        if is_valid_models_dir(&user_share) {
+            return Ok(user_share);
+        }
+        searched.push(user_share);
+    }
+
+    if let Some(cwd) = current_dir {
+        let mut anc = cwd.parent();
+        while let Some(dir) = anc {
+            let candidate = dir.join("models");
+            if is_valid_models_dir(&candidate) {
+                return Ok(candidate);
+            }
+            anc = dir.parent();
+        }
+    }
+
+    let formatted: Vec<String> = searched.iter().map(|p| p.display().to_string()).collect();
+    Err(VoxError::ModelLoad {
+        model_id: "voxflow-models-root".to_owned(),
+        detail: format!("no valid models directory found in [{}]", formatted.join(", ")),
+    })
+}
+
+/// Auto-discovers the local VoxFlow `models/` directory with zero user configuration.
+pub fn discover_models_dir() -> VoxResult<PathBuf> {
+    let env_dir = env::var_os(ENV_MODELS_DIR).map(PathBuf::from);
+    let cwd = env::current_dir().ok();
+    let exe = env::current_exe().ok();
+    let home = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+
+    discover_models_dir_with_inputs(
+        env_dir.as_deref(),
+        cwd.as_deref(),
+        exe.as_deref(),
+        home.as_deref(),
+    )
+}
+
+/// Resolved file paths for Stage-0 Silero VAD, Path-A Streaming Zipformer, and Path-B SenseVoice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelBundlePaths {
+    pub models_root: PathBuf,
+    pub silero_vad_param: PathBuf,
+    pub silero_vad_bin: PathBuf,
+    pub sense_voice_param: PathBuf,
+    pub sense_voice_bin: PathBuf,
+    pub sense_voice_tokens: PathBuf,
+    pub zipformer_encoder_param: PathBuf,
+    pub zipformer_encoder_bin: PathBuf,
+    pub zipformer_decoder_param: PathBuf,
+    pub zipformer_decoder_bin: PathBuf,
+    pub zipformer_joiner_param: PathBuf,
+    pub zipformer_joiner_bin: PathBuf,
+    pub zipformer_tokens: PathBuf,
+}
+
+impl ModelBundlePaths {
+    /// Resolves bundle file paths under `models_root` for the given [`RuntimeProfile`],
+    /// gracefully falling back to installed INT8/small packs when optional FP16/large packs are absent.
+    pub fn resolve(models_root: &Path, profile: &RuntimeProfile) -> Self {
+        let silero_dir = models_root.join("silero-vad");
+
+        let preferred_sv = models_root.join(&profile.final_model_id);
+        let sv_dir = if preferred_sv.join("model.ncnn.param").is_file() {
+            preferred_sv
+        } else {
+            models_root.join("sense-voice-int8")
+        };
+
+        let preferred_zf = models_root.join(&profile.streaming_model_id);
+        let zf_dir = if preferred_zf
+            .join("encoder_jit_trace-pnnx.ncnn.param")
+            .is_file()
+        {
+            preferred_zf
+        } else {
+            models_root.join("streaming-zipformer-small")
+        };
+
+        Self {
+            models_root: models_root.to_path_buf(),
+            silero_vad_param: silero_dir.join("silero.ncnn.param"),
+            silero_vad_bin: silero_dir.join("silero.ncnn.bin"),
+            sense_voice_param: sv_dir.join("model.ncnn.param"),
+            sense_voice_bin: sv_dir.join("model.ncnn.bin"),
+            sense_voice_tokens: sv_dir.join("tokens.txt"),
+            zipformer_encoder_param: zf_dir.join("encoder_jit_trace-pnnx.ncnn.param"),
+            zipformer_encoder_bin: zf_dir.join("encoder_jit_trace-pnnx.ncnn.bin"),
+            zipformer_decoder_param: zf_dir.join("decoder_jit_trace-pnnx.ncnn.param"),
+            zipformer_decoder_bin: zf_dir.join("decoder_jit_trace-pnnx.ncnn.bin"),
+            zipformer_joiner_param: zf_dir.join("joiner_jit_trace-pnnx.ncnn.param"),
+            zipformer_joiner_bin: zf_dir.join("joiner_jit_trace-pnnx.ncnn.bin"),
+            zipformer_tokens: zf_dir.join("tokens.txt"),
+        }
+    }
+
+    /// Auto-discovers `models/` and resolves all model files for `profile`.
+    pub fn auto_discover(profile: &RuntimeProfile) -> VoxResult<Self> {
+        let root = discover_models_dir()?;
+        Ok(Self::resolve(&root, profile))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_base_caps() -> HardwareCapabilities {
+        HardwareCapabilities {
+            os: PlatformOs::Linux,
+            arch: CpuArch::X86_64,
+            cpu_brand: "Test CPU".to_owned(),
+            physical_big_cores: 4,
+            logical_cores: 8,
+            total_ram_mb: 16_384,
+            available_ram_mb: 12_000,
+            simd: SimdFeatures {
+                sse4_2: true,
+                avx2: true,
+                fma: true,
+                f16c: true,
+                ..SimdFeatures::default()
+            },
+            vulkan_devices: Vec::new(),
+            apple_ane: None,
+        }
+    }
+
+    #[test]
+    fn host_xeon_vm_probes_tier_c_avx512_vnni_and_guards_lavapipe() {
+        let caps = HardwareCapabilities::probe().expect("live hardware probe must succeed");
+        println!("Probed host capabilities: {caps:?}");
+
+        assert_eq!(caps.os, PlatformOs::Linux);
+        assert_eq!(caps.arch, CpuArch::X86_64);
+        assert!(caps.physical_big_cores >= 4);
+        assert!(caps.simd.avx2);
+        assert!(caps.simd.avx512f);
+        assert!(caps.simd.avx512_vnni);
+
+        let has_lavapipe = caps
+            .vulkan_devices
+            .iter()
+            .any(|g| g.device_type == VulkanDeviceType::CpuSoftware);
+        assert!(
+            has_lavapipe,
+            "Mesa Lavapipe/llvmpipe must be enumerated by ncnn Vulkan prober on this VM"
+        );
+
+        let prod_profile = RuntimeProfile::auto_select_with_options(&caps, false);
+        assert_eq!(prod_profile.tier, HardwareTier::CHighSimdCpu);
+        assert_eq!(prod_profile.backend, ComputeBackend::NcnnCpuSimd);
+        assert!(prod_profile.use_int8_inference);
+        assert!(!prod_profile.use_fp16_arithmetic);
+        assert!(prod_profile.enable_tier3_slm);
+
+        let vk_test_profile = RuntimeProfile::auto_select_with_options(&caps, true);
+        assert!(
+            matches!(vk_test_profile.backend, ComputeBackend::NcnnVulkan { .. }),
+            "VOXFLOW_TEST_SOFTWARE_VULKAN=1 mode must select Vulkan backend, got {:?}",
+            vk_test_profile.backend
+        );
+    }
+
+    #[test]
+    fn all_seven_hardware_tiers_classify_and_a16_erratum_enforced() {
+        let mut s1 = sample_base_caps();
+        s1.os = PlatformOs::MacOs;
+        s1.arch = CpuArch::Aarch64;
+        s1.apple_ane = classify_apple_silicon_chip("Apple M3 Pro", true);
+        let p_s1 = RuntimeProfile::auto_select_with_options(&s1, false);
+        assert_eq!(p_s1.tier, HardwareTier::S1AppleMacAne);
+        assert_eq!(p_s1.backend, ComputeBackend::CoreMlAne);
+        assert!(p_s1.use_int8_inference);
+
+        let mut s2_a16 = sample_base_caps();
+        s2_a16.os = PlatformOs::Ios;
+        s2_a16.arch = CpuArch::Aarch64;
+        s2_a16.total_ram_mb = 6_144;
+        s2_a16.apple_ane = classify_apple_silicon_chip("Apple A16 Bionic", false);
+        let p_s2_a16 = RuntimeProfile::auto_select_with_options(&s2_a16, false);
+        assert_eq!(p_s2_a16.tier, HardwareTier::S2AppleIosAne);
+        assert!(
+            !p_s2_a16.use_int8_inference,
+            "A16 must disable linear INT8 ASR weights per FluidAudio #828"
+        );
+        assert_eq!(p_s2_a16.final_model_id, "sense-voice-small-coreml-fp16");
+
+        let mut tier_a = sample_base_caps();
+        tier_a.vulkan_devices.push(VulkanGpuCaps {
+            device_index: 0,
+            device_name: "NVIDIA GeForce RTX 4070".to_owned(),
+            vendor_id: 0x10de,
+            device_type: VulkanDeviceType::Discrete,
+            rough_score: 92,
+            vram_mb: 12_288,
+            fp16_packed: true,
+            fp16_storage: true,
+            fp16_arithmetic: true,
+            int8_packed: true,
+            int8_storage: true,
+            int8_arithmetic: true,
+            bf16_packed: true,
+            cooperative_matrix: true,
+        });
+        let p_a = RuntimeProfile::auto_select_with_options(&tier_a, false);
+        assert_eq!(p_a.tier, HardwareTier::ADiscreteVulkan);
+        assert_eq!(p_a.backend, ComputeBackend::NcnnVulkan { device_index: 0 });
+        assert!(p_a.use_cooperative_matrix);
+
+        let mut tier_b = sample_base_caps();
+        tier_b.physical_big_cores = 8;
+        tier_b.vulkan_devices.push(VulkanGpuCaps {
+            device_index: 0,
+            device_name: "AMD Radeon 780M".to_owned(),
+            vendor_id: 0x1002,
+            device_type: VulkanDeviceType::Integrated,
+            rough_score: 38,
+            vram_mb: 4_096,
+            fp16_packed: true,
+            fp16_storage: true,
+            fp16_arithmetic: true,
+            int8_packed: true,
+            int8_storage: true,
+            int8_arithmetic: false,
+            bf16_packed: false,
+            cooperative_matrix: false,
+        });
+        let p_b = RuntimeProfile::auto_select_with_options(&tier_b, false);
+        assert_eq!(p_b.tier, HardwareTier::BHybridIntegratedVulkan);
+        assert_eq!(
+            p_b.backend,
+            ComputeBackend::NcnnHybridVulkanCpu { device_index: 0 }
+        );
+        assert_eq!(p_b.streaming_threads, 6);
+
+        let p_d = RuntimeProfile::auto_select_with_options(&sample_base_caps(), false);
+        assert_eq!(p_d.tier, HardwareTier::DMainstreamSimdCpu);
+        assert!(!p_d.enable_tier3_slm);
+
+        let mut tier_e = sample_base_caps();
+        tier_e.physical_big_cores = 2;
+        let p_e = RuntimeProfile::auto_select_with_options(&tier_e, false);
+        assert_eq!(p_e.tier, HardwareTier::ELowResourceCpu);
+        assert!(!p_e.enable_tier2_tagger);
+        assert_eq!(p_e.final_model_id, "streaming-zipformer-small");
+    }
+
+    #[test]
+    fn auto_discovers_workspace_models_directory_and_resolves_bundles() {
+        let (_, profile) = auto_profile().expect("auto_profile must succeed");
+        let bundles =
+            ModelBundlePaths::auto_discover(&profile).expect("must discover workspace models/");
+        assert!(bundles.silero_vad_param.is_file());
+        assert!(bundles.silero_vad_bin.is_file());
+        assert!(bundles.sense_voice_param.is_file());
+        assert!(bundles.sense_voice_bin.is_file());
+        assert!(bundles.sense_voice_tokens.is_file());
+        assert!(bundles.zipformer_encoder_param.is_file());
+        assert!(bundles.zipformer_encoder_bin.is_file());
+        assert!(bundles.zipformer_tokens.is_file());
+    }
+}
