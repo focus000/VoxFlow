@@ -1,0 +1,16 @@
+[package]
+name = "voxflow-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Pure domain state machine and zero-config voice IME session orchestrator."
+
+[dependencies]
+voxflow-types.workspace = true
+voxflow-hw.workspace = true
+voxflow-audio.workspace = true
+voxflow-asr.workspace = true
+voxflow-ctx.workspace = true
+voxflow-dict.workspace = true
+voxflow-polish.workspace = true

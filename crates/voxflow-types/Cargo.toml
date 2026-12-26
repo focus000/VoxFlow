@@ -1,0 +1,13 @@
+[package]
+name = "voxflow-types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Canonical pure-Rust domain types, statechart contracts, and boundary traits for VoxFlow."
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

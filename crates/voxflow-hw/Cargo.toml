@@ -1,0 +1,10 @@
+[package]
+name = "voxflow-hw"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Silent zero-config hardware auto-profiler for VoxFlow."
+
+[dependencies]
+voxflow-types.workspace = true

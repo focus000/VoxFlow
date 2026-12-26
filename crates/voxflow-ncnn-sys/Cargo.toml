@@ -1,0 +1,10 @@
+[package]
+name = "voxflow-ncnn-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Low-level C99 FFI bindings to Tencent/ncnn and sherpa-ncnn bridge."
+
+[dependencies]
+voxflow-types.workspace = true

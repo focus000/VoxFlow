@@ -1,0 +1,13 @@
+[package]
+name = "voxflow-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "End-to-end ASR + FastPolish latency, RTF, WER/CER, and 25-case evaluation CLI harness."
+
+[dependencies]
+voxflow-types.workspace = true
+voxflow-core.workspace = true
+voxflow-polish.workspace = true
+serde_json.workspace = true

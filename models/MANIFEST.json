@@ -1,0 +1,291 @@
+{
+  "schema_version": 1,
+  "ncnn_release": "20261020",
+  "archives": [
+    {
+      "archive": "third_party/cache/kaldi-native-fbank-1.22.3.tar.gz",
+      "size_bytes": 71144,
+      "sha256": "9176cc66fc7ce1edf85cf355b06e320c57db6297df74277f575183468893cf61",
+      "source_url": "https://github.com/csukuangfj/kaldi-native-fbank/archive/refs/tags/v1.22.3.tar.gz"
+    },
+    {
+      "archive": "third_party/cache/ncnn-20261020-ubuntu-2404.zip",
+      "size_bytes": 81246922,
+      "sha256": "d3b2dcc98f454424911c2bfe3589c0431f07591b7b2d193f18911be6b1ffc28c",
+      "source_url": "https://github.com/Tencent/ncnn/releases/download/20261020/ncnn-20261020-ubuntu-2404.zip"
+    },
+    {
+      "archive": "third_party/cache/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2",
+      "size_bytes": 219590351,
+      "sha256": "0bdb32bcd5afed4e3dc794aada5be5ea15ee89ea92a22dc50e1ec97bf3137ba2",
+      "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2"
+    },
+    {
+      "archive": "third_party/cache/sherpa-ncnn-silero-vad.tar.bz2",
+      "size_bytes": 283191,
+      "sha256": "68ea463f3c0fb028e53cf180c0c7502f247614d54b9995cb3fb65706d6b75734",
+      "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/models/sherpa-ncnn-silero-vad.tar.bz2"
+    }
+  ],
+  "files": [
+    {
+      "path": "models/sense-voice-int8/README.md",
+      "bundle": "sense-voice-int8",
+      "size_bytes": 131,
+      "sha256": "721841358d4faa38b0a674bdfc7d5d3cfdf0fafd314aea5dd3280eb09d1af828",
+      "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2"
+    },
+    {
+      "path": "models/sense-voice-int8/model.ncnn.bin",
+      "bundle": "sense-voice-int8",
+      "size_bytes": 233079284,
+      "sha256": "21f6a09a6864175f09a8bb8d420d4a455ea492566d2f10404d6131cd3dab8f3c",
+      "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2"
+    },
+    {
+      "path": "models/sense-voice-int8/model.ncnn.param",
+      "bundle": "sense-voice-int8",
+      "size_bytes": 161334,
+      "sha256": "5360612cabac83b51426b036bf93aa5806e0d5ec15de20b57ae024e7b6a25bb7",
+      "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2"
+    },
+    {
+      "path": "models/sense-voice-int8/tokens.txt",
+      "bundle": "sense-voice-int8",
+      "size_bytes": 315894,
+      "sha256": "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc",
+      "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2"
+    },
+    {
+      "path": "models/sense-voice-int8/test_wavs/en.wav",
+      "bundle": "sense-voice-int8",
+      "size_bytes": 228908,
+      "sha256": "eb1eb008904465b74c304aad8342e8c7d3c6e61ffe9f66adcaca9cf0f76a93f4",
+      "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2"
+    },
+    {
+      "path": "models/sense-voice-int8/test_wavs/yue-0.wav",
+      "bundle": "sense-voice-int8",
+      "size_bytes": 98382,
+      "sha256": "d029018f0dcaf6bbd66f1f9c1633dc30846e809f4b698a14b70b0849cf77a266",
+      "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2"
+    },
+    {
+      "path": "models/sense-voice-int8/test_wavs/yue-1.wav",
+      "bundle": "sense-voice-int8",
+      "size_bytes": 483406,
+      "sha256": "76f98ba70271e6f71a85fd30d2b864d8d30da8345ac789925857b2289b9b5728",
+      "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2"
+    },
+    {
+      "path": "models/sense-voice-int8/test_wavs/yue-10.wav",
+      "bundle": "sense-voice-int8",
+      "size_bytes": 213070,
+      "sha256": "46d3a4c03ce5dc81de809bd35ab845637a1a305ae44d82dc636253f29d6b7c5f",
+      "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2"
+    },
+    {
+      "path": "models/sense-voice-int8/test_wavs/yue-11.wav",
+      "bundle": "sense-voice-int8",
+      "size_bytes": 86094,
+      "sha256": "5aa24c1cb91e96b0f98e0314c98a628b54d206a07f230b31d4b8ca1cf1cda00a",
+      "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2"
+    },
+    {
+      "path": "models/sense-voice-int8/test_wavs/yue-12.wav",
+      "bundle": "sense-voice-int8",
+      "size_bytes": 155726,
+      "sha256": "24d1886ae067fda55e5a5eb45e9ce6075ac7fa8fb34e26d0f2fbe7a4305d3e23",
+      "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2"
+    },
+    {
+      "path": "models/sense-voice-int8/test_wavs/yue-13.wav",
+      "bundle": "sense-voice-int8",
+      "size_bytes": 340046,
+      "sha256": "c8e995d9b489ba349a373951469ffa21d7ce5552bd449d098bdb101fb81e2df4",
+      "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2"
+    },
+    {
+      "path": "models/sense-voice-int8/test_wavs/yue-14.wav",
+      "bundle": "sense-voice-int8",
+      "size_bytes": 417870,
+      "sha256": "8013a9d711d72f4a66724f705130d72c4b2aec01ecee57bc69213d7ef14e081f",
+      "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2"
+    },
+    {
+      "path": "models/sense-voice-int8/test_wavs/yue-15.wav",
+      "bundle": "sense-voice-int8",
+      "size_bytes": 204878,
+      "sha256": "1d79b9e7884eeaaa9ad3ac3f4391f8be521fb255ff0922710b99463e12f8dfba",
+      "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2"
+    },
+    {
+      "path": "models/sense-voice-int8/test_wavs/yue-16.wav",
+      "bundle": "sense-voice-int8",
+      "size_bytes": 182444,
+      "sha256": "71a541c7499a9cdc2dcf1c5ee9abec46eff3ad64856a8c13ffbf506a4130e1ec",
+      "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2"
+    },
+    {
+      "path": "models/sense-voice-int8/test_wavs/yue-17.wav",
+      "bundle": "sense-voice-int8",
+      "size_bytes": 441644,
+      "sha256": "63edda62e2ba76f5191fd0b0a37ce4593a02c100a0b89e4bc8f85c5990275036",
+      "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2"
+    },
+    {
+      "path": "models/sense-voice-int8/test_wavs/yue-2.wav",
+      "bundle": "sense-voice-int8",
+      "size_bytes": 147534,
+      "sha256": "65c415bc8980850c2e0e006dad668f8a31e2390af06864c404630481e4775162",
+      "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2"
+    },
+    {
+      "path": "models/sense-voice-int8/test_wavs/yue-3.wav",
+      "bundle": "sense-voice-int8",
+      "size_bytes": 139342,
+      "sha256": "657f87220dd26f173d43dce00b6c7ad2b69c910bc49918a984f97c7b7dcd78cb",
+      "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2"
+    },
+    {
+      "path": "models/sense-voice-int8/test_wavs/yue-4.wav",
+      "bundle": "sense-voice-int8",
+      "size_bytes": 102478,
+      "sha256": "389bbbd895688f4c0e71fcd7d46ac13afdcaa999dfe0c5be09958a0695f09875",
+      "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2"
+    },
+    {
+      "path": "models/sense-voice-int8/test_wavs/yue-5.wav",
+      "bundle": "sense-voice-int8",
+      "size_bytes": 229454,
+      "sha256": "111ca24baff5e94ce910eded2628ab902dfb61388eea025b16235c3c406db7cb",
+      "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2"
+    },
+    {
+      "path": "models/sense-voice-int8/test_wavs/yue-6.wav",
+      "bundle": "sense-voice-int8",
+      "size_bytes": 979022,
+      "sha256": "92a8c7eb6c9a6230a81e9fc0e6c87cde9a2e2af0d2f14f41b021cba3477fe016",
+      "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2"
+    },
+    {
+      "path": "models/sense-voice-int8/test_wavs/yue-7.wav",
+      "bundle": "sense-voice-int8",
+      "size_bytes": 444844,
+      "sha256": "a91f662a98d009790e45284121e538e4e4fd629c6997591b11378294db91dff7",
+      "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2"
+    },
+    {
+      "path": "models/sense-voice-int8/test_wavs/yue-8.wav",
+      "bundle": "sense-voice-int8",
+      "size_bytes": 450638,
+      "sha256": "f3eea7710e27f883095387415e76c7b64c55cf8d5442f889c861b62b836e6f84",
+      "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2"
+    },
+    {
+      "path": "models/sense-voice-int8/test_wavs/yue-9.wav",
+      "bundle": "sense-voice-int8",
+      "size_bytes": 458830,
+      "sha256": "0c6d9d2399733c2593103ea1e9cb3e5f26233a388736364b4f11801d8d10c218",
+      "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2"
+    },
+    {
+      "path": "models/sense-voice-int8/test_wavs/yue.wav",
+      "bundle": "sense-voice-int8",
+      "size_bytes": 164780,
+      "sha256": "0960b2db54ae202071d250e6462fbf74a3c863f0e3e7f01273e4939c996875a0",
+      "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2"
+    },
+    {
+      "path": "models/sense-voice-int8/test_wavs/zh.wav",
+      "bundle": "sense-voice-int8",
+      "size_bytes": 178988,
+      "sha256": "b77f1794fe374a0ba1ee1dc458bfaf9349496cbbfc32780c50ba3c5a7ad8e373",
+      "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2"
+    },
+    {
+      "path": "models/silero-vad/README.md",
+      "bundle": "silero-vad",
+      "size_bytes": 247,
+      "sha256": "2ca9e270c0bc255995ff07308c89f5604dbf67024287bd6f9018ddc503bf5e7c",
+      "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/models/sherpa-ncnn-silero-vad.tar.bz2"
+    },
+    {
+      "path": "models/silero-vad/silero.ncnn.bin",
+      "bundle": "silero-vad",
+      "size_bytes": 312368,
+      "sha256": "f5e25dca6a759781caf9922cffffdb3124655a951237d1928d93224433cbd8ee",
+      "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/models/sherpa-ncnn-silero-vad.tar.bz2"
+    },
+    {
+      "path": "models/silero-vad/silero.ncnn.param",
+      "bundle": "silero-vad",
+      "size_bytes": 5322,
+      "sha256": "63f6ae6da5fd9a7667bd0ae545bdea9ede7ac8d64862cea4c7358283da31ae69",
+      "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/models/sherpa-ncnn-silero-vad.tar.bz2"
+    },
+    {
+      "path": "models/streaming-zipformer-small/decoder_jit_trace-pnnx.ncnn.bin",
+      "bundle": "streaming-zipformer-small",
+      "size_bytes": 6412296,
+      "sha256": "4d1bb6ff7176907da2d19f451ba5ac13d72b56c675c8c41abd6e2f35e99bd435",
+      "source_url": "https://huggingface.co/csukuangfj/sherpa-ncnn-streaming-zipformer-small-bilingual-zh-en-2023-02-16"
+    },
+    {
+      "path": "models/streaming-zipformer-small/decoder_jit_trace-pnnx.ncnn.param",
+      "bundle": "streaming-zipformer-small",
+      "size_bytes": 439,
+      "sha256": "cb88f5894978fd3e85369d2f8ea55621809fceb2b5158243fb0cd025eb4f1aaf",
+      "source_url": "https://huggingface.co/csukuangfj/sherpa-ncnn-streaming-zipformer-small-bilingual-zh-en-2023-02-16"
+    },
+    {
+      "path": "models/streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.bin",
+      "bundle": "streaming-zipformer-small",
+      "size_bytes": 39222748,
+      "sha256": "0d3678d99dbb821d127511552c5c8451319a24469c5e5fbd9da1f7084254240f",
+      "source_url": "https://huggingface.co/csukuangfj/sherpa-ncnn-streaming-zipformer-small-bilingual-zh-en-2023-02-16"
+    },
+    {
+      "path": "models/streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.param",
+      "bundle": "streaming-zipformer-small",
+      "size_bytes": 111810,
+      "sha256": "8025162b7d5042a4b06f3794fcd6bda7533eec65ce50533df7d8b0d91ff70887",
+      "source_url": "https://huggingface.co/csukuangfj/sherpa-ncnn-streaming-zipformer-small-bilingual-zh-en-2023-02-16"
+    },
+    {
+      "path": "models/streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.bin",
+      "bundle": "streaming-zipformer-small",
+      "size_bytes": 7219652,
+      "sha256": "2ee60ac939e61494ef3cacf2768e0d786ed7461e636664f078dd6829877b6377",
+      "source_url": "https://huggingface.co/csukuangfj/sherpa-ncnn-streaming-zipformer-small-bilingual-zh-en-2023-02-16"
+    },
+    {
+      "path": "models/streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.param",
+      "bundle": "streaming-zipformer-small",
+      "size_bytes": 490,
+      "sha256": "75f733e68e479904181fdcf48a6a717b2b0fecbd364413e73bd44f25828922ce",
+      "source_url": "https://huggingface.co/csukuangfj/sherpa-ncnn-streaming-zipformer-small-bilingual-zh-en-2023-02-16"
+    },
+    {
+      "path": "models/streaming-zipformer-small/tokens.txt",
+      "bundle": "streaming-zipformer-small",
+      "size_bytes": 56317,
+      "sha256": "a8e0e4ec53810e433789b54a5c0134a7eaa2ffca595a6334d54c00da858841d3",
+      "source_url": "https://huggingface.co/csukuangfj/sherpa-ncnn-streaming-zipformer-small-bilingual-zh-en-2023-02-16"
+    },
+    {
+      "path": "models/test-wavs/Obama.wav",
+      "bundle": "test-wavs",
+      "size_bytes": 10695582,
+      "sha256": "77b34b85923c7cb3e82670b8afc70b5d2dfce0477769c6bfa85d2722701c6d57",
+      "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/models/Obama.wav"
+    },
+    {
+      "path": "models/test-wavs/lei-jun-test.wav",
+      "bundle": "test-wavs",
+      "size_bytes": 8716818,
+      "sha256": "ad12c2ee3b2d60ad5214d22e8a3e9002f1bad9c61f60c4b404ee206d60a66ded",
+      "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/models/lei-jun-test.wav"
+    }
+  ]
+}

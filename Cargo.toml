@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/voxflow-types",
+    "crates/voxflow-hw",
+    "crates/voxflow-ncnn-sys",
+    "crates/voxflow-audio",
+    "crates/voxflow-asr",
+    "crates/voxflow-ctx",
+    "crates/voxflow-dict",
+    "crates/voxflow-polish",
+    "crates/voxflow-core",
+    "crates/voxflow-ffi",
+    "crates/voxflow-bench",
+    "platforms/linux/voxflow-linux-daemon",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.80"
+
+[workspace.dependencies]
+voxflow-types = { path = "crates/voxflow-types" }
+voxflow-hw = { path = "crates/voxflow-hw" }
+voxflow-ncnn-sys = { path = "crates/voxflow-ncnn-sys" }
+voxflow-audio = { path = "crates/voxflow-audio" }
+voxflow-asr = { path = "crates/voxflow-asr" }
+voxflow-ctx = { path = "crates/voxflow-ctx" }
+voxflow-dict = { path = "crates/voxflow-dict" }
+voxflow-polish = { path = "crates/voxflow-polish" }
+voxflow-core = { path = "crates/voxflow-core" }
+voxflow-ffi = { path = "crates/voxflow-ffi" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"

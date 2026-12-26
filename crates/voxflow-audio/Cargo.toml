@@ -1,0 +1,10 @@
+[package]
+name = "voxflow-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Lock-free 16 kHz PCM ring buffer, 300ms pre-roll, resampler, and RMS meter."
+
+[dependencies]
+voxflow-types.workspace = true

@@ -1,0 +1,12 @@
+[package]
+name = "voxflow-linux-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Linux native voice IME daemon driving Fcitx5/IBus IPC, PipeWire/ALSA audio, and Wayland/X11 HUD."
+
+[dependencies]
+voxflow-types.workspace = true
+voxflow-core.workspace = true
+voxflow-ffi.workspace = true

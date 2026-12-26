@@ -1,0 +1,12 @@
+[package]
+name = "voxflow-polish"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Sub-80ms FastPolish 3-tier disfluency, self-correction, and context formatter."
+
+[dependencies]
+voxflow-types.workspace = true
+voxflow-dict.workspace = true
+voxflow-ctx.workspace = true

@@ -1,0 +1,10 @@
+[package]
+name = "voxflow-dict"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Personal dictionary, phonetic/Pinyin fuzzy matcher, and 15s implicit edit learner."
+
+[dependencies]
+voxflow-types.workspace = true

@@ -1,0 +1,11 @@
+[package]
+name = "voxflow-asr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Dual-path streaming Zipformer + final SenseVoice/ANE speech recognition engine."
+
+[dependencies]
+voxflow-types.workspace = true
+voxflow-ncnn-sys.workspace = true
