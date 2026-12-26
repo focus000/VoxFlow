@@ -8,5 +8,18 @@ description = "Linux native voice IME daemon driving Fcitx5/IBus IPC, PipeWire/A
 
 [dependencies]
 voxflow-types.workspace = true
+voxflow-hw.workspace = true
+voxflow-audio.workspace = true
+voxflow-asr.workspace = true
+voxflow-ctx.workspace = true
+voxflow-dict.workspace = true
+voxflow-polish.workspace = true
 voxflow-core.workspace = true
 voxflow-ffi.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+libc = "0.2"
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"

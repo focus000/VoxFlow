@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<component>
+    <name>org.freedesktop.IBus.VoxFlow</name>
+    <description>VoxFlow Zero-Config Local Voice Input Method</description>
+    <exec>@IBUS_LIBEXECDIR@/ibus-engine-voxflow --ibus</exec>
+    <version>@PROJECT_VERSION@</version>
+    <author>VoxFlow Contributors</author>
+    <license>MIT OR Apache-2.0</license>
+    <homepage>https://voxflow.local</homepage>
+    <textdomain>ibus-voxflow</textdomain>
+    <engines>
+        <engine>
+            <name>voxflow</name>
+            <language>other</language>
+            <license>MIT OR Apache-2.0</license>
+            <author>VoxFlow Contributors</author>
+            <icon>audio-input-microphone</icon>
+            <layout>default</layout>
+            <longname>VoxFlow Voice Input</longname>
+            <description>Zero-config local AI voice input method powered by ncnn and FastPolish</description>
+            <rank>80</rank>
+            <symbol>VF</symbol>
+        </engine>
+    </engines>
+</component>
