@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+args=()
+for a in "$@"; do
+  case "$a" in
+    -lstdc++)
+      args+=("-Wl,-Bstatic" "-lstdc++" "-Wl,-Bdynamic")
+      ;;
+    -lgomp)
+      args+=("-Wl,-Bstatic" "-lgomp" "-Wl,-Bdynamic")
+      ;;
+    -lpthread)
+      args+=("-Wl,-Bstatic" "-lpthread" "-Wl,-Bdynamic")
+      ;;
+    -lgcc_s)
+      args+=("-lgcc_eh" "-lgcc")
+      ;;
+    *)
+      args+=("$a")
+      ;;
+  esac
+done
+
+exec x86_64-w64-mingw32-gcc-posix -static-libgcc -static-libstdc++ "${args[@]}"

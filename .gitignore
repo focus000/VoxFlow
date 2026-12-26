@@ -2,6 +2,7 @@ target/
 build/
 cmake-build-*/
 .build/
+platforms/windows/dist/
 
 models/*
 !models/MANIFEST.json
