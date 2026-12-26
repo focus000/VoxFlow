@@ -1,0 +1,21 @@
+language = "C"
+header = "#ifndef VOXFLOW_H\n#define VOXFLOW_H"
+trailer = "#endif"
+cpp_compat = true
+usize_is_size_t = true
+tab_width = 4
+style = "both"
+documentation = true
+documentation_style = "c99"
+
+[parse]
+parse_deps = false
+
+[export]
+include = [
+    "VfSessionHandle",
+    "VfContextSnapshot",
+    "VfHudSnapshot",
+    "VfNeuralBackendVTable",
+    "VfClientCallbacks",
+]

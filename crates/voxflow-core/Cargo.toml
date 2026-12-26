@@ -8,9 +8,4 @@ description = "Pure domain state machine and zero-config voice IME session orche
 
 [dependencies]
 voxflow-types.workspace = true
-voxflow-hw.workspace = true
-voxflow-audio.workspace = true
-voxflow-asr.workspace = true
-voxflow-ctx.workspace = true
-voxflow-dict.workspace = true
-voxflow-polish.workspace = true
+serde.workspace = true

@@ -1,0 +1,4 @@
+module VoxFlowFFI {
+    header "voxflow.h"
+    export *
+}

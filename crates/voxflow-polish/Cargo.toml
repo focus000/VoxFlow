@@ -4,9 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Sub-80ms FastPolish 3-tier disfluency, self-correction, and context formatter."
+description = "Sub-80ms FastPolish 3-tier disfluency, self-correction, context formatter, and 12-rule Voxt safety validator."
 
 [dependencies]
 voxflow-types.workspace = true
 voxflow-dict.workspace = true
 voxflow-ctx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
