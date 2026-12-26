@@ -1,0 +1,715 @@
+{
+  "platform": "apple-macos-ios",
+  "minTargets": {
+    "macOS": "15.0",
+    "iOS": "18.0",
+    "swift": "6.3"
+  },
+  "windowContract": {
+    "macOSPanelStyleMask": [
+      "borderless",
+      "nonactivatingPanel"
+    ],
+    "canBecomeKey": false,
+    "canBecomeMain": false,
+    "level": "statusBar",
+    "collectionBehavior": [
+      "canJoinAllSpaces",
+      "fullScreenAuxiliary",
+      "stationary",
+      "ignoresCycle"
+    ],
+    "visualEffectMaterial": "hudWindow",
+    "blendingMode": "behindWindow",
+    "cornerStyle": "continuous",
+    "cornerRadiusPt": 20,
+    "bottomOffsetPt": 24
+  },
+  "iosKeyboardContract": {
+    "voiceBarHeightPt": 44,
+    "swipeLockThresholdPt": 28,
+    "compactWidthThresholdPt": 340,
+    "maxDirtyMemoryMb": 35,
+    "keyGridVerticalShiftPt": 0
+  },
+  "colors": {
+    "light": {
+      "surface": {
+        "hud": {
+          "hsl": "hsla(40, 14%, 97%, 0.78)",
+          "srgbFloat": {
+            "r": 0.9742,
+            "g": 0.9714,
+            "b": 0.9658,
+            "a": 0.78
+          },
+          "rgba8": {
+            "r": 248,
+            "g": 248,
+            "b": 246,
+            "a": 0.78
+          },
+          "hexRgb": "#f8f8f6"
+        },
+        "hudElevated": {
+          "hsl": "hsla(40, 12%, 94%, 0.88)",
+          "srgbFloat": {
+            "r": 0.9472,
+            "g": 0.9424,
+            "b": 0.9328,
+            "a": 0.88
+          },
+          "rgba8": {
+            "r": 242,
+            "g": 240,
+            "b": 238,
+            "a": 0.88
+          },
+          "hexRgb": "#f2f0ee"
+        },
+        "companion": {
+          "hsl": "hsl(40, 15%, 98%)",
+          "srgbFloat": {
+            "r": 0.983,
+            "g": 0.981,
+            "b": 0.977,
+            "a": 1
+          },
+          "rgba8": {
+            "r": 251,
+            "g": 250,
+            "b": 249,
+            "a": 1
+          },
+          "hexRgb": "#fbfaf9"
+        },
+        "card": {
+          "hsl": "hsl(0, 0%, 100%)",
+          "srgbFloat": {
+            "r": 1,
+            "g": 1,
+            "b": 1,
+            "a": 1
+          },
+          "rgba8": {
+            "r": 255,
+            "g": 255,
+            "b": 255,
+            "a": 1
+          },
+          "hexRgb": "#ffffff"
+        }
+      },
+      "border": {
+        "hairline": {
+          "hsl": "hsla(220, 10%, 12%, 0.09)",
+          "srgbFloat": {
+            "r": 0.108,
+            "g": 0.116,
+            "b": 0.132,
+            "a": 0.09
+          },
+          "rgba8": {
+            "r": 28,
+            "g": 30,
+            "b": 34,
+            "a": 0.09
+          },
+          "hexRgb": "#1c1e22"
+        },
+        "specular": {
+          "hsl": "hsla(0, 0%, 100%, 0.65)",
+          "srgbFloat": {
+            "r": 1,
+            "g": 1,
+            "b": 1,
+            "a": 0.65
+          },
+          "rgba8": {
+            "r": 255,
+            "g": 255,
+            "b": 255,
+            "a": 0.65
+          },
+          "hexRgb": "#ffffff"
+        }
+      },
+      "ink": {
+        "primary": {
+          "hsl": "hsl(220, 14%, 11%)",
+          "srgbFloat": {
+            "r": 0.0946,
+            "g": 0.1049,
+            "b": 0.1254,
+            "a": 1
+          },
+          "rgba8": {
+            "r": 24,
+            "g": 27,
+            "b": 32,
+            "a": 1
+          },
+          "hexRgb": "#181b20"
+        },
+        "secondary": {
+          "hsl": "hsla(220, 10%, 24%, 0.72)",
+          "srgbFloat": {
+            "r": 0.216,
+            "g": 0.232,
+            "b": 0.264,
+            "a": 0.72
+          },
+          "rgba8": {
+            "r": 55,
+            "g": 59,
+            "b": 67,
+            "a": 0.72
+          },
+          "hexRgb": "#373b43"
+        },
+        "ghost": {
+          "hsl": "hsla(220, 10%, 28%, 0.52)",
+          "srgbFloat": {
+            "r": 0.252,
+            "g": 0.2707,
+            "b": 0.308,
+            "a": 0.52
+          },
+          "rgba8": {
+            "r": 64,
+            "g": 69,
+            "b": 79,
+            "a": 0.52
+          },
+          "hexRgb": "#40454f"
+        }
+      },
+      "signal": {
+        "rec": {
+          "hsl": "hsl(8, 84%, 55%)",
+          "srgbFloat": {
+            "r": 0.928,
+            "g": 0.2728,
+            "b": 0.172,
+            "a": 1
+          },
+          "rgba8": {
+            "r": 237,
+            "g": 70,
+            "b": 44,
+            "a": 1
+          },
+          "hexRgb": "#ed462c"
+        },
+        "recSoft": {
+          "hsl": "hsla(8, 84%, 55%, 0.14)",
+          "srgbFloat": {
+            "r": 0.928,
+            "g": 0.2728,
+            "b": 0.172,
+            "a": 0.14
+          },
+          "rgba8": {
+            "r": 237,
+            "g": 70,
+            "b": 44,
+            "a": 0.14
+          },
+          "hexRgb": "#ed462c"
+        },
+        "locked": {
+          "hsl": "hsl(34, 90%, 50%)",
+          "srgbFloat": {
+            "r": 0.95,
+            "g": 0.56,
+            "b": 0.05,
+            "a": 1
+          },
+          "rgba8": {
+            "r": 242,
+            "g": 143,
+            "b": 13,
+            "a": 1
+          },
+          "hexRgb": "#f28f0d"
+        },
+        "lockedSoft": {
+          "hsl": "hsla(34, 90%, 50%, 0.15)",
+          "srgbFloat": {
+            "r": 0.95,
+            "g": 0.56,
+            "b": 0.05,
+            "a": 0.15
+          },
+          "rgba8": {
+            "r": 242,
+            "g": 143,
+            "b": 13,
+            "a": 0.15
+          },
+          "hexRgb": "#f28f0d"
+        },
+        "polish": {
+          "hsl": "hsl(198, 78%, 44%)",
+          "srgbFloat": {
+            "r": 0.0968,
+            "g": 0.5773,
+            "b": 0.7832,
+            "a": 1
+          },
+          "rgba8": {
+            "r": 25,
+            "g": 147,
+            "b": 200,
+            "a": 1
+          },
+          "hexRgb": "#1993c8"
+        },
+        "polishSoft": {
+          "hsl": "hsla(198, 78%, 44%, 0.15)",
+          "srgbFloat": {
+            "r": 0.0968,
+            "g": 0.5773,
+            "b": 0.7832,
+            "a": 0.15
+          },
+          "rgba8": {
+            "r": 25,
+            "g": 147,
+            "b": 200,
+            "a": 0.15
+          },
+          "hexRgb": "#1993c8"
+        },
+        "ok": {
+          "hsl": "hsl(152, 62%, 38%)",
+          "srgbFloat": {
+            "r": 0.1444,
+            "g": 0.6156,
+            "b": 0.3957,
+            "a": 1
+          },
+          "rgba8": {
+            "r": 37,
+            "g": 157,
+            "b": 101,
+            "a": 1
+          },
+          "hexRgb": "#259d65"
+        },
+        "okSoft": {
+          "hsl": "hsla(152, 62%, 38%, 0.14)",
+          "srgbFloat": {
+            "r": 0.1444,
+            "g": 0.6156,
+            "b": 0.3957,
+            "a": 0.14
+          },
+          "rgba8": {
+            "r": 37,
+            "g": 157,
+            "b": 101,
+            "a": 0.14
+          },
+          "hexRgb": "#259d65"
+        }
+      }
+    },
+    "dark": {
+      "surface": {
+        "hud": {
+          "hsl": "hsla(220, 12%, 11%, 0.76)",
+          "srgbFloat": {
+            "r": 0.0968,
+            "g": 0.1056,
+            "b": 0.1232,
+            "a": 0.76
+          },
+          "rgba8": {
+            "r": 25,
+            "g": 27,
+            "b": 31,
+            "a": 0.76
+          },
+          "hexRgb": "#191b1f"
+        },
+        "hudElevated": {
+          "hsl": "hsla(220, 12%, 15%, 0.88)",
+          "srgbFloat": {
+            "r": 0.132,
+            "g": 0.144,
+            "b": 0.168,
+            "a": 0.88
+          },
+          "rgba8": {
+            "r": 34,
+            "g": 37,
+            "b": 43,
+            "a": 0.88
+          },
+          "hexRgb": "#22252b"
+        },
+        "companion": {
+          "hsl": "hsl(220, 13%, 9%)",
+          "srgbFloat": {
+            "r": 0.0783,
+            "g": 0.0861,
+            "b": 0.1017,
+            "a": 1
+          },
+          "rgba8": {
+            "r": 20,
+            "g": 22,
+            "b": 26,
+            "a": 1
+          },
+          "hexRgb": "#14161a"
+        },
+        "card": {
+          "hsl": "hsl(220, 12%, 13%)",
+          "srgbFloat": {
+            "r": 0.1144,
+            "g": 0.1248,
+            "b": 0.1456,
+            "a": 1
+          },
+          "rgba8": {
+            "r": 29,
+            "g": 32,
+            "b": 37,
+            "a": 1
+          },
+          "hexRgb": "#1d2025"
+        }
+      },
+      "border": {
+        "hairline": {
+          "hsl": "hsla(0, 0%, 100%, 0.12)",
+          "srgbFloat": {
+            "r": 1,
+            "g": 1,
+            "b": 1,
+            "a": 0.12
+          },
+          "rgba8": {
+            "r": 255,
+            "g": 255,
+            "b": 255,
+            "a": 0.12
+          },
+          "hexRgb": "#ffffff"
+        },
+        "specular": {
+          "hsl": "hsla(0, 0%, 100%, 0.16)",
+          "srgbFloat": {
+            "r": 1,
+            "g": 1,
+            "b": 1,
+            "a": 0.16
+          },
+          "rgba8": {
+            "r": 255,
+            "g": 255,
+            "b": 255,
+            "a": 0.16
+          },
+          "hexRgb": "#ffffff"
+        }
+      },
+      "ink": {
+        "primary": {
+          "hsl": "hsl(40, 12%, 95%)",
+          "srgbFloat": {
+            "r": 0.956,
+            "g": 0.952,
+            "b": 0.944,
+            "a": 1
+          },
+          "rgba8": {
+            "r": 244,
+            "g": 243,
+            "b": 241,
+            "a": 1
+          },
+          "hexRgb": "#f4f3f1"
+        },
+        "secondary": {
+          "hsl": "hsla(40, 8%, 82%, 0.74)",
+          "srgbFloat": {
+            "r": 0.8344,
+            "g": 0.8248,
+            "b": 0.8056,
+            "a": 0.74
+          },
+          "rgba8": {
+            "r": 213,
+            "g": 210,
+            "b": 205,
+            "a": 0.74
+          },
+          "hexRgb": "#d5d2cd"
+        },
+        "ghost": {
+          "hsl": "hsla(40, 6%, 72%, 0.50)",
+          "srgbFloat": {
+            "r": 0.7368,
+            "g": 0.7256,
+            "b": 0.7032,
+            "a": 0.5
+          },
+          "rgba8": {
+            "r": 188,
+            "g": 185,
+            "b": 179,
+            "a": 0.5
+          },
+          "hexRgb": "#bcb9b3"
+        }
+      },
+      "signal": {
+        "rec": {
+          "hsl": "hsl(8, 90%, 60%)",
+          "srgbFloat": {
+            "r": 0.96,
+            "g": 0.336,
+            "b": 0.24,
+            "a": 1
+          },
+          "rgba8": {
+            "r": 245,
+            "g": 86,
+            "b": 61,
+            "a": 1
+          },
+          "hexRgb": "#f5563d"
+        },
+        "recSoft": {
+          "hsl": "hsla(8, 90%, 60%, 0.18)",
+          "srgbFloat": {
+            "r": 0.96,
+            "g": 0.336,
+            "b": 0.24,
+            "a": 0.18
+          },
+          "rgba8": {
+            "r": 245,
+            "g": 86,
+            "b": 61,
+            "a": 0.18
+          },
+          "hexRgb": "#f5563d"
+        },
+        "locked": {
+          "hsl": "hsl(36, 94%, 56%)",
+          "srgbFloat": {
+            "r": 0.9736,
+            "g": 0.6427,
+            "b": 0.1464,
+            "a": 1
+          },
+          "rgba8": {
+            "r": 248,
+            "g": 164,
+            "b": 37,
+            "a": 1
+          },
+          "hexRgb": "#f8a425"
+        },
+        "lockedSoft": {
+          "hsl": "hsla(36, 94%, 56%, 0.18)",
+          "srgbFloat": {
+            "r": 0.9736,
+            "g": 0.6427,
+            "b": 0.1464,
+            "a": 0.18
+          },
+          "rgba8": {
+            "r": 248,
+            "g": 164,
+            "b": 37,
+            "a": 0.18
+          },
+          "hexRgb": "#f8a425"
+        },
+        "polish": {
+          "hsl": "hsl(198, 86%, 58%)",
+          "srgbFloat": {
+            "r": 0.2188,
+            "g": 0.7245,
+            "b": 0.9412,
+            "a": 1
+          },
+          "rgba8": {
+            "r": 56,
+            "g": 185,
+            "b": 240,
+            "a": 1
+          },
+          "hexRgb": "#38b9f0"
+        },
+        "polishSoft": {
+          "hsl": "hsla(198, 86%, 58%, 0.18)",
+          "srgbFloat": {
+            "r": 0.2188,
+            "g": 0.7245,
+            "b": 0.9412,
+            "a": 0.18
+          },
+          "rgba8": {
+            "r": 56,
+            "g": 185,
+            "b": 240,
+            "a": 0.18
+          },
+          "hexRgb": "#38b9f0"
+        },
+        "ok": {
+          "hsl": "hsl(152, 66%, 48%)",
+          "srgbFloat": {
+            "r": 0.1632,
+            "g": 0.7968,
+            "b": 0.5011,
+            "a": 1
+          },
+          "rgba8": {
+            "r": 42,
+            "g": 203,
+            "b": 128,
+            "a": 1
+          },
+          "hexRgb": "#2acb80"
+        },
+        "okSoft": {
+          "hsl": "hsla(152, 66%, 48%, 0.18)",
+          "srgbFloat": {
+            "r": 0.1632,
+            "g": 0.7968,
+            "b": 0.5011,
+            "a": 0.18
+          },
+          "rgba8": {
+            "r": 42,
+            "g": 203,
+            "b": 128,
+            "a": 0.18
+          },
+          "hexRgb": "#2acb80"
+        }
+      }
+    },
+    "reducedTransparency": {
+      "lightSurfaceHud": {
+        "h": 40,
+        "s": 0.12,
+        "l": 0.96,
+        "r": 0.9648,
+        "g": 0.9616,
+        "b": 0.9552,
+        "a": 1,
+        "r255": 246,
+        "g255": 245,
+        "b255": 244,
+        "hex": "#f6f5f4",
+        "rgbaCss": "rgb(246, 245, 244)",
+        "raw": "hsl(40, 12%, 96%)"
+      },
+      "darkSurfaceHud": {
+        "h": 220,
+        "s": 0.12,
+        "l": 0.12,
+        "r": 0.1056,
+        "g": 0.1152,
+        "b": 0.1344,
+        "a": 1,
+        "r255": 27,
+        "g255": 29,
+        "b255": 34,
+        "hex": "#1b1d22",
+        "rgbaCss": "rgb(27, 29, 34)",
+        "raw": "hsl(220, 12%, 12%)"
+      }
+    }
+  },
+  "typography": {
+    "primaryFamilies": [
+      "SF Pro Text",
+      "PingFang SC"
+    ],
+    "monoFamily": "SF Mono",
+    "monospacedDigitsRequired": true,
+    "sizesPt": {
+      "micro": 11,
+      "hud": 14,
+      "body": 15,
+      "mobileInputMin": 16,
+      "title": 22
+    },
+    "trackingEm": {
+      "micro": 0.015,
+      "hud": 0,
+      "body": 0,
+      "title": -0.02
+    },
+    "lineHeightMultiplier": {
+      "hud": 1.38,
+      "body": 1.5,
+      "title": 1.15
+    }
+  },
+  "motion": {
+    "fluidSpringDefault": {
+      "dampingRatio": 1,
+      "responseSeconds": 0.32
+    },
+    "fluidSpringGesture": {
+      "dampingRatio": 0.82,
+      "responseSeconds": 0.35,
+      "decelerationRate": 0.998,
+      "rubberBandConstant": 0.55
+    },
+    "dynamicIslandSpring": {
+      "dampingRatio": 0.85,
+      "responseSeconds": 0.35
+    },
+    "waveformBarSpring": {
+      "stiffness": 380,
+      "damping": 28
+    },
+    "bezierEaseOut": [
+      0.23,
+      1,
+      0.32,
+      1
+    ],
+    "bezierEaseInOut": [
+      0.77,
+      0,
+      0.175,
+      1
+    ],
+    "bezierEaseSheet": [
+      0.32,
+      0.72,
+      0,
+      1
+    ],
+    "scaleEnterFrom": 0.96,
+    "scalePressActive": 0.97,
+    "polishCrossfadeMs": 110,
+    "polishBlurRadiusPt": 1.5,
+    "reducedMotion": {
+      "durPressMs": 0,
+      "durEnterMs": 120,
+      "durExitMs": 100,
+      "durMorphMs": 0,
+      "durPolishSwapMs": 0,
+      "polishBlurPx": 0
+    }
+  },
+  "accessibilityEnvironmentMappings": {
+    "reduceTransparency": "accessibilityReduceTransparency",
+    "increaseContrast": "colorSchemeContrast == .increased",
+    "reduceMotion": "accessibilityReduceMotion",
+    "differentiateWithoutColor": "accessibilityDifferentiateWithoutColor"
+  }
+}

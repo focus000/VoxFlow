@@ -6,8 +6,23 @@ license.workspace = true
 rust-version.workspace = true
 description = "End-to-end ASR + FastPolish latency, RTF, WER/CER, and 25-case evaluation CLI harness."
 
+[lib]
+name = "voxflow_bench"
+path = "src/lib.rs"
+
+[[bin]]
+name = "voxflow-bench"
+path = "src/main.rs"
+
 [dependencies]
 voxflow-types.workspace = true
-voxflow-core.workspace = true
+voxflow-hw.workspace = true
+voxflow-ncnn-sys.workspace = true
+voxflow-audio.workspace = true
+voxflow-asr.workspace = true
+voxflow-ctx.workspace = true
+voxflow-dict.workspace = true
 voxflow-polish.workspace = true
+voxflow-core.workspace = true
+serde.workspace = true
 serde_json.workspace = true

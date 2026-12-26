@@ -1,0 +1,177 @@
+{
+  "$schema": "https://design-tokens.github.io/community-group/format/",
+  "meta": {
+    "name": "VoxFlow Cross-Platform Design System",
+    "version": "1.0.0",
+    "targets": ["css", "gtk4", "apple-swiftui-appkit-uikit", "win32-direct2d-acrylic"]
+  },
+  "themes": {
+    "light": {
+      "surface": {
+        "hud": "hsla(40, 14%, 97%, 0.78)",
+        "hudElevated": "hsla(40, 12%, 94%, 0.88)",
+        "companion": "hsl(40, 15%, 98%)",
+        "card": "hsl(0, 0%, 100%)"
+      },
+      "border": {
+        "hairline": "hsla(220, 10%, 12%, 0.09)",
+        "specular": "hsla(0, 0%, 100%, 0.65)"
+      },
+      "ink": {
+        "primary": "hsl(220, 14%, 11%)",
+        "secondary": "hsla(220, 10%, 24%, 0.72)",
+        "ghost": "hsla(220, 10%, 28%, 0.52)"
+      },
+      "signal": {
+        "rec": "hsl(8, 84%, 55%)",
+        "recSoft": "hsla(8, 84%, 55%, 0.14)",
+        "locked": "hsl(34, 90%, 50%)",
+        "lockedSoft": "hsla(34, 90%, 50%, 0.15)",
+        "polish": "hsl(198, 78%, 44%)",
+        "polishSoft": "hsla(198, 78%, 44%, 0.15)",
+        "ok": "hsl(152, 62%, 38%)",
+        "okSoft": "hsla(152, 62%, 38%, 0.14)"
+      },
+      "material": {
+        "backdropBlur": "blur(22px) saturate(175%)",
+        "shadowHud": "0 10px 30px -6px hsla(220, 20%, 10%, 0.16), 0 2px 6px -1px hsla(220, 20%, 10%, 0.08)"
+      }
+    },
+    "dark": {
+      "surface": {
+        "hud": "hsla(220, 12%, 11%, 0.76)",
+        "hudElevated": "hsla(220, 12%, 15%, 0.88)",
+        "companion": "hsl(220, 13%, 9%)",
+        "card": "hsl(220, 12%, 13%)"
+      },
+      "border": {
+        "hairline": "hsla(0, 0%, 100%, 0.12)",
+        "specular": "hsla(0, 0%, 100%, 0.16)"
+      },
+      "ink": {
+        "primary": "hsl(40, 12%, 95%)",
+        "secondary": "hsla(40, 8%, 82%, 0.74)",
+        "ghost": "hsla(40, 6%, 72%, 0.50)"
+      },
+      "signal": {
+        "rec": "hsl(8, 90%, 60%)",
+        "recSoft": "hsla(8, 90%, 60%, 0.18)",
+        "locked": "hsl(36, 94%, 56%)",
+        "lockedSoft": "hsla(36, 94%, 56%, 0.18)",
+        "polish": "hsl(198, 86%, 58%)",
+        "polishSoft": "hsla(198, 86%, 58%, 0.18)",
+        "ok": "hsl(152, 66%, 48%)",
+        "okSoft": "hsla(152, 66%, 48%, 0.18)"
+      },
+      "material": {
+        "backdropBlur": "blur(22px) saturate(175%)",
+        "shadowHud": "0 14px 36px -6px hsla(0, 0%, 0%, 0.52), 0 2px 8px -1px hsla(0, 0%, 0%, 0.36)"
+      }
+    },
+    "reducedTransparency": {
+      "light": {
+        "surfaceHud": "hsl(40, 12%, 96%)",
+        "surfaceHudElevated": "hsl(40, 12%, 93%)",
+        "backdropBlur": "none"
+      },
+      "dark": {
+        "surfaceHud": "hsl(220, 12%, 12%)",
+        "surfaceHudElevated": "hsl(220, 12%, 16%)",
+        "backdropBlur": "none"
+      }
+    },
+    "highContrast": {
+      "borderHairline": "currentColor",
+      "inkSecondary": "var(--vf-ink-primary)",
+      "inkGhost": "var(--vf-ink-primary)"
+    }
+  },
+  "geometry": {
+    "hudHeightCompactPx": 40,
+    "hudWidthCompactPx": 176,
+    "hudWidthLatchedPx": 212,
+    "hudWidthStreamPx": 380,
+    "hudHeightStreamPx": 88,
+    "hudStreamTextMaxHeightPx": 56,
+    "hudRadiusPillPx": 20,
+    "hudBottomOffsetMacPt": 24,
+    "hudBottomOffsetWinLinuxPx": 36,
+    "iosVoiceBarHeightPt": 44,
+    "iosSwipeLockThresholdPt": 28,
+    "iosCompactBreakpointPt": 340,
+    "waveformBarCount": 9
+  },
+  "typography": {
+    "fontSans": "system-ui, -apple-system, \"SF Pro Text\", \"Segoe UI Variable\", \"Inter\", \"PingFang SC\", \"Microsoft YaHei UI\", \"Noto Sans CJK SC\", sans-serif",
+    "fontMono": "ui-monospace, \"SF Mono\", \"Cascadia Mono\", \"JetBrains Mono\", monospace",
+    "sizeMicroPx": 11,
+    "sizeHudPx": 14,
+    "sizeBodyPx": 15,
+    "sizeMobileInputMinPx": 16,
+    "sizeTitlePx": 22,
+    "trackingMicroEm": 0.015,
+    "trackingHudEm": 0,
+    "trackingBodyEm": 0,
+    "trackingTitleEm": -0.02,
+    "leadingHud": 1.38,
+    "leadingBody": 1.5,
+    "leadingTitle": 1.15,
+    "numericVariant": "tabular-nums"
+  },
+  "motion": {
+    "easeOut": "cubic-bezier(0.23, 1, 0.32, 1)",
+    "easeInOut": "cubic-bezier(0.77, 0, 0.175, 1)",
+    "easeSheet": "cubic-bezier(0.32, 0.72, 0, 1)",
+    "triggerCaptureStartMs": 0,
+    "pttToggleHysteresisMs": 220,
+    "durPressMs": 110,
+    "durExitMs": 120,
+    "durEnterMs": 160,
+    "durMorphMs": 180,
+    "durPolishSwapMs": 110,
+    "polishBlurPx": 1.5,
+    "scaleEnterFrom": 0.96,
+    "scalePressActive": 0.97,
+    "scaleExitTo": 0.97,
+    "undoWindowMs": 4000,
+    "lexiconWatchWindowMs": 15000,
+    "noticeHoldMs": 4000,
+    "handsFreePauseCommitMs": 650,
+    "waveformSpring": {
+      "stiffness": 380,
+      "damping": 28
+    },
+    "appleFluidSpringDefault": {
+      "dampingRatio": 1.0,
+      "responseSeconds": 0.32
+    },
+    "appleFluidSpringGesture": {
+      "dampingRatio": 0.82,
+      "responseSeconds": 0.35,
+      "decelerationRate": 0.998,
+      "rubberBandConstant": 0.55
+    },
+    "appleDynamicIslandSpring": {
+      "dampingRatio": 0.85,
+      "responseSeconds": 0.35
+    },
+    "reducedMotion": {
+      "durPressMs": 0,
+      "durEnterMs": 120,
+      "durExitMs": 100,
+      "durMorphMs": 0,
+      "durPolishSwapMs": 0,
+      "polishBlurPx": 0
+    }
+  },
+  "audioMetering": {
+    "dbFloor": -50,
+    "whisperTargetDb": -42,
+    "dbCeiling": -6,
+    "clipLimitDb": 0,
+    "minVisibleBarRatio": 0.08,
+    "maxBarRatio": 1.0,
+    "noiseCalibrationMs": 120,
+    "preRollBufferMs": 300
+  }
+}

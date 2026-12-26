@@ -1,0 +1,369 @@
+{
+  "platform": "windows-win32-direct2d-tsf",
+  "windowContract": {
+    "windowStyles": [
+      "WS_POPUP"
+    ],
+    "extendedStyles": [
+      "WS_EX_LAYERED",
+      "WS_EX_TOPMOST",
+      "WS_EX_TOOLWINDOW",
+      "WS_EX_NOACTIVATE"
+    ],
+    "mouseActivateResponse": "MA_NOACTIVATE",
+    "dwmSystemBackdropType": "DWMSBT_TRANSIENTWINDOW",
+    "dwmSystemBackdropValue": 3,
+    "dwmCornerPreference": "DWMWCP_ROUND",
+    "dwmCornerPreferenceValue": 2,
+    "dpiAwareness": "DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2",
+    "bottomOffsetDip": 36
+  },
+  "geometryDip": {
+    "compactWidth": 176,
+    "compactHeight": 40,
+    "latchedWidth": 212,
+    "streamWidth": 380,
+    "streamHeight": 88,
+    "streamTextMaxHeight": 56,
+    "cornerRadius": 20,
+    "waveformBarCount": 9
+  },
+  "d2dColors": {
+    "light": {
+      "surface": {
+        "hud": {
+          "r": 0.9742,
+          "g": 0.9714,
+          "b": 0.9658,
+          "a": 0.78,
+          "hex": "#f8f8f6"
+        },
+        "hudElevated": {
+          "r": 0.9472,
+          "g": 0.9424,
+          "b": 0.9328,
+          "a": 0.88,
+          "hex": "#f2f0ee"
+        },
+        "companion": {
+          "r": 0.983,
+          "g": 0.981,
+          "b": 0.977,
+          "a": 1,
+          "hex": "#fbfaf9"
+        },
+        "card": {
+          "r": 1,
+          "g": 1,
+          "b": 1,
+          "a": 1,
+          "hex": "#ffffff"
+        }
+      },
+      "border": {
+        "hairline": {
+          "r": 0.108,
+          "g": 0.116,
+          "b": 0.132,
+          "a": 0.09,
+          "hex": "#1c1e22"
+        },
+        "specular": {
+          "r": 1,
+          "g": 1,
+          "b": 1,
+          "a": 0.65,
+          "hex": "#ffffff"
+        }
+      },
+      "ink": {
+        "primary": {
+          "r": 0.0946,
+          "g": 0.1049,
+          "b": 0.1254,
+          "a": 1,
+          "hex": "#181b20"
+        },
+        "secondary": {
+          "r": 0.216,
+          "g": 0.232,
+          "b": 0.264,
+          "a": 0.72,
+          "hex": "#373b43"
+        },
+        "ghost": {
+          "r": 0.252,
+          "g": 0.2707,
+          "b": 0.308,
+          "a": 0.52,
+          "hex": "#40454f"
+        }
+      },
+      "signal": {
+        "rec": {
+          "r": 0.928,
+          "g": 0.2728,
+          "b": 0.172,
+          "a": 1,
+          "hex": "#ed462c"
+        },
+        "recSoft": {
+          "r": 0.928,
+          "g": 0.2728,
+          "b": 0.172,
+          "a": 0.14,
+          "hex": "#ed462c"
+        },
+        "locked": {
+          "r": 0.95,
+          "g": 0.56,
+          "b": 0.05,
+          "a": 1,
+          "hex": "#f28f0d"
+        },
+        "lockedSoft": {
+          "r": 0.95,
+          "g": 0.56,
+          "b": 0.05,
+          "a": 0.15,
+          "hex": "#f28f0d"
+        },
+        "polish": {
+          "r": 0.0968,
+          "g": 0.5773,
+          "b": 0.7832,
+          "a": 1,
+          "hex": "#1993c8"
+        },
+        "polishSoft": {
+          "r": 0.0968,
+          "g": 0.5773,
+          "b": 0.7832,
+          "a": 0.15,
+          "hex": "#1993c8"
+        },
+        "ok": {
+          "r": 0.1444,
+          "g": 0.6156,
+          "b": 0.3957,
+          "a": 1,
+          "hex": "#259d65"
+        },
+        "okSoft": {
+          "r": 0.1444,
+          "g": 0.6156,
+          "b": 0.3957,
+          "a": 0.14,
+          "hex": "#259d65"
+        }
+      }
+    },
+    "dark": {
+      "surface": {
+        "hud": {
+          "r": 0.0968,
+          "g": 0.1056,
+          "b": 0.1232,
+          "a": 0.76,
+          "hex": "#191b1f"
+        },
+        "hudElevated": {
+          "r": 0.132,
+          "g": 0.144,
+          "b": 0.168,
+          "a": 0.88,
+          "hex": "#22252b"
+        },
+        "companion": {
+          "r": 0.0783,
+          "g": 0.0861,
+          "b": 0.1017,
+          "a": 1,
+          "hex": "#14161a"
+        },
+        "card": {
+          "r": 0.1144,
+          "g": 0.1248,
+          "b": 0.1456,
+          "a": 1,
+          "hex": "#1d2025"
+        }
+      },
+      "border": {
+        "hairline": {
+          "r": 1,
+          "g": 1,
+          "b": 1,
+          "a": 0.12,
+          "hex": "#ffffff"
+        },
+        "specular": {
+          "r": 1,
+          "g": 1,
+          "b": 1,
+          "a": 0.16,
+          "hex": "#ffffff"
+        }
+      },
+      "ink": {
+        "primary": {
+          "r": 0.956,
+          "g": 0.952,
+          "b": 0.944,
+          "a": 1,
+          "hex": "#f4f3f1"
+        },
+        "secondary": {
+          "r": 0.8344,
+          "g": 0.8248,
+          "b": 0.8056,
+          "a": 0.74,
+          "hex": "#d5d2cd"
+        },
+        "ghost": {
+          "r": 0.7368,
+          "g": 0.7256,
+          "b": 0.7032,
+          "a": 0.5,
+          "hex": "#bcb9b3"
+        }
+      },
+      "signal": {
+        "rec": {
+          "r": 0.96,
+          "g": 0.336,
+          "b": 0.24,
+          "a": 1,
+          "hex": "#f5563d"
+        },
+        "recSoft": {
+          "r": 0.96,
+          "g": 0.336,
+          "b": 0.24,
+          "a": 0.18,
+          "hex": "#f5563d"
+        },
+        "locked": {
+          "r": 0.9736,
+          "g": 0.6427,
+          "b": 0.1464,
+          "a": 1,
+          "hex": "#f8a425"
+        },
+        "lockedSoft": {
+          "r": 0.9736,
+          "g": 0.6427,
+          "b": 0.1464,
+          "a": 0.18,
+          "hex": "#f8a425"
+        },
+        "polish": {
+          "r": 0.2188,
+          "g": 0.7245,
+          "b": 0.9412,
+          "a": 1,
+          "hex": "#38b9f0"
+        },
+        "polishSoft": {
+          "r": 0.2188,
+          "g": 0.7245,
+          "b": 0.9412,
+          "a": 0.18,
+          "hex": "#38b9f0"
+        },
+        "ok": {
+          "r": 0.1632,
+          "g": 0.7968,
+          "b": 0.5011,
+          "a": 1,
+          "hex": "#2acb80"
+        },
+        "okSoft": {
+          "r": 0.1632,
+          "g": 0.7968,
+          "b": 0.5011,
+          "a": 0.18,
+          "hex": "#2acb80"
+        }
+      }
+    },
+    "reducedTransparency": {
+      "lightSurfaceHud": {
+        "h": 40,
+        "s": 0.12,
+        "l": 0.96,
+        "r": 0.9648,
+        "g": 0.9616,
+        "b": 0.9552,
+        "a": 1,
+        "r255": 246,
+        "g255": 245,
+        "b255": 244,
+        "hex": "#f6f5f4",
+        "rgbaCss": "rgb(246, 245, 244)",
+        "raw": "hsl(40, 12%, 96%)"
+      },
+      "darkSurfaceHud": {
+        "h": 220,
+        "s": 0.12,
+        "l": 0.12,
+        "r": 0.1056,
+        "g": 0.1152,
+        "b": 0.1344,
+        "a": 1,
+        "r255": 27,
+        "g255": 29,
+        "b255": 34,
+        "hex": "#1b1d22",
+        "rgbaCss": "rgb(27, 29, 34)",
+        "raw": "hsl(220, 12%, 12%)"
+      }
+    }
+  },
+  "directWriteTypography": {
+    "primaryFontFamilies": [
+      "Segoe UI Variable Text",
+      "Microsoft YaHei UI"
+    ],
+    "monoFontFamily": "Cascadia Mono",
+    "openTypeTabularFiguresTag": "tnum",
+    "sizesDip": {
+      "micro": 11,
+      "hud": 14,
+      "body": 15,
+      "title": 22
+    },
+    "lineHeightMultiplier": 1.38,
+    "scaleByUiSettingsTextScaleFactor": true
+  },
+  "motion": {
+    "triggerCaptureStartMs": 0,
+    "pttToggleHysteresisMs": 220,
+    "enterMs": 160,
+    "exitMs": 120,
+    "morphMs": 180,
+    "pressMs": 110,
+    "polishSwapMs": 110,
+    "polishGaussianBlurDip": 1.5,
+    "cubicBezierOut": [
+      0.23,
+      1,
+      0.32,
+      1
+    ],
+    "scaleEnterFrom": 0.96,
+    "waveformSpring": {
+      "stiffness": 380,
+      "damping": 28
+    },
+    "reducedMotionSpiFlag": "SPI_GETCLIENTAREAANIMATION",
+    "reducedMotion": {
+      "durPressMs": 0,
+      "durEnterMs": 120,
+      "durExitMs": 100,
+      "durMorphMs": 0,
+      "durPolishSwapMs": 0,
+      "polishBlurPx": 0
+    }
+  }
+}
