@@ -163,11 +163,12 @@ mod tests {
         let status = query_local_status(None).expect("hardware auto-profile");
         assert!(!status.capabilities.cpu_brand.is_empty());
 
-        let zh_wav = Path::new("/home/antigravity/voxflow/models/sense-voice-int8/test_wavs/zh.wav");
+        let zh_wav = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../models/sense-voice-int8/test_wavs/zh.wav");
         assert!(zh_wav.is_file(), "expected real zh.wav model test fixture");
 
         let direct_report =
-            transcribe_wav_file(zh_wav, Some("org.telegram.desktop")).expect("transcribe zh.wav");
+            transcribe_wav_file(&zh_wav, Some("org.telegram.desktop")).expect("transcribe zh.wav");
         assert_eq!(direct_report.context_profile, AppContextProfile::ChatMessaging);
         assert!(!direct_report.polished_text.trim().is_empty());
 

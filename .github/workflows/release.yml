@@ -146,6 +146,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build pkg-config curl git zip file python3 \
+            libasound2-dev libvulkan1 mesa-vulkan-drivers \
             mingw-w64 gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix
 
       - name: Fetch third-party C++ sources for static ncnn SimpleVK build
@@ -193,6 +194,9 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download built release artifacts
         uses: actions/download-artifact@v4
         with:
@@ -219,11 +223,25 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           OVERWRITE="${{ inputs.overwrite_assets || false }}"
+          NOTES_FILE="/tmp/vf-release-notes.md"
+          {
+            printf '## VoxFlow %s\n\n' "${TAG}"
+            printf '100%% local, zero-configuration voice input method for Linux (`Fcitx5` / `IBus`), Windows 10/11 (`TSF` COM IME + Win32 Acrylic Daemon), macOS 15+ (`InputMethodKit` + CoreML ANE), and iOS 18+ (`UIInputViewController` Keyboard Extension + `256 KB` POSIX `mmap` `SeqLock` + Dynamic Island).\n\n'
+            printf '### One-Line Zero-Config Desktop Install\n\n'
+            printf -- '- **Linux (`x86_64`, `Fcitx5` & `IBus`)**:\n  ```bash\n  curl -fsSL https://github.com/%s/releases/download/%s/voxflow-%s-linux-x86_64.tar.gz | tar -xz -C /tmp && /tmp/voxflow-%s-linux-x86_64/install-linux.sh --user\n  ```\n' "${GITHUB_REPOSITORY}" "${TAG}" "${TAG}" "${TAG}"
+            printf -- '- **Windows 10 / 11 (`x86_64`, `TSF` IME + Win32 Daemon)**:\n  ```powershell\n  powershell -NoProfile -ExecutionPolicy Bypass -Command "$z=\\"$env:TEMP\\vf.zip\\"; $d=\\"$env:TEMP\\vf\\"; curl.exe -fsSLo $z https://github.com/%s/releases/download/%s/voxflow-%s-windows-x86_64.zip; Expand-Archive -Force $z $d; & \\"$d\\voxflow-%s-windows-x86_64\\install-windows.ps1\\""\n  ```\n' "${GITHUB_REPOSITORY}" "${TAG}" "${TAG}" "${TAG}"
+            printf -- '- **macOS 15+ (`arm64` + `x86_64`)**: Run `xattr -cr VoxFlow.app && cp -R VoxFlow.app ~/Library/Input\\ Methods/` (or `./platforms/macos/build-macos.sh --install`), then enable **VoxFlow** in **System Settings -> Keyboard -> Input Sources**.\n'
+            printf -- '- **iOS 18+ (`A15..A19`)**: Follow [`docs/INSTALL_IOS.md`](https://github.com/%s/blob/%s/docs/INSTALL_IOS.md) for single-setting `VOXFLOW_APP_GROUP` signing, **Allow Full Access** (`ipc.shm` `mmap` sandbox requirement with `0` network calls), and Dynamic Island session arming.\n\n' "${GITHUB_REPOSITORY}" "${TAG}"
+            printf '### SHA-256 Checksums (`SHA256SUMS.txt`)\n\n```text\n'
+            cat /tmp/vf-publish/SHA256SUMS.txt
+            printf '```\n'
+          } > "${NOTES_FILE}"
+
           if ! gh release view "${TAG}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release create "${TAG}" /tmp/vf-publish/* \
               -R "${GITHUB_REPOSITORY}" \
               --title "VoxFlow ${TAG}" \
-              --generate-notes
+              --notes-file "${NOTES_FILE}"
           elif [[ "${OVERWRITE}" == "true" ]]; then
             gh release upload "${TAG}" /tmp/vf-publish/* -R "${GITHUB_REPOSITORY}" --clobber
           else

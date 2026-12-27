@@ -385,10 +385,10 @@ mod tests {
             .expect("probe_windows_status_report must succeed");
         assert_eq!(status.tsf_named_pipe, r"\\.\pipe\VoxFlowTSF_1");
 
-        let en_wav =
-            std::path::Path::new("/home/antigravity/voxflow/models/sense-voice-int8/test_wavs/en.wav");
+        let en_wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../models/sense-voice-int8/test_wavs/en.wav");
         if en_wav.exists() {
-            let mut pcm = voxflow_audio::read_wav_16khz_mono(en_wav)
+            let mut pcm = voxflow_audio::read_wav_16khz_mono(&en_wav)
                 .expect("read_wav_16khz_mono must decode en.wav");
             assert!(pcm.len() > 16_000);
             let mut chain =
@@ -398,7 +398,7 @@ mod tests {
 
             if !cfg!(debug_assertions) && status.models_discovered {
                 let report =
-                    crate::daemon_win32::transcribe_and_polish_wav_file(en_wav, "Code.exe")
+                    crate::daemon_win32::transcribe_and_polish_wav_file(&en_wav, "Code.exe")
                         .expect("real ncnn WAV transcription + FastPolish must succeed");
                 assert!(!report.polished_text.trim().is_empty());
             }

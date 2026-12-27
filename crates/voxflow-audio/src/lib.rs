@@ -239,9 +239,10 @@ mod tests {
         let decoded32 = decode_wav_bytes(&f32_bytes).unwrap();
         assert_eq!(decoded32.samples, orig);
 
-        let obama_path = std::path::Path::new("/home/antigravity/voxflow/models/test-wavs/Obama.wav");
+        let obama_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/test-wavs/Obama.wav");
         if obama_path.exists() {
-            let samples_16k = read_wav_16khz_mono(obama_path).expect("decode real Obama.wav");
+            let samples_16k = read_wav_16khz_mono(&obama_path).expect("decode real Obama.wav");
             assert!(samples_16k.len() > 16_000, "Obama.wav must contain > 1s of 16 kHz audio");
         }
 
