@@ -209,7 +209,6 @@ public final class CoreMLANERunner: @unchecked Sendable {
     private var finalASRModel: MLModel?
     private var editTaggerModel: MLModel?
     private var slmRewriterModel: MLModel?
-    @available(iOS 18.0, macOS 15.0, *)
     private var slmKVState: AnyObject?
     #endif
 

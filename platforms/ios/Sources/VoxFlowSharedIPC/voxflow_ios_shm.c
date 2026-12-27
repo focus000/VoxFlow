@@ -13,6 +13,7 @@
 
 #if defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
+#include <mach/mach.h>
 #endif
 
 #define VF_IOS_SHM_MAGIC_INIT_LOCK 0x56465347u
@@ -830,4 +831,17 @@ uint64_t vf_ios_shm_read_extension_dirty_bytes(const VfIosShmRegion *region) {
         return 0u;
     }
     return __atomic_load_n(&region->layout->telemetry.extension_dirty_bytes, __ATOMIC_ACQUIRE);
+}
+
+uint64_t vf_ios_current_phys_footprint_bytes(void) {
+#if defined(__APPLE__)
+    task_vm_info_data_t info;
+    memset(&info, 0, sizeof(info));
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    kern_return_t kr = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count);
+    if (kr == KERN_SUCCESS) {
+        return (uint64_t)info.phys_footprint;
+    }
+#endif
+    return 0u;
 }

@@ -422,6 +422,33 @@ void vf_ios_shm_record_extension_dirty_bytes(VfIosShmRegion *region, uint64_t di
 /** Reads extension dirty RAM footprint reported in `ipc.shm`. */
 uint64_t vf_ios_shm_read_extension_dirty_bytes(const VfIosShmRegion *region);
 
+/** Queries the calling process's dirty resident footprint (`TASK_VM_INFO.phys_footprint`) on Apple platforms. */
+uint64_t vf_ios_current_phys_footprint_bytes(void);
+
+static inline const char *vf_ios_field_context_before_ptr(const VfIosFieldContextSlot *slot) {
+    return slot != NULL ? slot->before_input_utf8 : NULL;
+}
+
+static inline const char *vf_ios_field_context_after_ptr(const VfIosFieldContextSlot *slot) {
+    return slot != NULL ? slot->after_input_utf8 : NULL;
+}
+
+static inline const char *vf_ios_field_context_selected_ptr(const VfIosFieldContextSlot *slot) {
+    return slot != NULL ? slot->selected_text_utf8 : NULL;
+}
+
+static inline const char *vf_ios_transcript_partial_ptr(const VfIosTranscriptSlot *slot) {
+    return slot != NULL ? slot->partial_utf8 : NULL;
+}
+
+static inline const char *vf_ios_transcript_raw_ptr(const VfIosTranscriptSlot *slot) {
+    return slot != NULL ? slot->raw_transcript_utf8 : NULL;
+}
+
+static inline const char *vf_ios_transcript_polished_ptr(const VfIosTranscriptSlot *slot) {
+    return slot != NULL ? slot->polished_commit_utf8 : NULL;
+}
+
 #ifdef __cplusplus
 }
 #endif

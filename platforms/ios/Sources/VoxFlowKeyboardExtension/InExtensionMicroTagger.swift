@@ -6,10 +6,6 @@ import os
 import CoreML
 #endif
 
-#if canImport(Darwin)
-import Darwin.Mach
-#endif
-
 /// Read-only `mmap` CoreML LUT4 micro-tagger for offline selected-text cleanup inside `VoxFlowKeyboardExtension`.
 /// Enforces `< 5 MB` dirty heap delta and `< 24 MB` total extension `phys_footprint` against iOS Jetsam limits.
 public actor InExtensionMicroTagger {
@@ -26,19 +22,7 @@ public actor InExtensionMicroTagger {
 
     /// Queries the current process dirty resident memory (`TASK_VM_INFO.phys_footprint`) counted by iOS Jetsam.
     public nonisolated static func currentDirtyFootprintBytes() -> UInt64 {
-        #if canImport(Darwin) && (os(iOS) || os(macOS))
-        var info = task_vm_info_data_t()
-        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
-        let kr: kern_return_t = withUnsafeMutablePointer(to: &info) { infoPtr in
-            infoPtr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
-                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), intPtr, &count)
-            }
-        }
-        if kr == KERN_SUCCESS {
-            return UInt64(info.phys_footprint)
-        }
-        #endif
-        return 0
+        vf_ios_current_phys_footprint_bytes()
     }
 
     public func unload() {
