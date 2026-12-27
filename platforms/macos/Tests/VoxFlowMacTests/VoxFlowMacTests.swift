@@ -325,6 +325,7 @@ struct VoxFlowDeadlockRegressionTests {
             .appendingPathComponent("voxflow_stress_lexicon_\(UUID().uuidString).json")
         defer {
             try? FileManager.default.removeItem(at: tempLexiconURL)
+            UserDefaults.standard.removeObject(forKey: "com.voxflow.macos.welcomeCompleted")
         }
 
         let override = SpeechTranscriberOverride(
@@ -356,22 +357,12 @@ struct VoxFlowDeadlockRegressionTests {
 
         let wallStartNanos = DispatchTime.now().uptimeNanoseconds
 
-        let audioGroup = DispatchGroup()
-        for _ in 0..<4 {
-            audioGroup.enter()
-            DispatchQueue.global(qos: .userInteractive).async {
-                for _ in 0..<200 {
-                    onPCM?(speechPCM, 16_000)
-                    let observed = coord.inFlightPCMChunkCount
-                    maxInFlightBox.withLock { currentMax in
-                        if observed > currentMax {
-                            currentMax = observed
-                        }
-                    }
-                }
-                audioGroup.leave()
-            }
-        }
+        let audioGroup = Self.startBackgroundAudioFlood(
+            onPCM: onPCM,
+            speechPCM: speechPCM,
+            coord: coord,
+            maxInFlightBox: maxInFlightBox
+        )
 
         var syntheticClock = MonotonicMillis.now().rawValue + 1_000
         for iter in 0..<200 {
@@ -413,11 +404,7 @@ struct VoxFlowDeadlockRegressionTests {
             }
         }
 
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            audioGroup.notify(queue: .main) {
-                continuation.resume()
-            }
-        }
+        await Self.awaitDispatchGroup(audioGroup)
         _ = coord.handleEscapeKey(at: MonotonicMillis(syntheticClock + 100))
         await coord.drainPendingEvents()
 
@@ -458,5 +445,38 @@ struct VoxFlowDeadlockRegressionTests {
         #expect(coord.sessionStateTag == .idle)
 
         coord.closeWelcomeWindow()
+    }
+
+    private static func startBackgroundAudioFlood(
+        onPCM: (@Sendable (_ samples: [Float], _ sampleRateHz: UInt32) -> Void)?,
+        speechPCM: [Float],
+        coord: VoxFlowCoordinator,
+        maxInFlightBox: OSAllocatedUnfairLock<Int>
+    ) -> DispatchGroup {
+        let group = DispatchGroup()
+        for _ in 0..<4 {
+            group.enter()
+            DispatchQueue.global(qos: .userInteractive).async {
+                for _ in 0..<200 {
+                    onPCM?(speechPCM, 16_000)
+                    let observed = coord.inFlightPCMChunkCount
+                    maxInFlightBox.withLock { currentMax in
+                        if observed > currentMax {
+                            currentMax = observed
+                        }
+                    }
+                }
+                group.leave()
+            }
+        }
+        return group
+    }
+
+    private static func awaitDispatchGroup(_ group: DispatchGroup) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            group.notify(queue: DispatchQueue.global(qos: .userInteractive)) {
+                continuation.resume()
+            }
+        }
     }
 }

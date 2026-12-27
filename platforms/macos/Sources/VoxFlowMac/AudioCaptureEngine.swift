@@ -373,25 +373,41 @@ public final class AudioCaptureEngine {
     }
 
     private func armCaptureWatchdog(frameTracker: AtomicTimestampBox) {
-        let timer = DispatchSource.makeTimerSource(queue: processingQueue)
+        let timer = Self.makeCaptureWatchdogTimer(
+            queue: processingQueue,
+            frameTracker: frameTracker,
+            engine: self
+        )
+        cleanup.setWatchdogTimer(timer)
+    }
+
+    // Build DispatchSourceHandler from a nonisolated static context so Swift 6 SE-0423 never injects a MainActor runtime trap onto processingQueue.
+    nonisolated private static func makeCaptureWatchdogTimer(
+        queue: DispatchQueue,
+        frameTracker: AtomicTimestampBox,
+        engine: AudioCaptureEngine
+    ) -> DispatchSourceTimer {
+        let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(
-            deadline: .now() + Self.callbackWatchdogSeconds,
+            deadline: .now() + callbackWatchdogSeconds,
             repeating: 0.4
         )
-        timer.setEventHandler { [weak self] in
+        timer.setEventHandler { [weak engine] in
             let elapsedNanos = DispatchTime.now().uptimeNanoseconds &- frameTracker.read()
             let elapsedSeconds = Double(elapsedNanos) / 1_000_000_000.0
-            guard elapsedSeconds > Self.callbackWatchdogSeconds else { return }
-            Task { @MainActor [weak self] in
-                guard let self, self.isStreamCapturing else { return }
-                if !Self.isAudioDeviceAlive(self.activeInputDeviceID) {
-                    self.stopCapture()
-                    self.onMicDisconnected?()
+            guard elapsedSeconds > callbackWatchdogSeconds else { return }
+            DispatchQueue.main.async { [weak engine] in
+                MainActor.assumeIsolated {
+                    guard let engine, engine.isStreamCapturing else { return }
+                    if !isAudioDeviceAlive(engine.activeInputDeviceID) {
+                        engine.stopCapture()
+                        engine.onMicDisconnected?()
+                    }
                 }
             }
         }
         timer.resume()
-        cleanup.setWatchdogTimer(timer)
+        return timer
     }
 
     // AirPods Pro / macOS Bluetooth HFP erratum (Voxt #4909): starting capture 5-15s after stopping produces 500ms of digital zeros.

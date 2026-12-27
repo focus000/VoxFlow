@@ -315,7 +315,10 @@ public final class VoxFlowCoordinator {
 
     /// Suspends until all currently queued `sessionQueue` operations and their `@MainActor` UI callbacks complete.
     public func drainPendingEvents() async {
-        let queue = self.sessionQueue
+        await Self.awaitSessionQueueDrain(queue: sessionQueue)
+    }
+
+    nonisolated private static func awaitSessionQueueDrain(queue: DispatchQueue) async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             queue.async {
                 DispatchQueue.main.async {
@@ -549,8 +552,20 @@ public final class VoxFlowCoordinator {
 
     private func enqueueSession(_ operation: @escaping @Sendable (VoxCoreSession) -> Void) {
         guard let session = coreSession else { return }
-        let queue = self.sessionQueue
-        let shadowBox = self.shadowStateBox
+        Self.scheduleSessionOperation(
+            queue: sessionQueue,
+            session: session,
+            shadowBox: shadowStateBox,
+            operation: operation
+        )
+    }
+
+    nonisolated private static func scheduleSessionOperation(
+        queue: DispatchQueue,
+        session: VoxCoreSession,
+        shadowBox: OSAllocatedUnfairLock<VoxSessionStateTag>,
+        operation: @escaping @Sendable (VoxCoreSession) -> Void
+    ) {
         queue.async {
             operation(session)
             let updated = session.stateTag
@@ -558,7 +573,7 @@ public final class VoxFlowCoordinator {
         }
     }
 
-    private nonisolated static func drainSessionObservationsIfNeeded(
+    nonisolated private static func drainSessionObservationsIfNeeded(
         session: VoxCoreSession,
         coordinator: VoxFlowCoordinator?
     ) {
@@ -626,34 +641,12 @@ public final class VoxFlowCoordinator {
     }
 
     private func wireSubsystems() {
-        let sessionRef = self.coreSession
-        let queue = self.sessionQueue
-        let gate = self.pcmBackpressureGate
-        let shadowBox = self.shadowStateBox
-
-        audioEngine.onPCMFrames = { samples, sampleRate in
-            guard let sessionRef, !samples.isEmpty, gate.tryAcquire() else { return }
-            let capturedAt = MonotonicMillis.now()
-            queue.async {
-                defer { gate.release() }
-                samples.withUnsafeBufferPointer { buf in
-                    if sessionRef.isMicActive {
-                        try? sessionRef.pushAudio(
-                            samples: buf,
-                            sampleRate: SampleRateHz(sampleRate),
-                            at: capturedAt
-                        )
-                    } else {
-                        try? sessionRef.feedPrerollPCM(
-                            samples: buf,
-                            sampleRate: SampleRateHz(sampleRate)
-                        )
-                    }
-                }
-                let updated = sessionRef.stateTag
-                shadowBox.withLock { $0 = updated }
-            }
-        }
+        audioEngine.onPCMFrames = Self.makePCMFrameCallback(
+            session: coreSession,
+            queue: sessionQueue,
+            gate: pcmBackpressureGate,
+            shadowBox: shadowStateBox
+        )
 
         audioEngine.onMicDisconnected = { [weak self] in
             guard let self else { return }
@@ -713,6 +706,37 @@ public final class VoxFlowCoordinator {
         }
     }
 
+    nonisolated private static func makePCMFrameCallback(
+        session: VoxCoreSession?,
+        queue: DispatchQueue,
+        gate: PCMBackpressureGate,
+        shadowBox: OSAllocatedUnfairLock<VoxSessionStateTag>
+    ) -> (@Sendable (_ samples: [Float], _ sampleRateHz: UInt32) -> Void) {
+        { samples, sampleRate in
+            guard let session, !samples.isEmpty, gate.tryAcquire() else { return }
+            let capturedAt = MonotonicMillis.now()
+            queue.async {
+                defer { gate.release() }
+                samples.withUnsafeBufferPointer { buf in
+                    if session.isMicActive {
+                        try? session.pushAudio(
+                            samples: buf,
+                            sampleRate: SampleRateHz(sampleRate),
+                            at: capturedAt
+                        )
+                    } else {
+                        try? session.feedPrerollPCM(
+                            samples: buf,
+                            sampleRate: SampleRateHz(sampleRate)
+                        )
+                    }
+                }
+                let updated = session.stateTag
+                shadowBox.withLock { $0 = updated }
+            }
+        }
+    }
+
     private func captureCurrentEditorContext() -> EditorContextSnapshot {
         if let imk = activeIMKController {
             let ctx = imk.captureEditorContext()
@@ -730,10 +754,25 @@ public final class VoxFlowCoordinator {
 
     private func startMonotonicTickTimer() {
         guard let sessionRef = coreSession else { return }
-        let shadowBox = self.shadowStateBox
-        let timer = DispatchSource.makeTimerSource(queue: sessionQueue)
+        let timer = Self.makeSessionTickTimer(
+            queue: sessionQueue,
+            sessionRef: sessionRef,
+            shadowBox: shadowStateBox,
+            coordinator: self
+        )
+        timerCleanup.replace(timer)
+    }
+
+    // Build DispatchSourceHandler from a nonisolated static context so Swift 6 SE-0423 never injects a MainActor runtime trap onto sessionQueue.
+    nonisolated private static func makeSessionTickTimer(
+        queue: DispatchQueue,
+        sessionRef: VoxCoreSession,
+        shadowBox: OSAllocatedUnfairLock<VoxSessionStateTag>,
+        coordinator: VoxFlowCoordinator
+    ) -> DispatchSourceTimer {
+        let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + 0.25, repeating: 0.25)
-        timer.setEventHandler { [weak self] in
+        timer.setEventHandler { [weak coordinator] in
             let currentState = sessionRef.stateTag
             guard currentState != .idle else {
                 shadowBox.withLock { $0 = .idle }
@@ -741,27 +780,27 @@ public final class VoxFlowCoordinator {
             }
             let now = MonotonicMillis.now()
             try? sessionRef.tickTimer(at: now)
-            Self.drainSessionObservationsIfNeeded(session: sessionRef, coordinator: self)
+            drainSessionObservationsIfNeeded(session: sessionRef, coordinator: coordinator)
             let updatedState = sessionRef.stateTag
             shadowBox.withLock { $0 = updatedState }
 
             if updatedState == .committedWatch {
-                DispatchQueue.main.async { [weak self] in
+                DispatchQueue.main.async { [weak coordinator] in
                     MainActor.assumeIsolated {
-                        guard let self,
-                              self.activeIMKController == nil,
-                              !self.activeContextIsSecure,
-                              !self.isWelcomeSandboxActive,
-                              let axSlice = self.axInjector.readFocusedValueSlice()
+                        guard let coordinator,
+                              coordinator.activeIMKController == nil,
+                              !coordinator.activeContextIsSecure,
+                              !coordinator.isWelcomeSandboxActive,
+                              let axSlice = coordinator.axInjector.readFocusedValueSlice()
                         else {
                             return
                         }
-                        self.observePostCommitSurroundingEdit(axSlice, at: .now())
+                        coordinator.observePostCommitSurroundingEdit(axSlice, at: .now())
                     }
                 }
             }
         }
         timer.resume()
-        timerCleanup.replace(timer)
+        return timer
     }
 }
