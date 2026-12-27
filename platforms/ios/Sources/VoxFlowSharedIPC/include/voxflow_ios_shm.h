@@ -112,7 +112,7 @@ enum VfIosShmStatus {
 };
 
 /** `64 B` cache-line aligned atomic `SeqLock` header at byte offset `0`. */
-typedef struct __attribute__((aligned(64))) VfIosShmHeader {
+typedef struct VfIosShmHeader {
     uint32_t magic;
     uint32_t version;
     uint32_t kb_seq;
@@ -128,7 +128,7 @@ typedef struct __attribute__((aligned(64))) VfIosShmHeader {
 } VfIosShmHeader;
 
 /** `64 B` 60/120Hz 9-bar perceptual waveform + dBFS snapshot. */
-typedef struct __attribute__((aligned(64))) VfIosWaveformFrame {
+typedef struct VfIosWaveformFrame {
     uint64_t frame_seq;
     uint64_t session_id;
     uint64_t elapsed_ms;
@@ -137,12 +137,12 @@ typedef struct __attribute__((aligned(64))) VfIosWaveformFrame {
 } VfIosWaveformFrame;
 
 /** `4 KB` (`4,096 B`) waveform ring (`slots[0]` = latest SeqLock snapshot, `slots[1..63]` = 120Hz history). */
-typedef struct __attribute__((aligned(64))) VfIosWaveformRegion {
+typedef struct VfIosWaveformRegion {
     VfIosWaveformFrame slots[VF_IOS_WAVEFORM_RING_SLOTS];
 } VfIosWaveformRegion;
 
 /** `32 KB` (`32,768 B`) Keyboard -> App active field context & command payload (`kb_seq`). */
-typedef struct __attribute__((aligned(64))) VfIosFieldContextSlot {
+typedef struct VfIosFieldContextSlot {
     uint64_t cmd_gen;
     uint64_t timestamp_ms;
     uint32_t cmd_tag;
@@ -166,7 +166,7 @@ typedef struct __attribute__((aligned(64))) VfIosFieldContextSlot {
 } VfIosFieldContextSlot;
 
 /** `32 KB` (`32,768 B`) App -> Keyboard streaming ghost partial & final polished commit payload (`app_text_seq`). */
-typedef struct __attribute__((aligned(64))) VfIosTranscriptSlot {
+typedef struct VfIosTranscriptSlot {
     uint64_t session_id;
     uint64_t commit_gen;
     uint64_t partial_gen;
@@ -192,13 +192,13 @@ typedef struct __attribute__((aligned(64))) VfIosTranscriptSlot {
 } VfIosTranscriptSlot;
 
 /** `64 KB` (`65,536 B`) combined UTF-8 field context + streaming partial + commit slots. */
-typedef struct __attribute__((aligned(64))) VfIosTextSlotsRegion {
+typedef struct VfIosTextSlotsRegion {
     VfIosFieldContextSlot field_context;
     VfIosTranscriptSlot transcript;
 } VfIosTextSlotsRegion;
 
 /** `180 KB` (`184,320 B`) 16 kHz mono `f32` PCM pre-roll & audio handoff ring. */
-typedef struct __attribute__((aligned(64))) VfIosPcmPreRollRegion {
+typedef struct VfIosPcmPreRollRegion {
     uint64_t write_cursor;
     uint64_t last_capture_ns;
     uint32_t sample_rate_hz;
@@ -219,7 +219,7 @@ typedef struct VfIosLexiconEntrySlot {
 } VfIosLexiconEntrySlot;
 
 /** `8,128 B` latency telemetry & implicit `UserLexicon` SPSC observation slab completing `256 KB`. */
-typedef struct __attribute__((aligned(64))) VfIosTelemetrySlabRegion {
+typedef struct VfIosTelemetrySlabRegion {
     uint64_t lexicon_write_idx;
     uint64_t lexicon_read_idx;
     uint64_t extension_dirty_bytes;
@@ -236,7 +236,7 @@ typedef struct __attribute__((aligned(64))) VfIosTelemetrySlabRegion {
 } VfIosTelemetrySlabRegion;
 
 /** Exact `256 KB` (`262,144 B`) memory-mapped layout of `group.com.voxflow.shared/ipc.shm`. */
-typedef struct __attribute__((aligned(64))) VfIosShmLayout {
+typedef struct VfIosShmLayout {
     VfIosShmHeader header;
     VfIosWaveformRegion waveform;
     VfIosTextSlotsRegion text_slots;

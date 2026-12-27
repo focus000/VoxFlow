@@ -328,7 +328,8 @@ public struct ShmFileMapping: ~Copyable {
     }
 
     deinit {
-        vf_ios_shm_close(&raw)
+        var regionCopy = raw
+        vf_ios_shm_close(&regionCopy)
     }
 }
 

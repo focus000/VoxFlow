@@ -403,7 +403,7 @@ public final class AudioCaptureEngine {
             defer { rawStorage.deallocate() }
 
             let usagePtr = rawStorage.assumingMemoryBound(to: AudioHardwareIOProcStreamUsage.self)
-            usagePtr.pointee.mIOProc = UnsafeMutableRawPointer(mutating: UnsafeRawPointer(procID))
+            usagePtr.pointee.mIOProc = unsafeBitCast(procID, to: UnsafeMutableRawPointer.self)
             usagePtr.pointee.mNumberStreams = UInt32(streamCount)
 
             var propAddr = AudioObjectPropertyAddress(

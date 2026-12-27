@@ -355,7 +355,6 @@ public final class VoxFlowIMKController: IMKInputController, @unchecked Sendable
 
     @MainActor
     private func activeTextClient() -> (any IMKTextInput)? {
-        guard let rawClient = client() else { return nil }
-        return rawClient as? (any IMKTextInput)
+        client()
     }
 }
