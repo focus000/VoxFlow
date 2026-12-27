@@ -501,25 +501,26 @@ public final class VoxFlowSharedRing: @unchecked Sendable {
         let hostBundle = withUnsafeBytes(of: &slot.host_bundle_utf8) { raw in
             Self.decodeUTF8Slice(raw, byteCount: Int(slot.host_bundle_len))
         }
-        let before = withUnsafePointer(to: &slot) { ptr in
-            Self.decodeUTF8Pointer(
-                vf_ios_field_context_before_ptr(ptr),
-                byteCount: Int(slot.before_len),
-                maxCapacity: Int(VF_IOS_BEFORE_INPUT_CAP)
-            )
-        }
-        let after = withUnsafePointer(to: &slot) { ptr in
-            Self.decodeUTF8Pointer(
-                vf_ios_field_context_after_ptr(ptr),
-                byteCount: Int(slot.after_len),
-                maxCapacity: Int(VF_IOS_AFTER_INPUT_CAP)
-            )
-        }
-        let selected = withUnsafePointer(to: &slot) { ptr in
-            Self.decodeUTF8Pointer(
-                vf_ios_field_context_selected_ptr(ptr),
-                byteCount: Int(slot.selected_len),
-                maxCapacity: Int(VF_IOS_SELECTED_TEXT_CAP)
+        let beforeLen = Int(slot.before_len)
+        let afterLen = Int(slot.after_len)
+        let selectedLen = Int(slot.selected_len)
+        let (before, after, selected) = withUnsafePointer(to: slot) { ptr in
+            (
+                Self.decodeUTF8Pointer(
+                    vf_ios_field_context_before_ptr(ptr),
+                    byteCount: beforeLen,
+                    maxCapacity: Int(VF_IOS_BEFORE_INPUT_CAP)
+                ),
+                Self.decodeUTF8Pointer(
+                    vf_ios_field_context_after_ptr(ptr),
+                    byteCount: afterLen,
+                    maxCapacity: Int(VF_IOS_AFTER_INPUT_CAP)
+                ),
+                Self.decodeUTF8Pointer(
+                    vf_ios_field_context_selected_ptr(ptr),
+                    byteCount: selectedLen,
+                    maxCapacity: Int(VF_IOS_SELECTED_TEXT_CAP)
+                )
             )
         }
 
@@ -614,25 +615,26 @@ public final class VoxFlowSharedRing: @unchecked Sendable {
 
         let badge = withUnsafeBytes(of: &slot.badge_label) { Self.decodeCStringSlice($0) }
         let elapsed = withUnsafeBytes(of: &slot.elapsed_label) { Self.decodeCStringSlice($0) }
-        let partial = withUnsafePointer(to: &slot) { ptr in
-            Self.decodeUTF8Pointer(
-                vf_ios_transcript_partial_ptr(ptr),
-                byteCount: Int(slot.partial_len),
-                maxCapacity: Int(VF_IOS_PARTIAL_UTF8_CAP)
-            )
-        }
-        let rawText = withUnsafePointer(to: &slot) { ptr in
-            Self.decodeUTF8Pointer(
-                vf_ios_transcript_raw_ptr(ptr),
-                byteCount: Int(slot.raw_transcript_len),
-                maxCapacity: Int(VF_IOS_RAW_UTF8_CAP)
-            )
-        }
-        let polished = withUnsafePointer(to: &slot) { ptr in
-            Self.decodeUTF8Pointer(
-                vf_ios_transcript_polished_ptr(ptr),
-                byteCount: Int(slot.polished_commit_len),
-                maxCapacity: Int(VF_IOS_POLISHED_UTF8_CAP)
+        let partialLen = Int(slot.partial_len)
+        let rawLen = Int(slot.raw_transcript_len)
+        let polishedLen = Int(slot.polished_commit_len)
+        let (partial, rawText, polished) = withUnsafePointer(to: slot) { ptr in
+            (
+                Self.decodeUTF8Pointer(
+                    vf_ios_transcript_partial_ptr(ptr),
+                    byteCount: partialLen,
+                    maxCapacity: Int(VF_IOS_PARTIAL_UTF8_CAP)
+                ),
+                Self.decodeUTF8Pointer(
+                    vf_ios_transcript_raw_ptr(ptr),
+                    byteCount: rawLen,
+                    maxCapacity: Int(VF_IOS_RAW_UTF8_CAP)
+                ),
+                Self.decodeUTF8Pointer(
+                    vf_ios_transcript_polished_ptr(ptr),
+                    byteCount: polishedLen,
+                    maxCapacity: Int(VF_IOS_POLISHED_UTF8_CAP)
+                )
             )
         }
 

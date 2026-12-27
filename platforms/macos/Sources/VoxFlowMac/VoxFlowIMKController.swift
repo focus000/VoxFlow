@@ -49,33 +49,42 @@ public final class VoxFlowIMKController: IMKInputController, @unchecked Sendable
 
     public override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
         guard let event else { return false }
+        let eventType = event.type
+        let keyCode = Int(event.keyCode)
+        let modifierFlags = event.modifierFlags
         return MainActor.assumeIsolated {
-            handleMainActor(event)
+            handleMainActor(
+                eventType: eventType,
+                keyCode: keyCode,
+                modifierFlags: modifierFlags
+            )
         }
     }
 
     @MainActor
-    private func handleMainActor(_ event: NSEvent) -> Bool {
+    private func handleMainActor(
+        eventType: NSEvent.EventType,
+        keyCode: Int,
+        modifierFlags: NSEvent.ModifierFlags
+    ) -> Bool {
         VoxFlowCoordinator.shared.registerActiveIMKController(self)
 
-        if event.type == .flagsChanged {
-            let code = Int(event.keyCode)
-            if code == kVK_Function || code == 179 {
-                let pressed = event.modifierFlags.contains(.function)
+        if eventType == .flagsChanged {
+            if keyCode == kVK_Function || keyCode == 179 {
+                let pressed = modifierFlags.contains(.function)
                 VoxFlowCoordinator.shared.globalTrigger.handlePhysicalTriggerEdge(pressed: pressed)
                 return false
             }
-            if code == kVK_RightOption {
-                let pressed = event.modifierFlags.contains(.option)
+            if keyCode == kVK_RightOption {
+                let pressed = modifierFlags.contains(.option)
                 VoxFlowCoordinator.shared.globalTrigger.handlePhysicalTriggerEdge(pressed: pressed)
                 return false
             }
             return false
         }
 
-        guard event.type == .keyDown else { return false }
-        let keyCode = Int(event.keyCode)
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard eventType == .keyDown else { return false }
+        let flags = modifierFlags.intersection(.deviceIndependentFlagsMask)
         let now = MonotonicMillis.now()
 
         if keyCode == kVK_Escape {
