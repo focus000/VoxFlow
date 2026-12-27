@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release version tag (for example v0.1.1)'
+        description: 'Release version tag (for example v0.1.2)'
         required: false
-        default: 'v0.1.1'
+        default: 'v0.1.2'
       overwrite_assets:
         description: 'Overwrite existing assets on GitHub Release'
         required: false
@@ -68,7 +68,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             VERSION="${GITHUB_REF_NAME}"
           else
-            VERSION="${{ inputs.tag || 'v0.1.1' }}"
+            VERSION="${{ inputs.tag || 'v0.1.2' }}"
           fi
           CLEAN_VERSION="${VERSION#v}"
           OUT_DIR="/tmp/vf-ci-dist"
@@ -172,7 +172,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             VERSION="${GITHUB_REF_NAME}"
           else
-            VERSION="${{ inputs.tag || 'v0.1.1' }}"
+            VERSION="${{ inputs.tag || 'v0.1.2' }}"
           fi
           OUT_DIR="/tmp/vf-ci-win-dist"
           STAGE_NAME="voxflow-${VERSION}-windows-x86_64"
@@ -274,7 +274,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             VERSION="${GITHUB_REF_NAME}"
           else
-            VERSION="${{ inputs.tag || 'v0.1.1' }}"
+            VERSION="${{ inputs.tag || 'v0.1.2' }}"
           fi
           chmod +x platforms/macos/build-macos.sh platforms/macos/package-macos.sh
           VOXFLOW_VERSION="${VERSION}" ./platforms/macos/build-macos.sh
@@ -288,6 +288,12 @@ jobs:
 
           swift test --package-path platforms/macos
           platforms/macos/build/VoxFlow.app/Contents/MacOS/voxflow-register-ime --dry-run platforms/macos/build/VoxFlow.app
+          platforms/macos/build/Applications/VoxFlow.app/Contents/MacOS/VoxFlowLauncher --dry-run
+          LAUNCHER_BYTES="$(stat -f '%z' platforms/macos/build/Applications/VoxFlow.app/Contents/MacOS/VoxFlowLauncher)"
+          printf 'VoxFlowLauncher universal binary size: %s bytes\n' "${LAUNCHER_BYTES}"
+          test "${LAUNCHER_BYTES}" -lt 102400
+          LAUNCH_LSUI="$(/usr/libexec/PlistBuddy -c 'Print :LSUIElement' platforms/macos/build/Applications/VoxFlow.app/Contents/Info.plist)"
+          test "${LAUNCH_LSUI}" = "false"
 
       - name: Package and verify macOS universal .pkg and .dmg installers
         env:
@@ -298,7 +304,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             VERSION="${GITHUB_REF_NAME}"
           else
-            VERSION="${{ inputs.tag || 'v0.1.1' }}"
+            VERSION="${{ inputs.tag || 'v0.1.2' }}"
           fi
           OUT_DIR="/tmp/vf-ci-macos-dist"
           rm -rf "${OUT_DIR}"
@@ -311,19 +317,20 @@ jobs:
 
           rm -rf /tmp/vf-pkg-expand
           pkgutil --expand-full "${PKG_FILE}" /tmp/vf-pkg-expand
-          test -x /tmp/vf-pkg-expand/VoxFlowComponent.pkg/Payload/VoxFlow.app/Contents/MacOS/VoxFlowMac
-          test -x /tmp/vf-pkg-expand/VoxFlowComponent.pkg/Payload/VoxFlow.app/Contents/MacOS/voxflow-register-ime
-          test -f /tmp/vf-pkg-expand/VoxFlowComponent.pkg/Payload/VoxFlow.app/Contents/Resources/AppIcon.icns
+          test -x "/tmp/vf-pkg-expand/VoxFlowComponent.pkg/Payload/Library/Input Methods/VoxFlow.app/Contents/MacOS/VoxFlowMac"
+          test -x "/tmp/vf-pkg-expand/VoxFlowComponent.pkg/Payload/Library/Input Methods/VoxFlow.app/Contents/MacOS/voxflow-register-ime"
+          test -f "/tmp/vf-pkg-expand/VoxFlowComponent.pkg/Payload/Library/Input Methods/VoxFlow.app/Contents/Resources/AppIcon.icns"
+          test -x "/tmp/vf-pkg-expand/VoxFlowComponent.pkg/Payload/Applications/VoxFlow.app/Contents/MacOS/VoxFlowLauncher"
+          test -f "/tmp/vf-pkg-expand/VoxFlowComponent.pkg/Payload/Applications/VoxFlow.app/Contents/Resources/AppIcon.icns"
           test -x /tmp/vf-pkg-expand/VoxFlowComponent.pkg/Scripts/postinstall
-          codesign --verify --deep --strict --verbose=2 /tmp/vf-pkg-expand/VoxFlowComponent.pkg/Payload/VoxFlow.app
+          codesign --verify --deep --strict --verbose=2 "/tmp/vf-pkg-expand/VoxFlowComponent.pkg/Payload/Library/Input Methods/VoxFlow.app"
+          codesign --verify --deep --strict --verbose=2 "/tmp/vf-pkg-expand/VoxFlowComponent.pkg/Payload/Applications/VoxFlow.app"
           rm -rf /tmp/vf-pkg-expand
 
           mkdir -p /tmp/vf-dmg-mnt
           hdiutil attach "${DMG_FILE}" -nobrowse -readonly -mountpoint /tmp/vf-dmg-mnt
-          test -d /tmp/vf-dmg-mnt/VoxFlow.app
           test -f /tmp/vf-dmg-mnt/VoxFlow-Installer.pkg
-          test -L "/tmp/vf-dmg-mnt/Input Methods"
-          codesign --verify --deep --strict --verbose=2 /tmp/vf-dmg-mnt/VoxFlow.app
+          test -f /tmp/vf-dmg-mnt/README.txt
           hdiutil detach /tmp/vf-dmg-mnt
 
           ls -lh "${OUT_DIR}"
@@ -368,7 +375,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             VERSION="${GITHUB_REF_NAME}"
           else
-            VERSION="${{ inputs.tag || 'v0.1.1' }}"
+            VERSION="${{ inputs.tag || 'v0.1.2' }}"
           fi
           rm -rf /tmp/vf-ios-dd /tmp/vf-ci-ios-dist /tmp/vf-ios-ipa-stage
           mkdir -p /tmp/vf-ci-ios-dist /tmp/vf-ios-ipa-stage/Payload
@@ -472,8 +479,8 @@ jobs:
             printf '100%% local, zero-configuration voice input method for macOS 15+ (`InputMethodKit` + CoreML ANE), iOS 18+ (`UIInputViewController` Keyboard Extension + `256 KB` POSIX `mmap` `SeqLock` + Dynamic Island), Linux (`Fcitx5` / `IBus`), and Windows 10/11 (`TSF` COM IME + Win32 Acrylic Daemon).\n\n'
             printf '### Direct Native Installers\n\n'
             printf -- '- **macOS 15+ Universal (`arm64` + `x86_64`)**:\n'
-            printf -- '  - One-click `.pkg` installer (installs `/Library/Input Methods/VoxFlow.app` and auto-registers in macOS Input Sources): [`VoxFlow-%s-macos-universal.pkg`](%s/VoxFlow-%s-macos-universal.pkg)\n' "${TAG}" "${BASE_DL}" "${TAG}"
-            printf -- '  - Disk image (`.dmg` with `VoxFlow.app` + `VoxFlow-Installer.pkg`): [`VoxFlow-%s-macos-universal.dmg`](%s/VoxFlow-%s-macos-universal.dmg)\n' "${TAG}" "${BASE_DL}" "${TAG}"
+            printf -- '  - One-click `.pkg` installer (installs `/Applications/VoxFlow.app` in Launchpad, installs `/Library/Input Methods/VoxFlow.app`, auto-registers in macOS Input Sources, and opens the Welcome window automatically with built-in On-Device Apple ANE speech recognition + Rust `FastPolishEngine`): [`VoxFlow-%s-macos-universal.pkg`](%s/VoxFlow-%s-macos-universal.pkg)\n' "${TAG}" "${BASE_DL}" "${TAG}"
+            printf -- '  - Disk image (`.dmg` with `VoxFlow-Installer.pkg` + `README.txt`): [`VoxFlow-%s-macos-universal.dmg`](%s/VoxFlow-%s-macos-universal.dmg)\n' "${TAG}" "${BASE_DL}" "${TAG}"
             printf -- '  - Zero-quarantine one-line install:\n    ```bash\n    curl -fsSL https://raw.githubusercontent.com/%s/%s/platforms/macos/install-macos.sh | bash\n    ```\n' "${GITHUB_REPOSITORY}" "${TAG}"
             printf -- '- **iOS 18+ (`arm64`, `A15..A19`, SideStore / AltStore / Feather / Sideloadly)**:\n'
             printf -- '  - Direct `.ipa` bundle (keep App Extensions enabled during sideloading): [`VoxFlow-%s-ios-arm64.ipa`](%s/VoxFlow-%s-ios-arm64.ipa)\n' "${TAG}" "${BASE_DL}" "${TAG}"

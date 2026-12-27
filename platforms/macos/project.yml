@@ -39,6 +39,8 @@ targets:
       - sdk: CoreVideo.framework
       - sdk: IOSurface.framework
       - sdk: Accelerate.framework
+      - sdk: AVFoundation.framework
+      - sdk: Speech.framework
 
   RustCoreBridge:
     type: framework
@@ -80,6 +82,7 @@ targets:
       - sdk: SwiftUI.framework
       - sdk: InputMethodKit.framework
       - sdk: AVFoundation.framework
+      - sdk: Speech.framework
       - sdk: CoreAudio.framework
       - sdk: AudioToolbox.framework
       - sdk: IOKit.framework

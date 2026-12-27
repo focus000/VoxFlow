@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${VOXFLOW_VERSION:-v0.1.1}"
+VERSION="${VOXFLOW_VERSION:-v0.1.2}"
 REPO="${VOXFLOW_GITHUB_REPO:-focus000/VoxFlow}"
 MODE="system"
 
@@ -63,28 +63,44 @@ if curl -fsSL --retry 2 --connect-timeout 15 -o "${SUMS_PATH}" "${BASE_URL}/SHA2
 fi
 
 if [[ "${MODE}" == "system" ]]; then
-    printf 'Installing VoxFlow into /Library/Input Methods/VoxFlow.app...\n'
+    printf 'Installing VoxFlow into /Applications/VoxFlow.app and /Library/Input Methods/VoxFlow.app...\n'
     sudo /usr/sbin/installer -pkg "${PKG_PATH}" -target /
     TARGET_APP="/Library/Input Methods/VoxFlow.app"
 else
     EXPAND_DIR="${WORK_DIR}/expanded"
     pkgutil --expand-full "${PKG_PATH}" "${EXPAND_DIR}"
-    PAYLOAD_APP="${EXPAND_DIR}/VoxFlowComponent.pkg/Payload/VoxFlow.app"
+    PAYLOAD_IME="${EXPAND_DIR}/VoxFlowComponent.pkg/Payload/Library/Input Methods/VoxFlow.app"
+    PAYLOAD_LAUNCHER="${EXPAND_DIR}/VoxFlowComponent.pkg/Payload/Applications/VoxFlow.app"
+
     DEST_DIR="${HOME}/Library/Input Methods"
     TARGET_APP="${DEST_DIR}/VoxFlow.app"
     TMP_APP="${DEST_DIR}/.VoxFlow.app.tmp.$$"
     mkdir -p "${DEST_DIR}"
     rm -rf "${TMP_APP}"
-    ditto "${PAYLOAD_APP}" "${TMP_APP}"
+    ditto "${PAYLOAD_IME}" "${TMP_APP}"
     xattr -dr com.apple.quarantine "${TMP_APP}" 2>/dev/null || true
     rm -rf "${TARGET_APP}"
     mv "${TMP_APP}" "${TARGET_APP}"
+
+    if [[ -d "${PAYLOAD_LAUNCHER}" ]]; then
+        USER_APPS="${HOME}/Applications"
+        USER_LAUNCHER="${USER_APPS}/VoxFlow.app"
+        TMP_LAUNCHER="${USER_APPS}/.VoxFlow.app.tmp.$$"
+        mkdir -p "${USER_APPS}"
+        rm -rf "${TMP_LAUNCHER}"
+        ditto "${PAYLOAD_LAUNCHER}" "${TMP_LAUNCHER}"
+        xattr -dr com.apple.quarantine "${TMP_LAUNCHER}" 2>/dev/null || true
+        rm -rf "${USER_LAUNCHER}"
+        mv "${TMP_LAUNCHER}" "${USER_LAUNCHER}"
+    fi
+
+    if [[ -x "${TARGET_APP}/Contents/MacOS/voxflow-register-ime" ]]; then
+        "${TARGET_APP}/Contents/MacOS/voxflow-register-ime" "${TARGET_APP}" || true
+    fi
+    killall VoxFlowMac 2>/dev/null || true
+    sleep 0.2
+    /usr/bin/open -a "${TARGET_APP}" --args --open-welcome 2>/dev/null || true
 fi
 
-if [[ -x "${TARGET_APP}/Contents/MacOS/voxflow-register-ime" ]]; then
-    "${TARGET_APP}/Contents/MacOS/voxflow-register-ime" "${TARGET_APP}" || true
-fi
-killall -HUP VoxFlowMac 2>/dev/null || true
-
-printf 'VoxFlow %s installed at %s and enabled in macOS Input Sources.\n' "${VERSION}" "${TARGET_APP}"
-printf 'Select VoxFlow from your menu bar Input Sources icon and hold Fn in any text field to speak.\n'
+printf 'VoxFlow %s installed at %s and visible in Launchpad (/Applications/VoxFlow.app).\n' "${VERSION}" "${TARGET_APP}"
+printf 'Grant Microphone & On-Device Speech in the Welcome window, then hold Fn in any text field to speak.\n'

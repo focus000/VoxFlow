@@ -12,4 +12,7 @@ crate-type = ["rlib", "staticlib", "cdylib"]
 [dependencies]
 voxflow-types.workspace = true
 voxflow-core.workspace = true
+voxflow-ctx.workspace = true
+voxflow-dict.workspace = true
+voxflow-polish.workspace = true
 serde_json.workspace = true

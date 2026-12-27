@@ -1,8 +1,84 @@
+@preconcurrency import AVFoundation
 import Accelerate
 import CoreML
 import Dispatch
 import Foundation
+@preconcurrency import Speech
 import os
+
+private final class OnDeviceSpeechHypothesisBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private let finalSemaphore = DispatchSemaphore(value: 0)
+    private var latestText: String = ""
+    private var signaledDone: Bool = false
+
+    func update(transcript: String, isFinal: Bool) {
+        var shouldSignal = false
+        lock.lock()
+        if !transcript.isEmpty {
+            latestText = transcript
+        }
+        if isFinal && !signaledDone {
+            signaledDone = true
+            shouldSignal = true
+        }
+        lock.unlock()
+        if shouldSignal {
+            finalSemaphore.signal()
+        }
+    }
+
+    func markFinished() {
+        var shouldSignal = false
+        lock.lock()
+        if !signaledDone {
+            signaledDone = true
+            shouldSignal = true
+        }
+        lock.unlock()
+        if shouldSignal {
+            finalSemaphore.signal()
+        }
+    }
+
+    func currentText() -> String {
+        lock.lock()
+        let copy = latestText
+        lock.unlock()
+        return copy
+    }
+
+    func waitForCompletion(timeoutMillis: Int) {
+        lock.lock()
+        let alreadyDone = signaledDone
+        lock.unlock()
+        if !alreadyDone {
+            _ = finalSemaphore.wait(timeout: .now() + .milliseconds(timeoutMillis))
+        }
+    }
+}
+
+private final class ActiveOnDeviceSpeechSession {
+    let request: SFSpeechAudioBufferRecognitionRequest
+    let task: SFSpeechRecognitionTask
+    let hypothesisBox: OnDeviceSpeechHypothesisBox
+
+    init(
+        request: SFSpeechAudioBufferRecognitionRequest,
+        task: SFSpeechRecognitionTask,
+        hypothesisBox: OnDeviceSpeechHypothesisBox
+    ) {
+        self.request = request
+        self.task = task
+        self.hypothesisBox = hypothesisBox
+    }
+
+    func cancel() {
+        request.endAudio()
+        task.cancel()
+        hypothesisBox.markFinished()
+    }
+}
 
 /// Active editor scene tags matching `VfContextProfileTag` in `include/voxflow.h`.
 public enum ANEPolishProfile: UInt32, CaseIterable, Sendable, Equatable {
@@ -32,16 +108,24 @@ public enum ANEPolishProfile: UInt32, CaseIterable, Sendable, Equatable {
     }
 }
 
-/// CoreML Apple Neural Engine inference runner enforcing all 7 ANE rules on a dedicated serial DMA queue.
+/// CoreML Apple Neural Engine inference runner enforcing all 7 ANE rules on a dedicated serial DMA queue with built-in On-Device `SFSpeechRecognizer` fallback.
 public final class CoreMLANERunner: @unchecked Sendable {
     public let hardwareProfile: ANEHardwareProfile
     public let modelDirectory: URL
+
+    private static let pcm16kMonoFormat = AVAudioFormat(
+        commonFormat: .pcmFormatFloat32,
+        sampleRate: 16_000.0,
+        channels: 1,
+        interleaved: false
+    )
 
     private let logger = Logger(subsystem: "com.voxflow.inputmethod.macos", category: "CoreMLANE")
     private let aneSerialQueue = DispatchQueue(
         label: "com.voxflow.ane.serial",
         qos: .userInteractive
     )
+    private let speechCallbackQueue: OperationQueue
 
     private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var vadModel: MLModel?
@@ -49,6 +133,8 @@ public final class CoreMLANERunner: @unchecked Sendable {
     private var finalASRModels: [FinalASRWindowBucket: MLModel] = [:]
     private var editTaggerModels: [PolishTokenBucket: MLModel] = [:]
     private var polishSLMModels: [PolishTokenBucket: MLModel] = [:]
+    private var fallbackSpeechRecognizer: SFSpeechRecognizer?
+    private var activeSpeechSession: ActiveOnDeviceSpeechSession?
 
     @available(macOS 15.0, *)
     private final class StatefulANESnapshotStore {
@@ -65,11 +151,40 @@ public final class CoreMLANERunner: @unchecked Sendable {
     private var adaptiveNoiseFloorDB: Float = -52.0
     private var evictedCountUnderPressure: UInt64 = 0
 
+    /// Returns `true` when macOS on-device Speech Recognition authorization is granted.
+    public static var isSpeechRecognitionAuthorized: Bool {
+        SFSpeechRecognizer.authorizationStatus() == .authorized
+    }
+
+    /// Requests macOS on-device Speech Recognition authorization if undetermined.
+    public static func requestSpeechRecognitionPermission() async -> Bool {
+        switch SFSpeechRecognizer.authorizationStatus() {
+        case .authorized:
+            return true
+        case .notDetermined:
+            return await withCheckedContinuation { continuation in
+                SFSpeechRecognizer.requestAuthorization { status in
+                    continuation.resume(returning: status == .authorized)
+                }
+            }
+        case .denied, .restricted:
+            return false
+        @unknown default:
+            return false
+        }
+    }
+
     public init(
         hardwareProfile: ANEHardwareProfile = .probeCurrentHost(),
         modelDirectory: URL? = nil
     ) {
         self.hardwareProfile = hardwareProfile
+        let cbQueue = OperationQueue()
+        cbQueue.name = "com.voxflow.ane.speech.callbacks"
+        cbQueue.maxConcurrentOperationCount = 1
+        cbQueue.qualityOfService = .userInteractive
+        self.speechCallbackQueue = cbQueue
+
         if let explicitDir = modelDirectory {
             self.modelDirectory = explicitDir
         } else if let bundled = Bundle.main.resourceURL?.appendingPathComponent("CoreMLModels", isDirectory: true),
@@ -94,10 +209,11 @@ public final class CoreMLANERunner: @unchecked Sendable {
     }
 
     deinit {
+        activeSpeechSession?.cancel()
         memoryPressureSource?.cancel()
     }
 
-    /// Warms up CoreML ANE `.mlmodelc` bundles and frozen system-prompt `MLState` KV snapshots off the main actor.
+    /// Warms up CoreML ANE `.mlmodelc` bundles or resolves the built-in On-Device ANE `SFSpeechRecognizer` off the main actor.
     public func warmupModels() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             aneSerialQueue.async { [weak self] in
@@ -106,6 +222,9 @@ public final class CoreMLANERunner: @unchecked Sendable {
                     return
                 }
                 self.loadModelsLocked()
+                if self.streamingASRModels.isEmpty && self.finalASRModels.isEmpty {
+                    _ = self.resolveOnDeviceRecognizerLocked()
+                }
                 continuation.resume()
             }
         }
@@ -139,9 +258,11 @@ public final class CoreMLANERunner: @unchecked Sendable {
         }
     }
 
-    /// Resets streaming Parakeet-EOU `MLState` and utterance PCM accumulator (`VfStreamResetFn`).
+    /// Resets streaming Parakeet-EOU `MLState`, active `SFSpeechAudioBufferRecognitionRequest`, and utterance PCM accumulator (`VfStreamResetFn`).
     public func resetStream() {
         aneSerialQueue.sync {
+            activeSpeechSession?.cancel()
+            activeSpeechSession = nil
             accumulatedSegmentPCM.removeAll(keepingCapacity: true)
             pendingStreamingPCM.removeAll(keepingCapacity: true)
             latestPartialText = ""
@@ -153,11 +274,15 @@ public final class CoreMLANERunner: @unchecked Sendable {
         }
     }
 
-    /// Path A Streaming ASR callback (`VfStreamPushPcmFn`): dispatches `{160ms, 320ms}` static bucket chunks on ANE.
+    /// Path A Streaming ASR callback (`VfStreamPushPcmFn`): dispatches static CoreML ANE buckets or built-in On-Device ANE `SFSpeechRecognizer`.
     public func pushStreamingPCM(pcm: UnsafeBufferPointer<Float>, sampleRateHz: UInt32) -> String {
         guard !pcm.isEmpty else { return "" }
         return aneSerialQueue.sync {
             let normalized = resampleTo16kHzIfNeeded(pcm: pcm, sampleRateHz: sampleRateHz)
+            if !hasCustomCoreMLASRLocked() {
+                return pushToOnDeviceSpeechFrameworkLocked(samples16k: normalized)
+            }
+
             accumulatedSegmentPCM.append(contentsOf: normalized)
             pendingStreamingPCM.append(contentsOf: normalized)
 
@@ -185,12 +310,25 @@ public final class CoreMLANERunner: @unchecked Sendable {
         }
     }
 
-    /// Path B Final Utterance ASR callback (`VfFinalTranscribeFn`): runs SenseVoiceSmall `{5s, 15s}` bucket on ANE.
+    /// Path B Final Utterance ASR callback (`VfFinalTranscribeFn`): runs SenseVoiceSmall `{5s, 15s}` bucket or seals On-Device ANE `SFSpeechRecognizer`.
     public func transcribeFinalUtterance() -> String {
         aneSerialQueue.sync {
             defer {
                 pendingStreamingPCM.removeAll(keepingCapacity: true)
             }
+            if let session = activeSpeechSession {
+                activeSpeechSession = nil
+                accumulatedSegmentPCM.removeAll(keepingCapacity: true)
+                session.request.endAudio()
+                session.hypothesisBox.waitForCompletion(timeoutMillis: 75)
+                let recognized = session.hypothesisBox.currentText().trimmingCharacters(in: .whitespacesAndNewlines)
+                session.task.cancel()
+                let resolved = recognized.isEmpty ? latestPartialText : recognized
+                latestPartialText = resolved
+                logger.debug("On-Device Speech.framework ANE utterance completed (transcript=\(resolved, privacy: .private))")
+                return resolved
+            }
+
             guard !accumulatedSegmentPCM.isEmpty else {
                 return latestPartialText
             }
@@ -223,7 +361,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
         }
     }
 
-    /// Stage 2 FastPolish ANE callback (`VfNeuralPolishFn`): runs BC1S Edit-Tagger or `MLState` + `PLD K=8` SLM.
+    /// Stage 2 Neural Polish ANE callback (`VfNeuralPolishFn`): runs optional CoreML BC1S Edit-Tagger or `MLState` + `PLD K=8` SLM, or defers to Rust `FastPolishEngine` when absent.
     public func polishTranscript(
         rawText: String,
         profileTag: UInt32,
@@ -231,20 +369,11 @@ public final class CoreMLANERunner: @unchecked Sendable {
         isSecureField: Bool
     ) -> String {
         let trimmedRaw = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedRaw.isEmpty else { return "" }
-        if isSecureField {
-            return trimmedRaw
-        }
+        guard !trimmedRaw.isEmpty, !isSecureField else { return "" }
 
         let profile = ANEPolishProfile(rawValue: profileTag) ?? .proseDocument
         return aneSerialQueue.sync {
-            let deterministicCleaned = applyLanguagePreservingDeterministicPolish(
-                rawText: trimmedRaw,
-                profile: profile,
-                selectedText: selectedText
-            )
-
-            let approxTokenCount = max(1, deterministicCleaned.utf8.count / 3)
+            let approxTokenCount = max(1, trimmedRaw.utf8.count / 3)
             let bucket = PolishTokenBucket.select(forTokenCount: min(approxTokenCount, PolishTokenBucket.tokens256.rawValue))
 
             if profile == .selectedTextCommand,
@@ -257,7 +386,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
                    let rewritten = runCoreMLSpeculativeSLMLocked(
                        model: slmModel,
                        bucket: bucket,
-                       instruction: deterministicCleaned,
+                       instruction: trimmedRaw,
                        selectedText: selectedText,
                        profile: profile
                    ),
@@ -272,14 +401,115 @@ public final class CoreMLANERunner: @unchecked Sendable {
                 tryLoadEditTaggerBucketLocked(bucket)
             }
             if let tagger = editTaggerModels[bucket],
-               let tagged = runCoreMLEditTaggerLocked(model: tagger, bucket: bucket, text: deterministicCleaned),
+               let tagged = runCoreMLEditTaggerLocked(model: tagger, bucket: bucket, text: trimmedRaw),
                !tagged.isEmpty
             {
                 return tagged
             }
 
-            return deterministicCleaned
+            return ""
         }
+    }
+
+    private func hasCustomCoreMLASRLocked() -> Bool {
+        if !streamingASRModels.isEmpty || !finalASRModels.isEmpty {
+            return true
+        }
+        tryLoadStreamingBucketLocked(.ms160)
+        tryLoadFinalBucketLocked(.seconds5)
+        return !streamingASRModels.isEmpty || !finalASRModels.isEmpty
+    }
+
+    private func resolveOnDeviceRecognizerLocked() -> SFSpeechRecognizer? {
+        if let existing = fallbackSpeechRecognizer, existing.isAvailable {
+            return existing
+        }
+        var candidates: [Locale] = [Locale.current]
+        for lang in Locale.preferredLanguages.prefix(4) {
+            candidates.append(Locale(identifier: lang))
+        }
+        candidates.append(Locale(identifier: "en-US"))
+        candidates.append(Locale(identifier: "zh-CN"))
+        candidates.append(Locale(identifier: "zh-TW"))
+
+        for locale in candidates {
+            if let recognizer = SFSpeechRecognizer(locale: locale),
+               recognizer.supportsOnDeviceRecognition
+            {
+                recognizer.queue = speechCallbackQueue
+                recognizer.defaultTaskHint = .dictation
+                fallbackSpeechRecognizer = recognizer
+                return recognizer
+            }
+        }
+        if let recognizer = SFSpeechRecognizer(locale: Locale.current)
+            ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+        {
+            recognizer.queue = speechCallbackQueue
+            recognizer.defaultTaskHint = .dictation
+            fallbackSpeechRecognizer = recognizer
+            return recognizer
+        }
+        return nil
+    }
+
+    private func pushToOnDeviceSpeechFrameworkLocked(samples16k: [Float]) -> String {
+        guard !samples16k.isEmpty else { return latestPartialText }
+        if activeSpeechSession == nil {
+            let authStatus = SFSpeechRecognizer.authorizationStatus()
+            if authStatus == .notDetermined {
+                SFSpeechRecognizer.requestAuthorization { _ in }
+                return latestPartialText
+            }
+            guard authStatus == .authorized,
+                  let recognizer = resolveOnDeviceRecognizerLocked()
+            else {
+                return latestPartialText
+            }
+
+            let request = SFSpeechAudioBufferRecognitionRequest()
+            request.shouldReportPartialResults = true
+            request.requiresOnDeviceRecognition = true
+            request.taskHint = .dictation
+
+            let box = OnDeviceSpeechHypothesisBox()
+            let task = recognizer.recognitionTask(with: request) { result, error in
+                if let result {
+                    let formatted = result.bestTranscription.formattedString
+                    box.update(transcript: formatted, isFinal: result.isFinal)
+                }
+                if error != nil {
+                    box.markFinished()
+                }
+            }
+            activeSpeechSession = ActiveOnDeviceSpeechSession(
+                request: request,
+                task: task,
+                hypothesisBox: box
+            )
+        }
+
+        if let session = activeSpeechSession,
+           let format = Self.pcm16kMonoFormat,
+           let pcmBuffer = AVAudioPCMBuffer(
+               pcmFormat: format,
+               frameCapacity: AVAudioFrameCount(samples16k.count)
+           ),
+           let channel0 = pcmBuffer.floatChannelData?[0]
+        {
+            pcmBuffer.frameLength = AVAudioFrameCount(samples16k.count)
+            samples16k.withUnsafeBufferPointer { src in
+                if let base = src.baseAddress {
+                    channel0.update(from: base, count: samples16k.count)
+                }
+            }
+            session.request.append(pcmBuffer)
+            let live = session.hypothesisBox.currentText()
+            if !live.isEmpty {
+                latestPartialText = live
+            }
+        }
+        return latestPartialText
     }
 
     private func installMemoryPressureListener() {
@@ -591,77 +821,5 @@ public final class CoreMLANERunner: @unchecked Sendable {
             out[idx] = pcm[lo] * (1.0 - frac) + pcm[hi] * frac
         }
         return out
-    }
-
-    private func applyLanguagePreservingDeterministicPolish(
-        rawText: String,
-        profile: ANEPolishProfile,
-        selectedText: String
-    ) -> String {
-        if profile == .selectedTextCommand, !selectedText.isEmpty {
-            return applySelectedTextCommandHeuristic(instruction: rawText, selectedText: selectedText)
-        }
-
-        let standaloneFillers: Set<String> = ["uh", "um", "er", "ah", "hmm", "嗯", "呃", "额"]
-        let words = rawText.split(whereSeparator: \.isWhitespace).map(String.init)
-        var cleaned: [String] = []
-        cleaned.reserveCapacity(words.count)
-
-        var index = 0
-        while index < words.count {
-            let word = words[index]
-            let bare = word.trimmingCharacters(in: .punctuationCharacters).lowercased()
-            if standaloneFillers.contains(bare) {
-                index += 1
-                continue
-            }
-            if index + 1 < words.count {
-                let nextBare = words[index + 1].trimmingCharacters(in: .punctuationCharacters).lowercased()
-                if (bare == "wait" && nextBare == "no") || (bare == "no" && nextBare == "sorry") {
-                    if !cleaned.isEmpty {
-                        cleaned.removeLast()
-                    }
-                    index += 2
-                    continue
-                }
-            }
-            cleaned.append(word)
-            index += 1
-        }
-
-        var joined = cleaned.joined(separator: " ")
-        joined = joined
-            .replacingOccurrences(of: "不对应该是", with: "")
-            .replacingOccurrences(of: "说错了应该是", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-
-        if profile == .codeIde || profile == .terminalCli {
-            return joined
-        }
-        guard let first = joined.first else { return joined }
-        if first.isASCII && first.isLowercase {
-            joined.replaceSubrange(joined.startIndex...joined.startIndex, with: String(first).uppercased())
-        }
-        return joined
-    }
-
-    private func applySelectedTextCommandHeuristic(instruction: String, selectedText: String) -> String {
-        let lower = instruction.lowercased()
-        if lower.contains("bullet") || instruction.contains("列表") || instruction.contains("要点") {
-            let sentences = selectedText
-                .split(whereSeparator: { $0 == "." || $0 == "。" || $0 == "\n" || $0 == ";" })
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-            if !sentences.isEmpty {
-                return sentences.map { "• \($0)" }.joined(separator: "\n")
-            }
-        }
-        if lower.contains("upper") || instruction.contains("大写") {
-            return selectedText.uppercased()
-        }
-        if lower.contains("lower") || instruction.contains("小写") {
-            return selectedText.lowercased()
-        }
-        return selectedText
     }
 }

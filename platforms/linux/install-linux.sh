@@ -19,7 +19,7 @@ FORCE_BUILD=0
 SKIP_SYSTEMD=0
 SKIP_MODELS=0
 
-MODELS_RELEASE_URL_DEFAULT="https://github.com/focus000/VoxFlow/releases/download/v0.1.1/voxflow-models-ncnn-v0.1.1.tar.gz"
+MODELS_RELEASE_URL_DEFAULT="https://github.com/focus000/VoxFlow/releases/download/v0.1.2/voxflow-models-ncnn-v0.1.2.tar.gz"
 MODELS_RELEASE_SHA256_DEFAULT="bd45272cebbfd095fe483ed91300b69b535f60e7e722da42972acd3882dc4fe5"
 MODELS_RELEASE_URL="${VOXFLOW_MODELS_URL:-${MODELS_RELEASE_URL_DEFAULT}}"
 MODELS_RELEASE_SHA256="${VOXFLOW_MODELS_SHA256:-${MODELS_RELEASE_SHA256_DEFAULT}}"
@@ -209,7 +209,7 @@ install_atomic "${FCITX_ADDON_CONF}" "${PREFIX}/share/fcitx5/addon/voxflow.conf"
 install_atomic "${FCITX_IM_CONF}" "${PREFIX}/share/fcitx5/inputmethod/voxflow.conf" 0644
 
 TMP_XML="$(mktemp)"
-sed "s|@IBUS_LIBEXECDIR@|${PREFIX}/libexec|g; s|@PROJECT_VERSION@|0.1.1|g" \
+sed "s|@IBUS_LIBEXECDIR@|${PREFIX}/libexec|g; s|@PROJECT_VERSION@|0.1.2|g" \
     "${IBUS_XML_IN}" > "${TMP_XML}"
 install_atomic "${TMP_XML}" "${PREFIX}/share/ibus/component/voxflow.xml" 0644
 rm -f "${TMP_XML}"
@@ -301,10 +301,10 @@ install_models_zero_config() {
         rm -rf "${stage_dir}"
         cp -R "${SCRIPT_DIR}/models" "${stage_dir}"
         verify_models_dir_sha256 "${stage_dir}"
-    elif [[ -f "${SCRIPT_DIR}/voxflow-models-ncnn-v0.1.1.tar.gz" ]]; then
-        unpack_release_models_tarball "${SCRIPT_DIR}/voxflow-models-ncnn-v0.1.1.tar.gz" "${stage_dir}"
-    elif [[ -f "${SCRIPT_DIR}/../voxflow-models-ncnn-v0.1.1.tar.gz" ]]; then
-        unpack_release_models_tarball "${SCRIPT_DIR}/../voxflow-models-ncnn-v0.1.1.tar.gz" "${stage_dir}"
+    elif [[ -f "${SCRIPT_DIR}/voxflow-models-ncnn-v0.1.2.tar.gz" ]]; then
+        unpack_release_models_tarball "${SCRIPT_DIR}/voxflow-models-ncnn-v0.1.2.tar.gz" "${stage_dir}"
+    elif [[ -f "${SCRIPT_DIR}/../voxflow-models-ncnn-v0.1.2.tar.gz" ]]; then
+        unpack_release_models_tarball "${SCRIPT_DIR}/../voxflow-models-ncnn-v0.1.2.tar.gz" "${stage_dir}"
     else
         local dl_tar="${stage_dir}.tar.gz"
         printf 'Downloading VoxFlow quantized ncnn model bundle to %s...\n' "${MODELS_DST}"

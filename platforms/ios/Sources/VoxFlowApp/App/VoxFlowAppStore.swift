@@ -151,6 +151,7 @@ public final class VoxFlowAppStore {
     public func armEngineIfNeeded() async {
         guard engineState == .cold || engineState == .microphonePermissionRequired else { return }
         engineState = .prewarmingANE
+        _ = await CoreMLANERunner.requestSpeechRecognitionPermission()
         if let runner = aneRunner {
             await runner.prewarmModels()
         }

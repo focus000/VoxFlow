@@ -1,6 +1,6 @@
 cask "voxflow" do
-  version "0.1.1"
-  sha256 "60a0b64ec91b9bfd6d430f17219b811aaf7c64f1ac9277b2d34cd7607f0fbde6"
+  version "0.1.2"
+  sha256 :no_check
 
   url "https://github.com/focus000/VoxFlow/releases/download/v#{version}/VoxFlow-v#{version}-macos-universal.pkg"
   name "VoxFlow"
@@ -16,12 +16,18 @@ cask "voxflow" do
 
   pkg "VoxFlow-v#{version}-macos-universal.pkg"
 
-  uninstall quit:    "com.voxflow.inputmethod.macos",
+  uninstall quit:    [
+              "com.voxflow.inputmethod.macos",
+              "com.voxflow.launcher.macos",
+            ],
             pkgutil: "com.voxflow.inputmethod.macos.pkg",
-            delete:  "/Library/Input Methods/VoxFlow.app"
+            delete:  [
+              "/Applications/VoxFlow.app",
+              "/Library/Input Methods/VoxFlow.app",
+            ]
 
   caveats <<~EOS
-    VoxFlow is registered in your macOS Input Sources menu during installation.
-    Select VoxFlow from the menu bar Input Sources icon, then hold Fn in any text field to speak.
+    VoxFlow is installed in Launchpad (/Applications/VoxFlow.app) and registered in your macOS Input Sources menu.
+    Click "Allow Microphone & On-Device Speech" in the Welcome window, then hold Fn in any text field to speak.
   EOS
 end

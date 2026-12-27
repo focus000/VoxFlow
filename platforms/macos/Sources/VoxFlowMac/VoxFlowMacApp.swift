@@ -1,9 +1,10 @@
 import AppKit
+import CoreMLANEBridge
 import InputMethodKit
 import RustCoreBridge
 import SwiftUI
 
-/// AppKit delegate registering `IMKServer` on launch and keeping `VoxFlow.app` Dock-free (`LSUIElement = true`).
+/// AppKit delegate registering `IMKServer`, listening for Launchpad companion notifications, and auto-opening the Welcome window on install or first run.
 @MainActor
 public final class VoxFlowAppDelegate: NSObject, NSApplicationDelegate {
     private var imkServer: IMKServer?
@@ -14,16 +15,42 @@ public final class VoxFlowAppDelegate: NSObject, NSApplicationDelegate {
         let bundleID = Bundle.main.bundleIdentifier ?? "com.voxflow.inputmethod.macos"
         self.imkServer = IMKServer(name: connectionName, bundleIdentifier: bundleID)
 
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(handleDistributedOpenWelcome(_:)),
+            name: VoxFlowCoordinator.openWelcomeNotificationName,
+            object: nil,
+            suspensionBehavior: .deliverImmediately
+        )
+
         VoxFlowCoordinator.shared.bootstrapAsync()
+
+        let requestedViaArg = CommandLine.arguments.contains("--open-welcome")
+        let onboardingIncomplete = !UserDefaults.standard.bool(forKey: "com.voxflow.macos.welcomeCompleted")
+        if requestedViaArg || onboardingIncomplete {
+            DispatchQueue.main.async {
+                _ = VoxFlowCoordinator.shared.openWelcomeWindow()
+            }
+        }
+    }
+
+    public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        _ = VoxFlowCoordinator.shared.openWelcomeWindow()
+        return true
+    }
+
+    nonisolated @objc private func handleDistributedOpenWelcome(_ notification: Notification) {
+        Task { @MainActor in
+            _ = VoxFlowCoordinator.shared.openWelcomeWindow()
+        }
     }
 }
 
-/// Zero-config macOS 15+ Voice Input Method entry point (`MenuBarExtra` + 15-second live welcome sandbox card).
+/// Zero-config macOS 15+ Voice Input Method entry point (`MenuBarExtra` + AppKit-managed Welcome sandbox window).
 @main
 public struct VoxFlowMacApp: App {
     @NSApplicationDelegateAdaptor(VoxFlowAppDelegate.self) private var appDelegate
     @State private var coordinator = VoxFlowCoordinator.shared
-    @Environment(\.openWindow) private var openWindow
 
     public init() {}
 
@@ -32,8 +59,7 @@ public struct VoxFlowMacApp: App {
             VoxMenuBarDropdownView(
                 coordinator: coordinator,
                 openWelcomeAction: {
-                    coordinator.showWelcomeCard = true
-                    openWindow(id: "welcome-sandbox")
+                    _ = coordinator.openWelcomeWindow()
                 }
             )
         } label: {
@@ -41,12 +67,6 @@ public struct VoxFlowMacApp: App {
                 .accessibilityLabel("VoxFlow Voice Input")
         }
         .menuBarExtraStyle(.menu)
-
-        Window("Welcome to VoxFlow", id: "welcome-sandbox") {
-            ZeroConfigWelcomeCardView(coordinator: coordinator)
-        }
-        .windowResizability(.contentSize)
-        .windowStyle(.hiddenTitleBar)
     }
 
     private var menuBarSymbolName: String {
@@ -116,16 +136,15 @@ struct VoxMenuBarDropdownView: View {
     }
 }
 
-/// 15-second zero-config welcome card with inline live speech sandbox and automatic dismissal.
+/// 15-second zero-config welcome card with one-click Microphone + On-Device Speech permission grant and inline live speech sandbox.
 public struct ZeroConfigWelcomeCardView: View {
     let coordinator: VoxFlowCoordinator
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.dismiss) private var dismiss
 
-    @State private var micGranted: Bool = false
+    @State private var permissionsGranted: Bool = false
     @State private var sandboxText: String = ""
 
     public init(coordinator: VoxFlowCoordinator) {
@@ -170,13 +189,15 @@ public struct ZeroConfigWelcomeCardView: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             HStack(spacing: 10) {
-                Button(micGranted ? "Microphone Ready" : "Allow Microphone") {
+                Button(permissionsGranted ? "Microphone & Speech Ready" : "Allow Microphone & On-Device Speech") {
                     Task {
-                        micGranted = await coordinator.audioEngine.requestMicrophonePermission()
+                        let micOK = await coordinator.audioEngine.requestMicrophonePermission()
+                        let speechOK = await CoreMLANERunner.requestSpeechRecognitionPermission()
+                        permissionsGranted = micOK && speechOK
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(micGranted ? p.signalOk.swiftUIColor : p.signalRec.swiftUIColor)
+                .tint(permissionsGranted ? p.signalOk.swiftUIColor : p.signalRec.swiftUIColor)
 
                 if !coordinator.axInjector.isAccessibilityTrusted {
                     Button("Enable Global Fn Shortcut") {
@@ -187,7 +208,7 @@ public struct ZeroConfigWelcomeCardView: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("Try right here. Hold Fn and say \"Send it tomorrow at 3, wait no, 4pm\".")
+                Text("Try right here. Hold Fn and say \"Send it tomorrow at 3, wait no, 4 pm\".")
                     .font(.system(size: AppleDesignTokens.microFontSizePt, weight: .medium))
                     .tracking(AppleDesignTokens.microTrackingPt)
                     .foregroundStyle(p.inkSecondary.swiftUIColor)
@@ -215,7 +236,7 @@ public struct ZeroConfigWelcomeCardView: View {
                 Spacer()
                 Button("Done") {
                     coordinator.completeWelcomeOnboarding()
-                    dismiss()
+                    coordinator.closeWelcomeWindow()
                 }
                 .keyboardShortcut(.defaultAction)
             }
@@ -223,5 +244,9 @@ public struct ZeroConfigWelcomeCardView: View {
         .padding(24)
         .frame(width: 460)
         .background(p.surfaceCompanion.swiftUIColor)
+        .onAppear {
+            permissionsGranted = coordinator.audioEngine.isMicrophoneAuthorized
+                && CoreMLANERunner.isSpeechRecognitionAuthorized
+        }
     }
 }

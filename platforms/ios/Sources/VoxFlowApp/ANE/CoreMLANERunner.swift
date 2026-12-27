@@ -12,6 +12,85 @@ import CoreML
 @preconcurrency import CoreVideo
 #endif
 
+#if canImport(AVFoundation) && canImport(Speech)
+@preconcurrency import AVFoundation
+@preconcurrency import Speech
+
+private final class IOSOnDeviceSpeechHypothesisBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private let finalSemaphore = DispatchSemaphore(value: 0)
+    private var latestText: String = ""
+    private var signaledDone: Bool = false
+
+    func update(transcript: String, isFinal: Bool) {
+        var shouldSignal = false
+        lock.lock()
+        if !transcript.isEmpty {
+            latestText = transcript
+        }
+        if isFinal && !signaledDone {
+            signaledDone = true
+            shouldSignal = true
+        }
+        lock.unlock()
+        if shouldSignal {
+            finalSemaphore.signal()
+        }
+    }
+
+    func markFinished() {
+        var shouldSignal = false
+        lock.lock()
+        if !signaledDone {
+            signaledDone = true
+            shouldSignal = true
+        }
+        lock.unlock()
+        if shouldSignal {
+            finalSemaphore.signal()
+        }
+    }
+
+    func currentText() -> String {
+        lock.lock()
+        let copy = latestText
+        lock.unlock()
+        return copy
+    }
+
+    func waitForCompletion(timeoutMillis: Int) {
+        lock.lock()
+        let alreadyDone = signaledDone
+        lock.unlock()
+        if !alreadyDone {
+            _ = finalSemaphore.wait(timeout: .now() + .milliseconds(timeoutMillis))
+        }
+    }
+}
+
+private final class IOSActiveOnDeviceSpeechSession {
+    let request: SFSpeechAudioBufferRecognitionRequest
+    let task: SFSpeechRecognitionTask
+    let hypothesisBox: IOSOnDeviceSpeechHypothesisBox
+
+    init(
+        request: SFSpeechAudioBufferRecognitionRequest,
+        task: SFSpeechRecognitionTask,
+        hypothesisBox: IOSOnDeviceSpeechHypothesisBox
+    ) {
+        self.request = request
+        self.task = task
+        self.hypothesisBox = hypothesisBox
+    }
+
+    func cancel() {
+        request.endAudio()
+        task.cancel()
+        hypothesisBox.markFinished()
+    }
+}
+#endif
+
 /// Static sequence buckets preventing CoreML `aned` dynamic-shape rejection (`04-hardware-ncnn-ane-architecture.md` §3.1 #4).
 public enum ANEStaticShapeBucket: Sendable, Equatable {
     public enum StreamingAudio: Int, Sendable, CaseIterable {
@@ -194,6 +273,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
     public let sharedRing: VoxFlowSharedRing
 
     private let aneSerialQueue = DispatchQueue(label: "com.voxflow.ios.ane.serial", qos: .userInteractive)
+    private let speechCallbackQueue: OperationQueue
     private let logger = Logger(subsystem: "com.voxflow.ios.app", category: "CoreMLANE")
     private var memoryPressureSource: (any DispatchSourceMemoryPressure)?
 
@@ -212,10 +292,43 @@ public final class CoreMLANERunner: @unchecked Sendable {
     private var slmKVState: AnyObject?
     #endif
 
+    #if canImport(AVFoundation) && canImport(Speech)
+    private static let pcm16kMonoFormat = AVAudioFormat(
+        commonFormat: .pcmFormatFloat32,
+        sampleRate: 16_000.0,
+        channels: 1,
+        interleaved: false
+    )
+    private var fallbackSpeechRecognizer: SFSpeechRecognizer?
+    private var activeSpeechSession: IOSActiveOnDeviceSpeechSession?
+    #endif
+
     #if canImport(CoreVideo) && canImport(CoreML)
     private var polishSurface64: ANEPingPongSurfacePool?
     private var polishSurface128: ANEPingPongSurfacePool?
     #endif
+
+    /// Requests iOS on-device Speech Recognition authorization if undetermined.
+    public static func requestSpeechRecognitionPermission() async -> Bool {
+        #if canImport(AVFoundation) && canImport(Speech)
+        switch SFSpeechRecognizer.authorizationStatus() {
+        case .authorized:
+            return true
+        case .notDetermined:
+            return await withCheckedContinuation { continuation in
+                SFSpeechRecognizer.requestAuthorization { status in
+                    continuation.resume(returning: status == .authorized)
+                }
+            }
+        case .denied, .restricted:
+            return false
+        @unknown default:
+            return false
+        }
+        #else
+        return false
+        #endif
+    }
 
     public init(
         hardwareProfile: IOSHardwareProfile = HardwareErrataDetector.probeCurrentDevice(),
@@ -223,10 +336,18 @@ public final class CoreMLANERunner: @unchecked Sendable {
     ) {
         self.hardwareProfile = hardwareProfile
         self.sharedRing = sharedRing
+        let cbQueue = OperationQueue()
+        cbQueue.name = "com.voxflow.ios.speech.callbacks"
+        cbQueue.maxConcurrentOperationCount = 1
+        cbQueue.qualityOfService = .userInteractive
+        self.speechCallbackQueue = cbQueue
         installMemoryPressureEvictionHandler()
     }
 
     deinit {
+        #if canImport(AVFoundation) && canImport(Speech)
+        activeSpeechSession?.cancel()
+        #endif
         memoryPressureSource?.cancel()
     }
 
@@ -243,6 +364,11 @@ public final class CoreMLANERunner: @unchecked Sendable {
                 )
                 #endif
                 self.loadAvailableCoreMLBundlesOnSerialQueue()
+                #if canImport(AVFoundation) && canImport(Speech) && canImport(CoreML)
+                if self.streamingEncoderModel == nil && self.finalASRModel == nil {
+                    _ = self.resolveOnDeviceRecognizerLocked()
+                }
+                #endif
                 continuation.resume()
             }
         }
@@ -310,6 +436,97 @@ public final class CoreMLANERunner: @unchecked Sendable {
         #endif
     }
 
+    #if canImport(AVFoundation) && canImport(Speech)
+    private func resolveOnDeviceRecognizerLocked() -> SFSpeechRecognizer? {
+        if let existing = fallbackSpeechRecognizer, existing.isAvailable {
+            return existing
+        }
+        var candidates: [Locale] = [Locale.current]
+        for lang in Locale.preferredLanguages.prefix(4) {
+            candidates.append(Locale(identifier: lang))
+        }
+        candidates.append(Locale(identifier: "en-US"))
+        candidates.append(Locale(identifier: "zh-CN"))
+        candidates.append(Locale(identifier: "zh-TW"))
+
+        for locale in candidates {
+            if let recognizer = SFSpeechRecognizer(locale: locale),
+               recognizer.supportsOnDeviceRecognition
+            {
+                recognizer.queue = speechCallbackQueue
+                recognizer.defaultTaskHint = .dictation
+                fallbackSpeechRecognizer = recognizer
+                return recognizer
+            }
+        }
+        if let recognizer = SFSpeechRecognizer(locale: Locale.current)
+            ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+        {
+            recognizer.queue = speechCallbackQueue
+            recognizer.defaultTaskHint = .dictation
+            fallbackSpeechRecognizer = recognizer
+            return recognizer
+        }
+        return nil
+    }
+
+    private func pushToOnDeviceSpeechFrameworkLocked(samples: UnsafeBufferPointer<Float>) -> String {
+        guard !samples.isEmpty else { return latestStreamingText }
+        if activeSpeechSession == nil {
+            let authStatus = SFSpeechRecognizer.authorizationStatus()
+            if authStatus == .notDetermined {
+                SFSpeechRecognizer.requestAuthorization { _ in }
+                return latestStreamingText
+            }
+            guard authStatus == .authorized,
+                  let recognizer = resolveOnDeviceRecognizerLocked()
+            else {
+                return latestStreamingText
+            }
+
+            let request = SFSpeechAudioBufferRecognitionRequest()
+            request.shouldReportPartialResults = true
+            request.requiresOnDeviceRecognition = true
+            request.taskHint = .dictation
+
+            let box = IOSOnDeviceSpeechHypothesisBox()
+            let task = recognizer.recognitionTask(with: request) { result, error in
+                if let result {
+                    let formatted = result.bestTranscription.formattedString
+                    box.update(transcript: formatted, isFinal: result.isFinal)
+                }
+                if error != nil {
+                    box.markFinished()
+                }
+            }
+            activeSpeechSession = IOSActiveOnDeviceSpeechSession(
+                request: request,
+                task: task,
+                hypothesisBox: box
+            )
+        }
+
+        if let session = activeSpeechSession,
+           let format = Self.pcm16kMonoFormat,
+           let pcmBuffer = AVAudioPCMBuffer(
+               pcmFormat: format,
+               frameCapacity: AVAudioFrameCount(samples.count)
+           ),
+           let channel0 = pcmBuffer.floatChannelData?[0],
+           let srcBase = samples.baseAddress
+        {
+            pcmBuffer.frameLength = AVAudioFrameCount(samples.count)
+            channel0.update(from: srcBase, count: samples.count)
+            session.request.append(pcmBuffer)
+            let live = session.hypothesisBox.currentText()
+            if !live.isEmpty {
+                latestStreamingText = live
+            }
+        }
+        return latestStreamingText
+    }
+    #endif
+
     fileprivate func evaluateVAD(samples: UnsafeBufferPointer<Float>) -> Float {
         guard !samples.isEmpty else { return 0.0 }
         var sumSq: Float = 0.0
@@ -325,6 +542,11 @@ public final class CoreMLANERunner: @unchecked Sendable {
 
     fileprivate func pushStreamingChunk(samples: UnsafeBufferPointer<Float>) -> String {
         aneSerialQueue.sync {
+            #if canImport(AVFoundation) && canImport(Speech) && canImport(CoreML)
+            if streamingEncoderModel == nil && finalASRModel == nil {
+                return pushToOnDeviceSpeechFrameworkLocked(samples: samples)
+            }
+            #endif
             accumulatedUtterancePCM.append(contentsOf: samples)
             _ = ANEStaticShapeBucket.StreamingAudio.select(forSampleCount: samples.count)
             return latestStreamingText
@@ -333,6 +555,10 @@ public final class CoreMLANERunner: @unchecked Sendable {
 
     fileprivate func resetStreamState() {
         aneSerialQueue.sync {
+            #if canImport(AVFoundation) && canImport(Speech)
+            activeSpeechSession?.cancel()
+            activeSpeechSession = nil
+            #endif
             accumulatedUtterancePCM.removeAll(keepingCapacity: true)
             latestStreamingText = ""
             latestRawTranscript = ""
@@ -341,6 +567,20 @@ public final class CoreMLANERunner: @unchecked Sendable {
 
     fileprivate func finalizeTranscript() -> String {
         aneSerialQueue.sync {
+            #if canImport(AVFoundation) && canImport(Speech)
+            if let session = activeSpeechSession {
+                activeSpeechSession = nil
+                accumulatedUtterancePCM.removeAll(keepingCapacity: true)
+                session.request.endAudio()
+                session.hypothesisBox.waitForCompletion(timeoutMillis: 75)
+                let recognized = session.hypothesisBox.currentText().trimmingCharacters(in: .whitespacesAndNewlines)
+                session.task.cancel()
+                let resolved = recognized.isEmpty ? latestStreamingText : recognized
+                latestStreamingText = resolved
+                latestRawTranscript = resolved
+                return latestRawTranscript
+            }
+            #endif
             _ = ANEStaticShapeBucket.FinalUtteranceAudio.select(forSampleCount: accumulatedUtterancePCM.count)
             latestRawTranscript = latestStreamingText
             return latestRawTranscript
@@ -358,6 +598,8 @@ public final class CoreMLANERunner: @unchecked Sendable {
             self.activeSecureLock = isSecureField
             self.latestRawTranscript = rawText
 
+            guard !isSecureField else { return "" }
+
             let tokenEstimate = max(rawText.utf8.count / 4, 1)
             _ = ANEStaticShapeBucket.PolishTokens.select(forTokenCount: tokenEstimate)
 
@@ -368,6 +610,13 @@ public final class CoreMLANERunner: @unchecked Sendable {
             if pseudoTokens.count >= 3 {
                 _ = drafter.proposeDraft(contextSuffix: pseudoTokens.suffix(3))
             }
+
+            #if canImport(CoreML)
+            if slmRewriterModel == nil && editTaggerModel == nil {
+                let _ = selectedText
+                return ""
+            }
+            #endif
 
             if !selectedText.isEmpty && profile == .selectedTextCommand {
                 return Self.applyDeterministicSpeechPolish(rawText, profile: profile)

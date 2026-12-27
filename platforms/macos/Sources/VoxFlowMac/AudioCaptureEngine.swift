@@ -206,6 +206,11 @@ public final class AudioCaptureEngine {
         cleanup.releaseAll()
     }
 
+    /// Returns `true` when macOS microphone capture authorization is granted.
+    public var isMicrophoneAuthorized: Bool {
+        AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+    }
+
     /// Requests macOS microphone permission if undetermined.
     public func requestMicrophonePermission() async -> Bool {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {

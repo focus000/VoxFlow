@@ -334,8 +334,9 @@ int main(void) {
     assert(vf_session_push_audio(session, speech_pcm, 1600, 16000, 3100) == VF_OK);
     assert(vf_session_trigger_up(session, 3500) == VF_OK);
     assert(vf_session_state_tag(session) == VF_STATE_COMMITTED_WATCH);
+    assert(strcmp(host.editor_buffer, "Deploy VoxFlow on ANE.") == 0);
 
-    const char *user_edited = "Deploy VoxFlow on ANE";
+    const char *user_edited = "Deploy VoxFlow on CoreML ANE.";
     assert(vf_session_observe_surrounding_edit(session, 4800, user_edited, strlen(user_edited)) == VF_OK);
     size_t obs_count = vf_session_observation_count(session);
     assert(obs_count >= 1);
@@ -352,7 +353,7 @@ int main(void) {
     assert(written_bytes == needed_bytes);
     assert(strstr(obs_json, "\"committed_text\"") != NULL);
     assert(strstr(obs_json, "\"edited_text\"") != NULL);
-    assert(strstr(obs_json, "\"Deploy VoxFlow on ANE\"") != NULL);
+    assert(strstr(obs_json, "\"Deploy VoxFlow on CoreML ANE.\"") != NULL);
     free(obs_json);
 
     size_t history_before_secure = vf_session_history_count(session);

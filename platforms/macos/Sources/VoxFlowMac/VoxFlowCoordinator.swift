@@ -3,6 +3,7 @@ import CoreMLANEBridge
 import Foundation
 import Observation
 import RustCoreBridge
+import SwiftUI
 import os
 
 /// Persistent JSON store for implicit `UserLexicon` vocabulary learned from 15-second post-commit user edits.
@@ -172,6 +173,7 @@ private final class MainActorCallbackBridge: VoxClientCallbackSink, @unchecked S
 @MainActor
 public final class VoxFlowCoordinator {
     public static let shared = VoxFlowCoordinator()
+    public static let openWelcomeNotificationName = Notification.Name("com.voxflow.macos.openWelcome")
 
     public let aneRunner: CoreMLANERunner
     public let audioEngine: AudioCaptureEngine
@@ -197,6 +199,7 @@ public final class VoxFlowCoordinator {
     private var activeCaretScreenRect: CGRect?
     private var activeContextIsSecure: Bool = false
     private var tickTimer: DispatchSourceTimer?
+    private var welcomeWindow: NSWindow?
 
     public init() {
         self.aneRunner = CoreMLANERunner()
@@ -228,6 +231,58 @@ public final class VoxFlowCoordinator {
         Task {
             await runner.warmupModels()
         }
+    }
+
+    /// Presents and activates the AppKit `NSWindow` hosting `ZeroConfigWelcomeCardView`.
+    @discardableResult
+    public func openWelcomeWindow() -> NSWindow {
+        showWelcomeCard = true
+        let window: NSWindow
+        if let existing = welcomeWindow {
+            window = existing
+        } else {
+            let hostingView = NSHostingView(rootView: ZeroConfigWelcomeCardView(coordinator: self))
+            let fitting = hostingView.fittingSize
+            let contentRect = NSRect(
+                x: 0,
+                y: 0,
+                width: max(460, fitting.width),
+                height: max(310, fitting.height)
+            )
+            let created = NSWindow(
+                contentRect: contentRect,
+                styleMask: [.titled, .closable, .fullSizeContentView],
+                backing: .buffered,
+                defer: false
+            )
+            created.title = "Welcome to VoxFlow"
+            created.titleVisibility = .hidden
+            created.titlebarAppearsTransparent = true
+            created.isMovableByWindowBackground = true
+            created.isReleasedWhenClosed = false
+            created.contentView = hostingView
+            created.center()
+            self.welcomeWindow = created
+            window = created
+        }
+
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        if !window.isVisible {
+            window.center()
+        }
+        window.level = .floating
+        window.makeKeyAndOrderFront(nil)
+        window.orderFrontRegardless()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak window] in
+            window?.level = .normal
+        }
+        return window
+    }
+
+    /// Closes the Welcome / Test Pad window cleanly without terminating the Menu Bar IME engine.
+    public func closeWelcomeWindow() {
+        showWelcomeCard = false
+        welcomeWindow?.orderOut(nil)
     }
 
     public func completeWelcomeOnboarding() {

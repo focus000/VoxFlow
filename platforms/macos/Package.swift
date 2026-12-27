@@ -37,7 +37,9 @@ let package = Package(
                 .linkedFramework("CoreML"),
                 .linkedFramework("CoreVideo"),
                 .linkedFramework("IOSurface"),
-                .linkedFramework("Accelerate")
+                .linkedFramework("Accelerate"),
+                .linkedFramework("AVFoundation"),
+                .linkedFramework("Speech")
             ]
         ),
         .target(
@@ -72,6 +74,7 @@ let package = Package(
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("InputMethodKit"),
                 .linkedFramework("AVFoundation"),
+                .linkedFramework("Speech"),
                 .linkedFramework("CoreAudio"),
                 .linkedFramework("AudioToolbox"),
                 .linkedFramework("IOKit"),

@@ -6,8 +6,10 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 BUILD_DIR="${SCRIPT_DIR}/build"
 UNIVERSAL_LIB_DIR="${BUILD_DIR}/universal"
 APP_OUT="${BUILD_DIR}/VoxFlow.app"
+LAUNCHER_DIR="${BUILD_DIR}/Applications"
+LAUNCHER_OUT="${LAUNCHER_DIR}/VoxFlow.app"
 INSTALL_IMK=0
-BUNDLE_VERSION="${VOXFLOW_VERSION:-0.1.1}"
+BUNDLE_VERSION="${VOXFLOW_VERSION:-0.1.2}"
 BUNDLE_VERSION="${BUNDLE_VERSION#v}"
 
 for arg in "$@"; do
@@ -27,7 +29,7 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
     exit 1
 fi
 
-mkdir -p "${UNIVERSAL_LIB_DIR}"
+mkdir -p "${UNIVERSAL_LIB_DIR}" "${LAUNCHER_DIR}"
 
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
@@ -38,7 +40,8 @@ cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" \
 
 TMP_LIB="${UNIVERSAL_LIB_DIR}/.libvoxflow_ffi.a.$$"
 STAGING_APP="${BUILD_DIR}/.VoxFlow.app.staging.$$"
-trap 'rm -rf "${TMP_LIB}" "${STAGING_APP}"' EXIT
+STAGING_LAUNCHER="${BUILD_DIR}/.VoxFlowLauncher.app.staging.$$"
+trap 'rm -rf "${TMP_LIB}" "${STAGING_APP}" "${STAGING_LAUNCHER}"' EXIT
 
 lipo -create \
     "${REPO_ROOT}/target/aarch64-apple-darwin/release/libvoxflow_ffi.a" \
@@ -53,6 +56,7 @@ swift build --package-path "${SCRIPT_DIR}" -c release --triple x86_64-apple-maco
 ARM64_BIN_PATH="$(swift build --package-path "${SCRIPT_DIR}" -c release --triple arm64-apple-macosx15.0 --show-bin-path)"
 X86_64_BIN_PATH="$(swift build --package-path "${SCRIPT_DIR}" -c release --triple x86_64-apple-macosx15.0 --show-bin-path)"
 mkdir -p "${STAGING_APP}/Contents/MacOS" "${STAGING_APP}/Contents/Resources"
+mkdir -p "${STAGING_LAUNCHER}/Contents/MacOS" "${STAGING_LAUNCHER}/Contents/Resources"
 
 lipo -create \
     "${ARM64_BIN_PATH}/VoxFlowMac" \
@@ -68,13 +72,26 @@ clang -arch arm64 -arch x86_64 -mmacosx-version-min=15.0 -O2 -fobjc-arc \
 chmod 0755 "${STAGING_APP}/Contents/MacOS/voxflow-register-ime"
 lipo -info "${STAGING_APP}/Contents/MacOS/voxflow-register-ime"
 
+clang -arch arm64 -arch x86_64 -mmacosx-version-min=15.0 -Os -Wl,-dead_strip -fobjc-arc \
+    -framework Foundation \
+    "${SCRIPT_DIR}/Tools/voxflow_launcher.m" \
+    -o "${STAGING_LAUNCHER}/Contents/MacOS/VoxFlowLauncher"
+strip -x "${STAGING_LAUNCHER}/Contents/MacOS/VoxFlowLauncher" 2>/dev/null || true
+chmod 0755 "${STAGING_LAUNCHER}/Contents/MacOS/VoxFlowLauncher"
+lipo -info "${STAGING_LAUNCHER}/Contents/MacOS/VoxFlowLauncher"
+
 cp -f "${SCRIPT_DIR}/Resources/Info.plist" "${STAGING_APP}/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${BUNDLE_VERSION}" "${STAGING_APP}/Contents/Info.plist"
 
+cp -f "${SCRIPT_DIR}/Resources/Launcher-Info.plist" "${STAGING_LAUNCHER}/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${BUNDLE_VERSION}" "${STAGING_LAUNCHER}/Contents/Info.plist"
+
 cp -f "${REPO_ROOT}/ui/tokens/apple-tokens.json" "${STAGING_APP}/Contents/Resources/apple-tokens.json"
 printf 'APPL????' > "${STAGING_APP}/Contents/PkgInfo"
+printf 'APPL????' > "${STAGING_LAUNCHER}/Contents/PkgInfo"
 
 swift "${SCRIPT_DIR}/Tools/generate_macos_icons.swift" "${STAGING_APP}/Contents/Resources"
+cp -f "${STAGING_APP}/Contents/Resources/AppIcon.icns" "${STAGING_LAUNCHER}/Contents/Resources/AppIcon.icns"
 
 if [[ -d "${REPO_ROOT}/models/coreml" ]]; then
     cp -R "${REPO_ROOT}/models/coreml" "${STAGING_APP}/Contents/Resources/CoreMLModels"
@@ -89,19 +106,28 @@ if [[ "${SIGN_IDENTITY}" != "-" ]]; then
         --entitlements "${SCRIPT_DIR}/Resources/VoxFlow.entitlements" \
         --sign "${SIGN_IDENTITY}" \
         "${STAGING_APP}"
+    codesign --force --options runtime --timestamp \
+        --sign "${SIGN_IDENTITY}" \
+        "${STAGING_LAUNCHER}"
 else
     codesign --force --sign - "${STAGING_APP}/Contents/MacOS/voxflow-register-ime"
     codesign --force --deep \
         --entitlements "${SCRIPT_DIR}/Resources/VoxFlow.entitlements" \
         --sign - \
         "${STAGING_APP}"
+    codesign --force --deep \
+        --sign - \
+        "${STAGING_LAUNCHER}"
 fi
 
 codesign --verify --deep --strict --verbose=2 "${STAGING_APP}"
+codesign --verify --deep --strict --verbose=2 "${STAGING_LAUNCHER}"
 
-rm -rf "${APP_OUT}"
+rm -rf "${APP_OUT}" "${LAUNCHER_OUT}"
 mv "${STAGING_APP}" "${APP_OUT}"
+mv "${STAGING_LAUNCHER}" "${LAUNCHER_OUT}"
 printf 'Built universal Input Method bundle: %s\n' "${APP_OUT}"
+printf 'Built universal Launchpad companion bundle: %s\n' "${LAUNCHER_OUT}"
 
 if [[ "${INSTALL_IMK}" -eq 1 ]]; then
     DEST_DIR="${HOME}/Library/Input Methods"
@@ -113,7 +139,20 @@ if [[ "${INSTALL_IMK}" -eq 1 ]]; then
     xattr -dr com.apple.quarantine "${TMP_DEST}" 2>/dev/null || true
     rm -rf "${DEST_APP}"
     mv "${TMP_DEST}" "${DEST_APP}"
+
+    USER_APPS_DIR="${HOME}/Applications"
+    USER_LAUNCHER_APP="${USER_APPS_DIR}/VoxFlow.app"
+    TMP_LAUNCHER="${USER_APPS_DIR}/.VoxFlow.app.install.$$"
+    mkdir -p "${USER_APPS_DIR}"
+    rm -rf "${TMP_LAUNCHER}"
+    cp -R "${LAUNCHER_OUT}" "${TMP_LAUNCHER}"
+    xattr -dr com.apple.quarantine "${TMP_LAUNCHER}" 2>/dev/null || true
+    rm -rf "${USER_LAUNCHER_APP}"
+    mv "${TMP_LAUNCHER}" "${USER_LAUNCHER_APP}"
+
     "${DEST_APP}/Contents/MacOS/voxflow-register-ime" "${DEST_APP}" || true
-    killall -HUP VoxFlowMac 2>/dev/null || true
-    printf 'Installed and registered Input Method bundle: %s\n' "${DEST_APP}"
+    killall VoxFlowMac 2>/dev/null || true
+    sleep 0.2
+    /usr/bin/open -a "${DEST_APP}" --args --open-welcome 2>/dev/null || true
+    printf 'Installed Input Method (%s) and Launchpad app (%s)\n' "${DEST_APP}" "${USER_LAUNCHER_APP}"
 fi

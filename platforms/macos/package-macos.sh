@@ -3,7 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_BUNDLE="${SCRIPT_DIR}/build/VoxFlow.app"
-VERSION="${VOXFLOW_VERSION:-v0.1.1}"
+LAUNCHER_BUNDLE="${SCRIPT_DIR}/build/Applications/VoxFlow.app"
+VERSION="${VOXFLOW_VERSION:-v0.1.2}"
 OUT_DIR="${VOXFLOW_MACOS_DIST_DIR:-${SCRIPT_DIR}/dist}"
 
 while [[ $# -gt 0 ]]; do
@@ -18,6 +19,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --app)
             APP_BUNDLE="$2"
+            shift 2
+            ;;
+        --launcher)
+            LAUNCHER_BUNDLE="$2"
             shift 2
             ;;
         *)
@@ -37,11 +42,12 @@ if [[ "${VERSION}" != v* ]]; then
 fi
 CLEAN_VERSION="${VERSION#v}"
 
-if [[ ! -d "${APP_BUNDLE}" ]]; then
+if [[ ! -d "${APP_BUNDLE}" || ! -d "${LAUNCHER_BUNDLE}" ]]; then
     VOXFLOW_VERSION="${VERSION}" "${SCRIPT_DIR}/build-macos.sh"
 fi
 
 codesign --verify --deep --strict --verbose=2 "${APP_BUNDLE}"
+codesign --verify --deep --strict --verbose=2 "${LAUNCHER_BUNDLE}"
 
 mkdir -p "${OUT_DIR}"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/vf-mac-pkg.XXXXXX")"
@@ -56,42 +62,61 @@ DMG_NAME="VoxFlow-${VERSION}-macos-universal.dmg"
 PKG_OUT="${OUT_DIR}/${PKG_NAME}"
 DMG_OUT="${OUT_DIR}/${DMG_NAME}"
 
-mkdir -p "${PKG_ROOT}" "${PKG_SCRIPTS}"
-ditto "${APP_BUNDLE}" "${PKG_ROOT}/VoxFlow.app"
+mkdir -p "${PKG_ROOT}/Library/Input Methods" "${PKG_ROOT}/Applications" "${PKG_SCRIPTS}"
+ditto "${APP_BUNDLE}" "${PKG_ROOT}/Library/Input Methods/VoxFlow.app"
+ditto "${LAUNCHER_BUNDLE}" "${PKG_ROOT}/Applications/VoxFlow.app"
 
 cat > "${PKG_SCRIPTS}/postinstall" <<'EOF'
 #!/bin/bash
 set -e
 
-TARGET_APP="/Library/Input Methods/VoxFlow.app"
-HELPER_BIN="${TARGET_APP}/Contents/MacOS/voxflow-register-ime"
+IME_APP="/Library/Input Methods/VoxFlow.app"
+LAUNCHER_APP="/Applications/VoxFlow.app"
+HELPER_BIN="${IME_APP}/Contents/MacOS/voxflow-register-ime"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
-if [[ -d "${TARGET_APP}" ]]; then
-    /usr/bin/xattr -dr com.apple.quarantine "${TARGET_APP}" 2>/dev/null || true
-    /bin/chmod -R a+rX "${TARGET_APP}" 2>/dev/null || true
+for bundle in "${IME_APP}" "${LAUNCHER_APP}"; do
+    if [[ -d "${bundle}" ]]; then
+        /usr/bin/xattr -dr com.apple.quarantine "${bundle}" 2>/dev/null || true
+        /bin/chmod -R a+rX "${bundle}" 2>/dev/null || true
+    fi
+done
+
+if [[ -x "${LSREGISTER}" ]]; then
+    "${LSREGISTER}" -f "${LAUNCHER_APP}" >/dev/null 2>&1 || true
+    "${LSREGISTER}" -f "${IME_APP}" >/dev/null 2>&1 || true
+fi
+
+CONSOLE_USER="$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || true)"
+CONSOLE_UID=""
+if [[ -n "${CONSOLE_USER}" && "${CONSOLE_USER}" != "root" && "${CONSOLE_USER}" != "loginwindow" && "${CONSOLE_USER}" != "_mbsetupuser" ]]; then
+    CONSOLE_UID="$(/usr/bin/id -u "${CONSOLE_USER}" 2>/dev/null || true)"
 fi
 
 if [[ -x "${HELPER_BIN}" ]]; then
-    "${HELPER_BIN}" "${TARGET_APP}" >/dev/null 2>&1 || true
-
-    CONSOLE_USER="$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || true)"
-    if [[ -n "${CONSOLE_USER}" && "${CONSOLE_USER}" != "root" && "${CONSOLE_USER}" != "loginwindow" ]]; then
-        CONSOLE_UID="$(/usr/bin/id -u "${CONSOLE_USER}" 2>/dev/null || true)"
-        if [[ -n "${CONSOLE_UID}" ]]; then
-            /bin/launchctl asuser "${CONSOLE_UID}" /usr/bin/sudo -u "${CONSOLE_USER}" \
-                "${HELPER_BIN}" "${TARGET_APP}" >/dev/null 2>&1 || true
-        fi
+    "${HELPER_BIN}" "${IME_APP}" >/dev/null 2>&1 || true
+    if [[ -n "${CONSOLE_UID}" ]]; then
+        /bin/launchctl asuser "${CONSOLE_UID}" /usr/bin/sudo -u "${CONSOLE_USER}" \
+            "${HELPER_BIN}" "${IME_APP}" >/dev/null 2>&1 || true
     fi
 fi
 
-/usr/bin/killall -HUP VoxFlowMac 2>/dev/null || true
+/usr/bin/killall VoxFlowMac 2>/dev/null || true
+/bin/sleep 0.2
+
+if [[ -n "${CONSOLE_UID}" && -d "${IME_APP}" ]]; then
+    /bin/launchctl asuser "${CONSOLE_UID}" /usr/bin/open -a "${IME_APP}" --args --open-welcome >/dev/null 2>&1 || true
+fi
+
 exit 0
 EOF
 chmod 0755 "${PKG_SCRIPTS}/postinstall"
 
 COMPONENT_PLIST="${WORK_DIR}/component.plist"
 pkgbuild --analyze --root "${PKG_ROOT}" "${COMPONENT_PLIST}"
-/usr/libexec/PlistBuddy -c "Set :0:BundleIsRelocatable false" "${COMPONENT_PLIST}" 2>/dev/null || true
+for idx in 0 1 2; do
+    /usr/libexec/PlistBuddy -c "Set :${idx}:BundleIsRelocatable false" "${COMPONENT_PLIST}" 2>/dev/null || true
+done
 
 pkgbuild \
     --root "${PKG_ROOT}" \
@@ -99,7 +124,7 @@ pkgbuild \
     --scripts "${PKG_SCRIPTS}" \
     --identifier "com.voxflow.inputmethod.macos.pkg" \
     --version "${CLEAN_VERSION}" \
-    --install-location "/Library/Input Methods" \
+    --install-location "/" \
     "${COMPONENT_PKG}"
 
 cat > "${DIST_XML}" <<EOF
@@ -163,20 +188,15 @@ fi
 
 DMG_STAGE="${WORK_DIR}/dmg-stage"
 mkdir -p "${DMG_STAGE}"
-ditto "${APP_BUNDLE}" "${DMG_STAGE}/VoxFlow.app"
 cp -f "${PKG_OUT}" "${DMG_STAGE}/VoxFlow-Installer.pkg"
-ln -s "/Library/Input Methods" "${DMG_STAGE}/Input Methods"
 
 cat > "${DMG_STAGE}/README.txt" <<EOF
 VoxFlow ${VERSION} (macOS 15+ Universal arm64 + x86_64)
 
-Recommended 1-Click Install:
+1-Click Launchpad + Input Method Install:
   1. Double-click VoxFlow-Installer.pkg (or right-click -> Open on unnotarized builds).
-  2. VoxFlow installs into /Library/Input Methods/VoxFlow.app and registers automatically in your macOS Input Sources menu.
-  3. Select VoxFlow from the menu bar Input Sources icon, then hold Fn in any text field to speak.
-
-Manual Bundle Install:
-  Drag VoxFlow.app into the "Input Methods" folder shortcut (or ~/Library/Input Methods/), then select VoxFlow in System Settings -> Keyboard -> Input Sources.
+  2. The installer places VoxFlow in /Applications/VoxFlow.app (visible in Launchpad and Spotlight), installs the InputMethodKit engine in /Library/Input Methods/VoxFlow.app, registers VoxFlow in macOS Input Sources, and opens the Welcome to VoxFlow window automatically.
+  3. Click "Allow Microphone & On-Device Speech" in the Welcome window, then hold Fn in any text field to speak.
 EOF
 
 rm -f "${DMG_OUT}"

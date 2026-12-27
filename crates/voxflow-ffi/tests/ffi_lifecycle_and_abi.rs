@@ -88,7 +88,7 @@ unsafe extern "C" fn mock_ane_final_transcribe(
 ) -> i32 {
     let ctx = unsafe { &mut *user_data.cast::<MockAneContext>() };
     let text = if ctx.force_large_output {
-        "word ".repeat(2_500)
+        (0..2_500).map(|i| format!("token{i} ")).collect::<String>()
     } else if ctx.samples_pushed > 0 {
         "uh send vox flow tomorrow at 3 wait no 4pm".to_owned()
     } else {
@@ -719,5 +719,195 @@ fn ffi_catches_internal_rust_panic_at_extern_c_boundary() {
     assert!(msg.contains("simulated internal engine panic"));
     unsafe {
         vf_session_destroy(handle);
+    }
+}
+
+#[test]
+fn ffi_fast_polish_lexicon_snapping_and_safety_validator_fallback() {
+    struct CustomTranscriptAne {
+        transcript: String,
+        neural_override: Option<String>,
+    }
+
+    unsafe extern "C" fn custom_final_transcribe(
+        user_data: *mut c_void,
+        out_final_utf8: *mut c_char,
+        out_cap: usize,
+        out_written: *mut usize,
+    ) -> i32 {
+        let ctx = unsafe { &*user_data.cast::<CustomTranscriptAne>() };
+        let bytes = ctx.transcript.as_bytes();
+        unsafe {
+            *out_written = bytes.len();
+        }
+        if bytes.len() >= out_cap {
+            return VF_ERR_BUFFER_TOO_SMALL;
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), out_final_utf8.cast::<u8>(), bytes.len());
+            *out_final_utf8.add(bytes.len()) = 0;
+        }
+        VF_OK
+    }
+
+    unsafe extern "C" fn custom_neural_polish(
+        user_data: *mut c_void,
+        raw_utf8: *const c_char,
+        raw_len: usize,
+        _profile_tag: u32,
+        _selected_utf8: *const c_char,
+        _selected_len: usize,
+        _is_secure_field: bool,
+        out_polished_utf8: *mut c_char,
+        out_cap: usize,
+        out_written: *mut usize,
+    ) -> i32 {
+        let ctx = unsafe { &*user_data.cast::<CustomTranscriptAne>() };
+        let raw = unsafe {
+            core::str::from_utf8(slice::from_raw_parts(raw_utf8.cast::<u8>(), raw_len)).unwrap()
+        };
+        let out_str = ctx.neural_override.as_deref().unwrap_or(raw);
+        let bytes = out_str.as_bytes();
+        unsafe {
+            *out_written = bytes.len();
+        }
+        if bytes.len() >= out_cap {
+            return VF_ERR_BUFFER_TOO_SMALL;
+        }
+        if !bytes.is_empty() {
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    out_polished_utf8.cast::<u8>(),
+                    bytes.len(),
+                );
+            }
+        }
+        unsafe {
+            *out_polished_utf8.add(bytes.len()) = 0;
+        }
+        VF_OK
+    }
+
+    let client_destroys = AtomicUsize::new(0);
+    let mut ane = CustomTranscriptAne {
+        transcript: "uh please send vox flow slides tomorrow at 3 wait no 4 pm".to_owned(),
+        neural_override: None,
+    };
+    let mut host = Box::new(MockHostClient {
+        preedit: String::new(),
+        editor: String::new(),
+        clipboard: String::new(),
+        reject_commit: false,
+        commits: Vec::new(),
+        replacements: Vec::new(),
+        hud_snapshots: Vec::new(),
+        destroy_counter: &client_destroys as *const AtomicUsize,
+    });
+
+    let vtable_null_polish = VfNeuralBackendVTable {
+        user_data: (&mut ane as *mut CustomTranscriptAne).cast::<c_void>(),
+        vad_frame_samples: 512,
+        vad_sample_rate_hz: 16_000,
+        vad_prob: Some(mock_ane_vad_prob),
+        stream_push_pcm: None,
+        stream_reset: None,
+        final_transcribe: Some(custom_final_transcribe),
+        neural_polish: None,
+        destroy: None,
+    };
+    let callbacks = make_client_callbacks(&mut *host as *mut MockHostClient);
+
+    let mut handle: *mut VfSessionHandle = ptr::null_mut();
+    assert_eq!(
+        unsafe { vf_session_create(&vtable_null_polish, &callbacks, &mut handle) },
+        VF_OK
+    );
+
+    let hotwords_json = r#"[{"canonical":"VoxFlow","aliases":["vox flow"],"boost_score":3.5,"observation_count":2}]"#;
+    assert_eq!(
+        unsafe {
+            vf_session_set_hotwords_json(
+                handle,
+                hotwords_json.as_ptr().cast::<c_char>(),
+                hotwords_json.len(),
+            )
+        },
+        VF_OK
+    );
+
+    let locale = CString::new("en-US").unwrap();
+    let ctx_snap = VfContextSnapshot {
+        profile_tag: VF_CONTEXT_PROSE_DOCUMENT,
+        locale: locale.as_ptr(),
+        ..VfContextSnapshot::default()
+    };
+    let speech_pcm = vec![0.2f32; 1_024];
+
+    assert_eq!(
+        unsafe { vf_session_trigger_down(handle, 1_000, &ctx_snap) },
+        VF_OK
+    );
+    assert_eq!(
+        unsafe {
+            vf_session_push_audio(handle, speech_pcm.as_ptr(), speech_pcm.len(), 16_000, 1_100)
+        },
+        VF_OK
+    );
+    assert_eq!(unsafe { vf_session_trigger_up(handle, 1_400) }, VF_OK);
+    assert_eq!(
+        host.editor,
+        "Please send VoxFlow slides tomorrow at 4:00 PM."
+    );
+    unsafe {
+        vf_session_destroy(handle);
+    }
+
+    host.editor.clear();
+    ane.transcript = "call order 849201 for vox flow".to_owned();
+    ane.neural_override = Some("Call order 849999 for VoxFlow.".to_owned());
+
+    let vtable_with_polish = VfNeuralBackendVTable {
+        neural_polish: Some(custom_neural_polish),
+        ..vtable_null_polish
+    };
+    let mut handle2: *mut VfSessionHandle = ptr::null_mut();
+    assert_eq!(
+        unsafe { vf_session_create(&vtable_with_polish, &callbacks, &mut handle2) },
+        VF_OK
+    );
+    assert_eq!(
+        unsafe {
+            vf_session_set_hotwords_json(
+                handle2,
+                hotwords_json.as_ptr().cast::<c_char>(),
+                hotwords_json.len(),
+            )
+        },
+        VF_OK
+    );
+    assert_eq!(
+        unsafe { vf_session_trigger_down(handle2, 2_000, &ctx_snap) },
+        VF_OK
+    );
+    assert_eq!(
+        unsafe {
+            vf_session_push_audio(
+                handle2,
+                speech_pcm.as_ptr(),
+                speech_pcm.len(),
+                16_000,
+                2_100,
+            )
+        },
+        VF_OK
+    );
+    assert_eq!(unsafe { vf_session_trigger_up(handle2, 2_400) }, VF_OK);
+    assert_eq!(
+        host.editor, "Call order 849201 for VoxFlow.",
+        "12-rule SafetyValidator must reject mutated digit run 849999 and revert to FastPolishEngine output"
+    );
+    unsafe {
+        vf_session_destroy(handle2);
     }
 }

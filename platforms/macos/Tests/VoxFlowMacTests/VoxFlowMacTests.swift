@@ -197,4 +197,15 @@ struct VoxFlowMacUITests {
         )
         #expect(rewrite.profile == .selectedTextCommand)
     }
+
+    @Test("AppKit Welcome NSWindow opens reliably on launch or Launchpad click and closes cleanly")
+    func welcomeWindowOpensAndClosesReliably() {
+        #expect(VoxFlowCoordinator.openWelcomeNotificationName.rawValue == "com.voxflow.macos.openWelcome")
+        let coord = VoxFlowCoordinator()
+        let win = coord.openWelcomeWindow()
+        #expect(win.title == "Welcome to VoxFlow")
+        #expect(coord.showWelcomeCard)
+        coord.closeWelcomeWindow()
+        #expect(!coord.showWelcomeCard)
+    }
 }

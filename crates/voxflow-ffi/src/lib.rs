@@ -16,6 +16,11 @@ use voxflow_core::{
     RawTranscript, SampleRateHz, SpeechEngine, SurroundingContext, TextInjector, TriggerMode,
     VadDecision, VadEngine, VoxError, VoxOrchestrator, VoxResult, VoxSessionState,
 };
+use voxflow_dict::UserLexicon;
+use voxflow_polish::{
+    apply_inverse_text_normalization, enforce_chinese_script, prune_fillers_and_stutters,
+    resolve_self_corrections, strip_meta_commentary, FastPolishEngine, SafetyValidator,
+};
 
 pub const VF_ABI_VERSION: u32 = 1;
 pub const VF_HUD_GHOST_BUF_CAP: usize = 512;
@@ -597,13 +602,22 @@ impl SpeechEngine for VTableSpeechAdapter {
 }
 
 struct VTablePolishAdapter {
-    shared: Arc<SharedNeuralVTable>,
+    shared: Option<Arc<SharedNeuralVTable>>,
+    fast_engine: FastPolishEngine,
 }
 
 impl PolishBackend for VTablePolishAdapter {
     fn polish(&self, request: &PolishRequest) -> VoxResult<PolishResult> {
-        let Some(polish_fn) = self.shared.0.neural_polish else {
+        if request.surrounding.is_secure_field {
             return PassthroughPolishBackend.polish(request);
+        }
+
+        let fast_result = self.fast_engine.polish(request)?;
+        let Some(shared) = self.shared.as_ref() else {
+            return Ok(fast_result);
+        };
+        let Some(polish_fn) = shared.0.neural_polish else {
+            return Ok(fast_result);
         };
 
         let (raw_buf, raw_len) = make_nul_terminated_utf8(&request.raw.text);
@@ -618,10 +632,10 @@ impl PolishBackend for VTablePolishAdapter {
             }
         };
         let (sel_buf, sel_len) = make_nul_terminated_utf8(selected_str);
-        let user_data = self.shared.0.user_data;
+        let user_data = shared.0.user_data;
         let is_secure = request.surrounding.is_secure_field;
 
-        let polished_text =
+        let neural_text =
             read_utf8_from_callback("neural_polish", |out_ptr, out_cap, out_written| unsafe {
                 polish_fn(
                     user_data,
@@ -637,13 +651,52 @@ impl PolishBackend for VTablePolishAdapter {
                 )
             })?;
 
+        let neural_trimmed = neural_text.trim();
+        let raw_trimmed = request.raw.text.trim();
+        if neural_trimmed.is_empty() || neural_trimmed == raw_trimmed {
+            return Ok(fast_result);
+        }
+
+        if matches!(request.profile, AppContextProfile::SelectedTextCommand { .. }) {
+            let clean_surr = voxflow_ctx::sanitize_surrounding_context(&request.surrounding);
+            let script_variant =
+                voxflow_ctx::infer_chinese_script(&clean_surr.locale, clean_surr.chinese_script);
+            let stripped = strip_meta_commentary(neural_trimmed);
+            let locked = enforce_chinese_script(stripped.trim(), script_variant);
+            if locked.is_empty() {
+                return Ok(fast_result);
+            }
+            return Ok(PolishResult {
+                polished_text: locked,
+                tier_used: PolishTierUsed::Tier3SpeculativeSlm,
+                latency: fast_result.latency,
+                applied_lexicon_terms: fast_result.applied_lexicon_terms,
+                stripped_filler_count: fast_result.stripped_filler_count,
+                resolved_backtrack: fast_result.resolved_backtrack,
+            });
+        }
+
+        let pruned = prune_fillers_and_stutters(&request.raw.text, &request.surrounding.locale);
+        let itn_applied = apply_inverse_text_normalization(&pruned.text);
+        let backtracked = resolve_self_corrections(&itn_applied);
+        let report = SafetyValidator::validate(
+            request,
+            &backtracked.text,
+            neural_trimmed,
+            &fast_result.polished_text,
+            backtracked.resolved_any,
+        );
+        if report.reverted_to_safe_fallback {
+            return Ok(fast_result);
+        }
+
         Ok(PolishResult {
-            polished_text,
+            polished_text: report.approved_text,
             tier_used: PolishTierUsed::Tier2NeuralEditTagger,
-            latency: Millis::ZERO,
-            applied_lexicon_terms: Vec::new(),
-            stripped_filler_count: 0,
-            resolved_backtrack: false,
+            latency: fast_result.latency,
+            applied_lexicon_terms: fast_result.applied_lexicon_terms,
+            stripped_filler_count: fast_result.stripped_filler_count,
+            resolved_backtrack: fast_result.resolved_backtrack,
         })
     }
 }
@@ -1057,7 +1110,15 @@ pub unsafe extern "C" fn vf_session_create(
                     last_partial: String::new(),
                 }));
             }
-            builder = builder.polish_backend(Box::new(VTablePolishAdapter { shared }));
+            builder = builder.polish_backend(Box::new(VTablePolishAdapter {
+                shared: Some(shared),
+                fast_engine: FastPolishEngine::new(),
+            }));
+        } else {
+            builder = builder.polish_backend(Box::new(VTablePolishAdapter {
+                shared: None,
+                fast_engine: FastPolishEngine::new(),
+            }));
         }
 
         if !client_callbacks.is_null() {
@@ -1100,7 +1161,7 @@ pub unsafe extern "C" fn vf_session_set_hotwords_json(
     ffi_guard_status(|| {
         let session = unsafe { mut_handle(handle)? };
         let json_str = unsafe { parse_utf8_slice(lexicon_json_utf8, json_len, "lexicon_json")? };
-        let entries: Vec<LexiconEntry> = if json_str.trim().is_empty() {
+        let raw_entries: Vec<LexiconEntry> = if json_str.trim().is_empty() {
             Vec::new()
         } else {
             serde_json::from_str(json_str).map_err(|err| {
@@ -1110,9 +1171,10 @@ pub unsafe extern "C" fn vf_session_set_hotwords_json(
                 )
             })?
         };
+        let enriched = UserLexicon::from_entries(raw_entries).entries().to_vec();
         session
             .orchestrator
-            .set_lexicon(entries)
+            .set_lexicon(enriched)
             .map_err(vox_err_tuple)?;
         Ok(())
     })
