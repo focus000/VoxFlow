@@ -160,18 +160,54 @@ public final class IOSurfaceBC1SSlot {
 
         for channel in 0..<shape.channels {
             let rowRawPtr = basePtr.advanced(by: channel * bytesPerRow)
-            let rowFP16Ptr = rowRawPtr.assumingMemoryBound(to: Float16.self)
+            let rowFP16Ptr = rowRawPtr.assumingMemoryBound(to: UInt16.self)
             for seq in 0..<clampedActive {
                 let rawVal = valueAt(channel, seq)
                 let safeVal = min(aneFP16SafeClampLimit, max(-aneFP16SafeClampLimit, rawVal))
-                rowFP16Ptr[seq] = Float16(safeVal)
+                rowFP16Ptr[seq] = Self.float32ToFloat16Bits(safeVal)
             }
             if clampedActive < shape.alignedSequence {
                 for seq in clampedActive..<shape.alignedSequence {
-                    rowFP16Ptr[seq] = .zero
+                    rowFP16Ptr[seq] = 0
                 }
             }
         }
+    }
+
+    @inline(__always)
+    private static func float32ToFloat16Bits(_ value: Float) -> UInt16 {
+        #if arch(arm64)
+        return Float16(value).bitPattern
+        #else
+        let bits = value.bitPattern
+        let sign = UInt16((bits >> 16) & 0x8000)
+        let exp = Int((bits >> 23) & 0xFF) - 127 + 15
+        var mantissa = bits & 0x007F_FFFF
+        if exp <= 0 {
+            if exp < -10 {
+                return sign
+            }
+            mantissa = (mantissa | 0x0080_0000) >> (1 - exp)
+            if (mantissa & 0x0000_1000) != 0 {
+                mantissa += 0x0000_2000
+            }
+            return sign | UInt16(mantissa >> 13)
+        } else if exp >= 31 {
+            return sign | 0x7C00
+        }
+        if (mantissa & 0x0000_1000) != 0 {
+            mantissa += 0x0000_2000
+            if (mantissa & 0x0080_0000) != 0 {
+                mantissa = 0
+                let nextExp = exp + 1
+                if nextExp >= 31 {
+                    return sign | 0x7C00
+                }
+                return sign | UInt16(nextExp << 10)
+            }
+        }
+        return sign | UInt16(exp << 10) | UInt16(mantissa >> 13)
+        #endif
     }
 }
 
