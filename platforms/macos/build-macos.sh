@@ -72,11 +72,11 @@ clang -arch arm64 -arch x86_64 -mmacosx-version-min=15.0 -O2 -fobjc-arc \
 chmod 0755 "${STAGING_APP}/Contents/MacOS/voxflow-register-ime"
 lipo -info "${STAGING_APP}/Contents/MacOS/voxflow-register-ime"
 
-clang -arch arm64 -arch x86_64 -mmacosx-version-min=15.0 -Os -Wl,-dead_strip -fobjc-arc \
-    -framework Foundation \
-    "${SCRIPT_DIR}/Tools/voxflow_launcher.m" \
+clang -std=c11 -arch arm64 -arch x86_64 -mmacosx-version-min=15.0 -Oz -Wl,-dead_strip \
+    -Wall -Wextra -Werror -framework CoreFoundation \
+    "${SCRIPT_DIR}/Tools/voxflow_launcher.c" \
     -o "${STAGING_LAUNCHER}/Contents/MacOS/VoxFlowLauncher"
-strip -x "${STAGING_LAUNCHER}/Contents/MacOS/VoxFlowLauncher" 2>/dev/null || true
+strip -Sx "${STAGING_LAUNCHER}/Contents/MacOS/VoxFlowLauncher" 2>/dev/null || true
 chmod 0755 "${STAGING_LAUNCHER}/Contents/MacOS/VoxFlowLauncher"
 lipo -info "${STAGING_LAUNCHER}/Contents/MacOS/VoxFlowLauncher"
 
