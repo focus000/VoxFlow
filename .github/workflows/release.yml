@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release version tag (for example v0.1.2)'
+        description: 'Release version tag (for example v0.1.3)'
         required: false
-        default: 'v0.1.2'
+        default: 'v0.1.3'
       overwrite_assets:
         description: 'Overwrite existing assets on GitHub Release'
         required: false
@@ -68,7 +68,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             VERSION="${GITHUB_REF_NAME}"
           else
-            VERSION="${{ inputs.tag || 'v0.1.2' }}"
+            VERSION="${{ inputs.tag || 'v0.1.3' }}"
           fi
           CLEAN_VERSION="${VERSION#v}"
           OUT_DIR="/tmp/vf-ci-dist"
@@ -172,7 +172,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             VERSION="${GITHUB_REF_NAME}"
           else
-            VERSION="${{ inputs.tag || 'v0.1.2' }}"
+            VERSION="${{ inputs.tag || 'v0.1.3' }}"
           fi
           OUT_DIR="/tmp/vf-ci-win-dist"
           STAGE_NAME="voxflow-${VERSION}-windows-x86_64"
@@ -274,7 +274,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             VERSION="${GITHUB_REF_NAME}"
           else
-            VERSION="${{ inputs.tag || 'v0.1.2' }}"
+            VERSION="${{ inputs.tag || 'v0.1.3' }}"
           fi
           chmod +x platforms/macos/build-macos.sh platforms/macos/package-macos.sh
           VOXFLOW_VERSION="${VERSION}" ./platforms/macos/build-macos.sh
@@ -304,7 +304,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             VERSION="${GITHUB_REF_NAME}"
           else
-            VERSION="${{ inputs.tag || 'v0.1.2' }}"
+            VERSION="${{ inputs.tag || 'v0.1.3' }}"
           fi
           OUT_DIR="/tmp/vf-ci-macos-dist"
           rm -rf "${OUT_DIR}"
@@ -375,7 +375,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             VERSION="${GITHUB_REF_NAME}"
           else
-            VERSION="${{ inputs.tag || 'v0.1.2' }}"
+            VERSION="${{ inputs.tag || 'v0.1.3' }}"
           fi
           rm -rf /tmp/vf-ios-dd /tmp/vf-ci-ios-dist /tmp/vf-ios-ipa-stage
           mkdir -p /tmp/vf-ci-ios-dist /tmp/vf-ios-ipa-stage/Payload

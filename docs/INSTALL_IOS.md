@@ -10,9 +10,9 @@ iOS 拒绝安装未签名二进制，且免费个人 Apple ID 无法注册他人
 
 ### 方式 A：免 Mac / 免 Xcode 直接下载 `.ipa` 侧载 (SideStore / AltStore / Feather / Sideloadly)
 
-1. 直接从 GitHub Release `v0.1.2` 下载预编译好的原生 `arm64` 安装包（内置 `VoxFlowApp`、`VoxFlowKeyboardExtension.appex` 与 `VoxFlowLiveActivityWidget.appex`）：
-   - 直链下载：[`VoxFlow-v0.1.2-ios-arm64.ipa`](https://github.com/focus000/VoxFlow/releases/download/v0.1.2/VoxFlow-v0.1.2-ios-arm64.ipa)
-2. 在 **SideStore**、**AltStore**、**Feather** 或 **Sideloadly** 中导入 `VoxFlow-v0.1.2-ios-arm64.ipa`。
+1. 直接从 GitHub Release `v0.1.3` 下载预编译好的原生 `arm64` 安装包（内置 `VoxFlowApp`、`VoxFlowKeyboardExtension.appex` 与 `VoxFlowLiveActivityWidget.appex`）：
+   - 直链下载：[`VoxFlow-v0.1.3-ios-arm64.ipa`](https://github.com/focus000/VoxFlow/releases/download/v0.1.3/VoxFlow-v0.1.3-ios-arm64.ipa)
+2. 在 **SideStore**、**AltStore**、**Feather** 或 **Sideloadly** 中导入 `VoxFlow-v0.1.3-ios-arm64.ipa`。
 3. 弹窗提示应用扩展时，务必选择 **Keep App Extensions (保留应用扩展)**。侧载工具会自动将宿主 App、键盘扩展与灵动岛组件重签至你 Apple ID 账号下的同一 App Group 容器。
 
 ### 方式 B：Xcode 16+ 源码编译与真机直装 (Mac + 数据线)

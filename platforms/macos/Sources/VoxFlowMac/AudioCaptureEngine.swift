@@ -186,6 +186,8 @@ public final class AudioCaptureEngine {
     public static let bluetoothHoldDurationSeconds: TimeInterval = 20.0
     public static let callbackWatchdogSeconds: TimeInterval = 1.2
 
+    public let isHardwareCaptureEnabled: Bool
+
     private let logger = Logger(subsystem: "com.voxflow.inputmethod.macos", category: "AudioCapture")
     private let audioEngine = AVAudioEngine()
     private let processingQueue = DispatchQueue(label: "com.voxflow.audio.capture", qos: .userInteractive)
@@ -195,11 +197,18 @@ public final class AudioCaptureEngine {
     private var isStreamCapturing: Bool = false
     private var lastFrameUptimeNanos: UInt64 = 0
 
+    public var isCapturing: Bool {
+        isStreamCapturing
+    }
+
     public var onPCMFrames: (@Sendable (_ samples: [Float], _ sampleRateHz: UInt32) -> Void)?
     public var onMicDisconnected: (@MainActor () -> Void)?
 
-    public init() {
-        installConfigurationChangeObserver()
+    public init(enableHardwareCapture: Bool = true) {
+        self.isHardwareCaptureEnabled = enableHardwareCapture
+        if enableHardwareCapture {
+            installConfigurationChangeObserver()
+        }
     }
 
     deinit {
@@ -228,6 +237,10 @@ public final class AudioCaptureEngine {
     /// Starts 16 kHz mono Float32 microphone capture immediately (`0 ms` trigger path).
     public func startCapture() throws {
         guard !isStreamCapturing else { return }
+        if !isHardwareCaptureEnabled {
+            isStreamCapturing = true
+            return
+        }
         releaseBluetoothSilentHold()
 
         // Leave DefaultInput unbound on AVAudioEngine so macOS CoreAudio avoids the 3.1s USB mic config-change silence bug.
@@ -327,6 +340,7 @@ public final class AudioCaptureEngine {
         guard isStreamCapturing else { return }
         isStreamCapturing = false
         cleanup.setWatchdogTimer(nil)
+        guard isHardwareCaptureEnabled else { return }
 
         audioEngine.inputNode.removeTap(onBus: 0)
         audioEngine.stop()

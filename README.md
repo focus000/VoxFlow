@@ -12,35 +12,35 @@ VoxFlow is a 100% local, zero-configuration voice input method for Linux, Window
   - `220 ms` Push-to-Talk vs Toggle-to-Talk hysteresis, `<= 300 ms` double-tap (`28 pt` swipe-up on iOS) Hands-Free Lock, `< 1 ms` universal `Esc` cancel, `<= 4 s` Two-Stage Undo (`polished -> raw -> empty`), and `15 s` implicit post-commit user-edit dictionary learning (`UserLexicon`).
   - Verified across `180,000` adversarial transitions (`0` violations) for `NoFocusSteal`, `ZeroOrphanPreedit`, `ClipboardIntegrity`, `UniversalInterruptibility`, and `MicClosedWhenIdle`.
 
-## Install from Release (`v0.1.2`)
+## Install from Release (`v0.1.3`)
 
-Direct release downloads on [`GitHub Release v0.1.2`](https://github.com/focus000/VoxFlow/releases/tag/v0.1.2):
+Direct release downloads on [`GitHub Release v0.1.3`](https://github.com/focus000/VoxFlow/releases/tag/v0.1.3):
 
 - **macOS 15+ (`arm64` + `x86_64` Universal, `InputMethodKit` + CoreML ANE + Launchpad)**:
-  - Direct installers: [`VoxFlow-v0.1.2-macos-universal.pkg`](https://github.com/focus000/VoxFlow/releases/download/v0.1.2/VoxFlow-v0.1.2-macos-universal.pkg) | [`VoxFlow-v0.1.2-macos-universal.dmg`](https://github.com/focus000/VoxFlow/releases/download/v0.1.2/VoxFlow-v0.1.2-macos-universal.dmg)
+  - Direct installers: [`VoxFlow-v0.1.3-macos-universal.pkg`](https://github.com/focus000/VoxFlow/releases/download/v0.1.3/VoxFlow-v0.1.3-macos-universal.pkg) | [`VoxFlow-v0.1.3-macos-universal.dmg`](https://github.com/focus000/VoxFlow/releases/download/v0.1.3/VoxFlow-v0.1.3-macos-universal.dmg)
   - One-line installer (downloads and SHA-256-verifies the universal `.pkg`, installs `/Applications/VoxFlow.app` in **Launchpad** and `/Library/Input Methods/VoxFlow.app`, registers **VoxFlow** in macOS Input Sources, and opens the **Welcome to VoxFlow** window automatically with built-in 100% On-Device Apple ANE speech recognition and Rust `FastPolishEngine`):
     ```bash
-    curl -fsSL https://raw.githubusercontent.com/focus000/VoxFlow/v0.1.2/platforms/macos/install-macos.sh | bash
+    curl -fsSL https://raw.githubusercontent.com/focus000/VoxFlow/v0.1.3/platforms/macos/install-macos.sh | bash
     ```
   - Click **Allow Microphone & On-Device Speech** in the Welcome window (or launch **VoxFlow** anytime from **Launchpad** or the menu bar waveform icon), then hold `Fn` in any text field to speak.
 - **iOS 18+ (`arm64`, `A15..A19`, Keyboard Extension + CoreML ANE + Dynamic Island)**:
-  - Direct `.ipa` for **SideStore / AltStore / Feather / Sideloadly** (no Mac or Xcode needed): [`VoxFlow-v0.1.2-ios-arm64.ipa`](https://github.com/focus000/VoxFlow/releases/download/v0.1.2/VoxFlow-v0.1.2-ios-arm64.ipa)
+  - Direct `.ipa` for **SideStore / AltStore / Feather / Sideloadly** (no Mac or Xcode needed): [`VoxFlow-v0.1.3-ios-arm64.ipa`](https://github.com/focus000/VoxFlow/releases/download/v0.1.3/VoxFlow-v0.1.3-ios-arm64.ipa)
   - Keep App Extensions enabled during sideloading, then follow [`docs/INSTALL_IOS.md`](docs/INSTALL_IOS.md) to toggle **Allow Full Access** (`ipc.shm` `mmap` sandbox requirement with `0` network calls) and arm the Dynamic Island session.
 - **Linux (`x86_64`, Ubuntu / Debian `.deb` & Standalone Tarball, `Fcitx5` & `IBus`)**:
-  - Direct packages: [`voxflow_0.1.2_amd64.deb`](https://github.com/focus000/VoxFlow/releases/download/v0.1.2/voxflow_0.1.2_amd64.deb) | [`voxflow-v0.1.2-linux-x86_64.tar.gz`](https://github.com/focus000/VoxFlow/releases/download/v0.1.2/voxflow-v0.1.2-linux-x86_64.tar.gz)
+  - Direct packages: [`voxflow_0.1.3_amd64.deb`](https://github.com/focus000/VoxFlow/releases/download/v0.1.3/voxflow_0.1.3_amd64.deb) | [`voxflow-v0.1.3-linux-x86_64.tar.gz`](https://github.com/focus000/VoxFlow/releases/download/v0.1.3/voxflow-v0.1.3-linux-x86_64.tar.gz)
   - Debian / Ubuntu `.deb` install:
     ```bash
-    curl -fsSLo /tmp/voxflow_0.1.2_amd64.deb https://github.com/focus000/VoxFlow/releases/download/v0.1.2/voxflow_0.1.2_amd64.deb && sudo apt-get install -y /tmp/voxflow_0.1.2_amd64.deb
+    curl -fsSLo /tmp/voxflow_0.1.3_amd64.deb https://github.com/focus000/VoxFlow/releases/download/v0.1.3/voxflow_0.1.3_amd64.deb && sudo apt-get install -y /tmp/voxflow_0.1.3_amd64.deb
     ```
   - User-prefix zero-root install (fetches quantized `ncnn` speech models automatically):
     ```bash
-    curl -fsSL https://github.com/focus000/VoxFlow/releases/download/v0.1.2/voxflow-v0.1.2-linux-x86_64.tar.gz | tar -xz -C /tmp && /tmp/voxflow-v0.1.2-linux-x86_64/install-linux.sh --user
+    curl -fsSL https://github.com/focus000/VoxFlow/releases/download/v0.1.3/voxflow-v0.1.3-linux-x86_64.tar.gz | tar -xz -C /tmp && /tmp/voxflow-v0.1.3-linux-x86_64/install-linux.sh --user
     ```
 - **Windows 10 / 11 (`x86_64`, `TSF` IME + Win32 Daemon)**:
-  - Direct archive: [`voxflow-v0.1.2-windows-x86_64.zip`](https://github.com/focus000/VoxFlow/releases/download/v0.1.2/voxflow-v0.1.2-windows-x86_64.zip)
+  - Direct archive: [`voxflow-v0.1.3-windows-x86_64.zip`](https://github.com/focus000/VoxFlow/releases/download/v0.1.3/voxflow-v0.1.3-windows-x86_64.zip)
   - One-line PowerShell installer:
     ```powershell
-    powershell -NoProfile -ExecutionPolicy Bypass -Command "$z=\"$env:TEMP\vf.zip\"; $d=\"$env:TEMP\vf\"; curl.exe -fsSLo $z https://github.com/focus000/VoxFlow/releases/download/v0.1.2/voxflow-v0.1.2-windows-x86_64.zip; Expand-Archive -Force $z $d; & \"$d\voxflow-v0.1.2-windows-x86_64\install-windows.ps1\""
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "$z=\"$env:TEMP\vf.zip\"; $d=\"$env:TEMP\vf\"; curl.exe -fsSLo $z https://github.com/focus000/VoxFlow/releases/download/v0.1.3/voxflow-v0.1.3-windows-x86_64.zip; Expand-Archive -Force $z $d; & \"$d\voxflow-v0.1.3-windows-x86_64\install-windows.ps1\""
     ```
 
 ## Hardware Acceleration Matrix
@@ -59,7 +59,7 @@ VoxFlow probes host silicon silently at startup in `0.072 ms` (`voxflow-hw`) and
 
 VoxFlow measurements come from `./scripts/bench-vm.sh` on a 4-core Intel Xeon Platinum 8581C AVX-512 VM (`N = 9` warm interleaved audio runs, `N = 625` `VF-EVAL-25` runs). Full per-stage breakdowns, SHA-256 digests, and all 7 `benchmark-checklist` gates live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
-| Capability / Metric | VoxFlow (`v0.1.2`, Measured) | Voxt 2.2 / 2.2.1-beta | Typeless (Commercial Cloud) |
+| Capability / Metric | VoxFlow (`v0.1.3`, Measured) | Voxt 2.2 / 2.2.1-beta | Typeless (Commercial Cloud) |
 | :--- | :--- | :--- | :--- |
 | **Execution & Network Requirement** | 100% local offline (`0` outbound packets) | Hybrid (local MLX/CUDA ASR; zero built-in LLM since Voxt 2.1) | 100% cloud WebSocket streaming (no offline mode) |
 | **Subscription Cost** | Free & open-source (`MIT OR Apache-2.0`) | Free open-source app + paid LLM API keys or manual Ollama server | \$144/yr (\$30/mo monthly Pro; \$200/mo Ultra) |
@@ -162,7 +162,7 @@ python3 scripts/export_coreml_ane.py --self-test
 
 # On macOS 15+ with Xcode 16+ (Swift 6.0+):
 ./platforms/macos/build-macos.sh --install
-./platforms/macos/package-macos.sh --version v0.1.2
+./platforms/macos/package-macos.sh --version v0.1.3
 ```
 
 ### 6. iOS 18+ (`UIInputViewController` Keyboard Extension + Containing App + Dynamic Island)

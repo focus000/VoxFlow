@@ -4,6 +4,7 @@ import CoreMLANEBridge
 import Foundation
 import RustCoreBridge
 import Testing
+import os
 @testable import VoxFlowMac
 
 @Suite("CoreML ANE 7-Rule Bridge Tests")
@@ -207,5 +208,255 @@ struct VoxFlowMacUITests {
         #expect(coord.showWelcomeCard)
         coord.closeWelcomeWindow()
         #expect(!coord.showWelcomeCard)
+    }
+}
+
+private final class ReentrantCallbackProbe: VoxClientCallbackSink, @unchecked Sendable {
+    private let lock = NSLock()
+    private weak var session: VoxCoreSession?
+    private var reentrantReads: Int = 0
+    private var committed: [String] = []
+
+    func attach(session: VoxCoreSession) {
+        lock.lock()
+        self.session = session
+        lock.unlock()
+    }
+
+    var reentrantReadCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return reentrantReads
+    }
+
+    var committedTexts: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return committed
+    }
+
+    private func probeSessionReentrantly() {
+        lock.lock()
+        let currentSession = session
+        lock.unlock()
+        guard let currentSession else { return }
+        _ = currentSession.isMicActive
+        _ = currentSession.stateTag
+        _ = currentSession.currentSessionID
+        _ = currentSession.historyCount
+        lock.lock()
+        reentrantReads += 1
+        lock.unlock()
+    }
+
+    func onSetPreedit(_ preeditText: String) -> Bool {
+        _ = preeditText
+        probeSessionReentrantly()
+        return true
+    }
+
+    func onClearPreedit() -> Bool {
+        probeSessionReentrantly()
+        return true
+    }
+
+    func onCommitText(_ committedText: String, replaceSelection: Bool) -> Bool {
+        _ = replaceSelection
+        probeSessionReentrantly()
+        lock.lock()
+        committed.append(committedText)
+        lock.unlock()
+        return true
+    }
+
+    func onReplaceLastCommit(oldText: String, newText: String) -> Bool {
+        _ = oldText
+        _ = newText
+        probeSessionReentrantly()
+        return true
+    }
+
+    func onHudUpdate(_ snapshot: HudCapsuleSnapshot) {
+        _ = snapshot
+        probeSessionReentrantly()
+    }
+
+    func onClipboardFallback(_ text: String) -> Bool {
+        _ = text
+        probeSessionReentrantly()
+        return true
+    }
+}
+
+@Suite("macOS Deadlock Elimination & Multi-Threaded Stress Tests")
+struct VoxFlowDeadlockRegressionTests {
+    @Test("Root Cause 1: Same-thread re-entrant VoxCoreSession reads inside synchronous FFI callbacks never self-deadlock")
+    func reentrantVoxCoreSessionCallbacksNeverDeadlock() throws {
+        let probe = ReentrantCallbackProbe()
+        let override = SpeechTranscriberOverride(
+            onPushPCM: { _ in "um send it tomorrow at 3" },
+            onFinalizeUtterance: { "um send it tomorrow at 3 wait no 4 pm" }
+        )
+        let runner = CoreMLANERunner(speechOverride: override)
+        let session = try VoxCoreSession(aneRunner: runner, clientSink: probe)
+        probe.attach(session: session)
+
+        let speechPCM: [Float] = (0..<1_600).map { idx in
+            0.30 * sinf(Float(idx) * 0.18)
+        }
+        let ctx = AXContextInjector.makeInProcessSelfContextSnapshot()
+
+        try session.triggerDown(at: MonotonicMillis(1_000), context: ctx)
+        try speechPCM.withUnsafeBufferPointer { buf in
+            try session.pushAudio(samples: buf, sampleRate: .nominal16kHz, at: MonotonicMillis(1_100))
+        }
+        try session.triggerUp(at: MonotonicMillis(1_450))
+
+        #expect(probe.reentrantReadCount >= 4)
+        #expect(probe.committedTexts == ["Send it tomorrow at 4:00 PM."])
+        #expect(session.stateTag == .committedWatch)
+        #expect(!session.isMicActive)
+    }
+
+    @Test("Root Causes 1-4: 200-iteration multi-threaded VoxFlowCoordinator + CoreAudio flood + self-PID AX stress completes in < 2.0s and commits polished speech into welcomeSandboxText")
+    @MainActor
+    func coordinatorMultithreadedStressAndWelcomeSandboxCommit() async throws {
+        let tempLexiconURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voxflow_stress_lexicon_\(UUID().uuidString).json")
+        defer {
+            try? FileManager.default.removeItem(at: tempLexiconURL)
+        }
+
+        let override = SpeechTranscriberOverride(
+            onPushPCM: { _ in "um send it tomorrow at 3" },
+            onFinalizeUtterance: { "um send it tomorrow at 3 wait no 4 pm" }
+        )
+        let runner = CoreMLANERunner(speechOverride: override)
+        let coord = VoxFlowCoordinator(
+            aneRunner: runner,
+            enableHardwareAudioCapture: false,
+            customLexiconURL: tempLexiconURL
+        )
+        coord.axInjector.simulateSelfPIDFrontmost = true
+        _ = coord.openWelcomeWindow()
+
+        #expect(AXContextInjector.isCurrentProcess(pid: ProcessInfo.processInfo.processIdentifier))
+        let selfSnapStart = DispatchTime.now().uptimeNanoseconds
+        let selfCtx = coord.axInjector.snapshotFocusedAppContext()
+        let selfSnapMs = Double(DispatchTime.now().uptimeNanoseconds &- selfSnapStart) / 1_000_000.0
+        #expect(selfCtx.appName == "VoxFlow")
+        #expect(selfCtx.profile == .proseDocument)
+        #expect(selfSnapMs < 15.0)
+
+        let speechPCM: [Float] = (0..<1_600).map { idx in
+            0.30 * sinf(Float(idx) * 0.18)
+        }
+        let onPCM = coord.audioEngine.onPCMFrames
+        let maxInFlightBox = OSAllocatedUnfairLock(initialState: 0)
+
+        let wallStartNanos = DispatchTime.now().uptimeNanoseconds
+
+        let audioGroup = DispatchGroup()
+        for _ in 0..<4 {
+            audioGroup.enter()
+            DispatchQueue.global(qos: .userInteractive).async {
+                for _ in 0..<200 {
+                    onPCM?(speechPCM, 16_000)
+                    let observed = coord.inFlightPCMChunkCount
+                    maxInFlightBox.withLock { currentMax in
+                        if observed > currentMax {
+                            currentMax = observed
+                        }
+                    }
+                }
+                audioGroup.leave()
+            }
+        }
+
+        var syntheticClock = MonotonicMillis.now().rawValue + 1_000
+        for iter in 0..<200 {
+            let downAt = MonotonicMillis(syntheticClock)
+            coord.globalTrigger.handlePhysicalTriggerEdge(pressed: true, at: downAt)
+
+            let snap = coord.axInjector.snapshotFocusedAppContext()
+            #expect(snap.appName == "VoxFlow")
+            #expect(coord.axInjector.readFocusedValueSlice() == nil)
+            _ = coord.axInjector.tryCommitViaAccessibility("probe")
+
+            if iter % 11 == 0 {
+                let quickUp = MonotonicMillis(syntheticClock + 80)
+                coord.globalTrigger.handlePhysicalTriggerEdge(pressed: false, at: quickUp)
+                let secondDown = MonotonicMillis(syntheticClock + 180)
+                coord.globalTrigger.handlePhysicalTriggerEdge(pressed: true, at: secondDown)
+                let secondUp = MonotonicMillis(syntheticClock + 260)
+                coord.globalTrigger.handlePhysicalTriggerEdge(pressed: false, at: secondUp)
+                _ = coord.handleEscapeKey(at: MonotonicMillis(syntheticClock + 300))
+                syntheticClock += 500
+            } else {
+                let upAt = MonotonicMillis(syntheticClock + 360)
+                coord.globalTrigger.handlePhysicalTriggerEdge(pressed: false, at: upAt)
+                if iter % 5 == 0 {
+                    coord.toggleHandsFreeFromMenu()
+                    _ = coord.handleEscapeKey(at: MonotonicMillis(syntheticClock + 420))
+                }
+                if iter % 7 == 0 {
+                    coord.observePostCommitSurroundingEdit(
+                        "Send VoxFlow tomorrow at 4:00 PM.",
+                        at: MonotonicMillis(syntheticClock + 460)
+                    )
+                }
+                syntheticClock += 600
+            }
+
+            if iter % 16 == 15 {
+                await Task.yield()
+            }
+        }
+
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            audioGroup.notify(queue: .main) {
+                continuation.resume()
+            }
+        }
+        _ = coord.handleEscapeKey(at: MonotonicMillis(syntheticClock + 100))
+        await coord.drainPendingEvents()
+
+        coord.welcomeSandboxText = ""
+        coord.showWelcomeCard = true
+
+        let finalStart = MonotonicMillis(syntheticClock + 1_000)
+        coord.globalTrigger.handlePhysicalTriggerEdge(pressed: true, at: finalStart)
+        await coord.drainPendingEvents()
+        #expect(coord.hudSnapshot.state == .capturing)
+        #expect(coord.audioEngine.isCapturing)
+
+        onPCM?(speechPCM, 16_000)
+        await coord.drainPendingEvents()
+
+        coord.globalTrigger.handlePhysicalTriggerEdge(
+            pressed: false,
+            at: MonotonicMillis(finalStart.rawValue + 380)
+        )
+        await coord.drainPendingEvents()
+
+        let elapsedSeconds = Double(DispatchTime.now().uptimeNanoseconds &- wallStartNanos) / 1_000_000_000.0
+        let maxInFlight = maxInFlightBox.withLock { $0 }
+
+        #expect(elapsedSeconds < 2.0)
+        #expect(maxInFlight <= 8)
+        #expect(!coord.audioEngine.isCapturing)
+        #expect(coord.sessionStateTag == .committedWatch)
+        #expect(coord.welcomeSandboxText == "Send it tomorrow at 4:00 PM.")
+
+        #expect(coord.handleUndoShortcut(at: MonotonicMillis(finalStart.rawValue + 700)))
+        await coord.drainPendingEvents()
+        #expect(coord.welcomeSandboxText == "um send it tomorrow at 3 wait no 4 pm")
+
+        #expect(coord.handleUndoShortcut(at: MonotonicMillis(finalStart.rawValue + 1_000)))
+        await coord.drainPendingEvents()
+        #expect(coord.welcomeSandboxText.isEmpty)
+        #expect(coord.sessionStateTag == .idle)
+
+        coord.closeWelcomeWindow()
     }
 }

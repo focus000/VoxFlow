@@ -145,7 +145,6 @@ public struct ZeroConfigWelcomeCardView: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     @State private var permissionsGranted: Bool = false
-    @State private var sandboxText: String = ""
 
     public init(coordinator: VoxFlowCoordinator) {
         self.coordinator = coordinator
@@ -160,6 +159,7 @@ public struct ZeroConfigWelcomeCardView: View {
     }
 
     public var body: some View {
+        @Bindable var bindableCoordinator = coordinator
         let p = palette
 
         VStack(alignment: .leading, spacing: 18) {
@@ -213,7 +213,7 @@ public struct ZeroConfigWelcomeCardView: View {
                     .tracking(AppleDesignTokens.microTrackingPt)
                     .foregroundStyle(p.inkSecondary.swiftUIColor)
 
-                TextField("Hold Fn and speak…", text: $sandboxText)
+                TextField("Hold Fn and speak…", text: $bindableCoordinator.welcomeSandboxText)
                     .textFieldStyle(.plain)
                     .font(.system(size: AppleDesignTokens.bodyFontSizePt))
                     .padding(10)
@@ -225,7 +225,7 @@ public struct ZeroConfigWelcomeCardView: View {
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .strokeBorder(p.borderHairline.swiftUIColor, lineWidth: 1)
                     )
-                    .onChange(of: sandboxText) { _, newValue in
+                    .onChange(of: coordinator.welcomeSandboxText) { _, newValue in
                         if newValue.count >= 12 {
                             coordinator.completeWelcomeOnboarding()
                         }

@@ -330,7 +330,7 @@ public final class VoxFlowIMKController: IMKInputController, @unchecked Sendable
             stopPostCommitWatcher()
             return
         }
-        guard VoxFlowCoordinator.shared.hudSnapshot.state == .committedWatch,
+        guard VoxFlowCoordinator.shared.sessionStateTag == .committedWatch,
               let textClient = activeTextClient()
         else {
             stopPostCommitWatcher()

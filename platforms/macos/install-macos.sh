@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${VOXFLOW_VERSION:-v0.1.2}"
+VERSION="${VOXFLOW_VERSION:-v0.1.3}"
 REPO="${VOXFLOW_GITHUB_REPO:-focus000/VoxFlow}"
 MODE="system"
 

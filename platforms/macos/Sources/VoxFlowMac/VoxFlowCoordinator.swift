@@ -89,7 +89,6 @@ public final class UserLexiconStore {
     }
 }
 
-/// Nonisolated FFI callback trampoline forwarding `libvoxflow_ffi` events onto `@MainActor` `VoxFlowCoordinator`.
 private final class MainActorCallbackBridge: VoxClientCallbackSink, @unchecked Sendable {
     private let lock = NSLock()
     private weak var coordinator: VoxFlowCoordinator?
@@ -105,70 +104,95 @@ private final class MainActorCallbackBridge: VoxClientCallbackSink, @unchecked S
     }
 
     func onSetPreedit(_ preeditText: String) -> Bool {
-        invokeOnMainActor(defaultValue: false) { coord in
-            coord.applyClientSetPreedit(preeditText)
+        dispatchToMainActor { coord in
+            _ = coord.applyClientSetPreedit(preeditText)
         }
+        return true
     }
 
     func onClearPreedit() -> Bool {
-        invokeOnMainActor(defaultValue: true) { coord in
-            coord.applyClientClearPreedit()
+        dispatchToMainActor { coord in
+            _ = coord.applyClientClearPreedit()
         }
+        return true
     }
 
     func onCommitText(_ committedText: String, replaceSelection: Bool) -> Bool {
-        invokeOnMainActor(defaultValue: false) { coord in
-            coord.applyClientCommitText(committedText, replaceSelection: replaceSelection)
+        dispatchToMainActor { coord in
+            _ = coord.applyClientCommitText(committedText, replaceSelection: replaceSelection)
         }
+        return true
     }
 
     func onReplaceLastCommit(oldText: String, newText: String) -> Bool {
-        invokeOnMainActor(defaultValue: false) { coord in
-            coord.applyClientReplaceLastCommit(oldText: oldText, newText: newText)
+        dispatchToMainActor { coord in
+            _ = coord.applyClientReplaceLastCommit(oldText: oldText, newText: newText)
         }
+        return true
     }
 
     func onHudUpdate(_ snapshot: HudCapsuleSnapshot) {
-        if Thread.isMainThread {
-            let coord = currentCoordinator()
-            MainActor.assumeIsolated {
-                coord?.applyClientHudUpdate(snapshot)
-            }
-        } else {
-            let coord = currentCoordinator()
-            Task { @MainActor in
-                coord?.applyClientHudUpdate(snapshot)
-            }
+        dispatchToMainActor { coord in
+            coord.applyClientHudUpdate(snapshot)
         }
     }
 
     func onClipboardFallback(_ text: String) -> Bool {
-        invokeOnMainActor(defaultValue: false) { coord in
-            coord.applyClientClipboardFallback(text)
+        dispatchToMainActor { coord in
+            _ = coord.applyClientClipboardFallback(text)
         }
+        return true
     }
 
-    private func invokeOnMainActor<T: Sendable>(
-        defaultValue: T,
-        _ block: @MainActor (VoxFlowCoordinator) -> T
-    ) -> T {
-        let coord = currentCoordinator()
-        if Thread.isMainThread {
-            return MainActor.assumeIsolated {
-                guard let coord else { return defaultValue }
-                return block(coord)
-            }
-        }
-        return DispatchQueue.main.sync {
+    private func dispatchToMainActor(
+        _ block: @escaping @MainActor @Sendable (VoxFlowCoordinator) -> Void
+    ) {
+        DispatchQueue.main.async { [weak self] in
             MainActor.assumeIsolated {
-                guard let coord else { return defaultValue }
-                return block(coord)
+                guard let coord = self?.currentCoordinator() else { return }
+                block(coord)
             }
         }
     }
 }
 
-/// Single `@MainActor` session owner driving `VoxCoreSession`, `CoreMLANERunner`, `AudioCaptureEngine`, `VoxFlowIMKController`, `GlobalFnTrigger`, and `VoxCapsulePanel`.
+private struct PCMBackpressureGate: Sendable {
+    static let maxInFlightChunks = 8
+    private let inFlight = OSAllocatedUnfairLock(initialState: 0)
+
+    var currentCount: Int {
+        inFlight.withLock { $0 }
+    }
+
+    func tryAcquire() -> Bool {
+        inFlight.withLock { count in
+            guard count < Self.maxInFlightChunks else { return false }
+            count += 1
+            return true
+        }
+    }
+
+    func release() {
+        inFlight.withLock { count in
+            count = max(0, count - 1)
+        }
+    }
+}
+
+private final class TickTimerCleanupBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var timer: DispatchSourceTimer?
+
+    func replace(_ newTimer: DispatchSourceTimer?) {
+        lock.lock()
+        let old = timer
+        timer = newTimer
+        lock.unlock()
+        old?.cancel()
+    }
+}
+
+/// Single `@MainActor` session owner driving `VoxCoreSession` on a dedicated serial queue alongside `CoreMLANERunner`, `AudioCaptureEngine`, `VoxFlowIMKController`, `GlobalFnTrigger`, and `VoxCapsulePanel`.
 @Observable
 @MainActor
 public final class VoxFlowCoordinator {
@@ -191,32 +215,68 @@ public final class VoxFlowCoordinator {
         }
     }
     public var showWelcomeCard: Bool
+    public var welcomeSandboxText: String = ""
 
+    @ObservationIgnored
     private let logger = Logger(subsystem: "com.voxflow.inputmethod.macos", category: "Coordinator")
+    @ObservationIgnored
+    private let sessionQueue = DispatchQueue(
+        label: "com.voxflow.session.serial",
+        qos: .userInteractive
+    )
+    @ObservationIgnored
+    private let pcmBackpressureGate = PCMBackpressureGate()
+    @ObservationIgnored
+    private let shadowStateBox = OSAllocatedUnfairLock(initialState: VoxSessionStateTag.idle)
+    @ObservationIgnored
+    private let timerCleanup = TickTimerCleanupBox()
+
+    @ObservationIgnored
     private var coreSession: VoxCoreSession?
+    @ObservationIgnored
     private var callbackBridge: MainActorCallbackBridge?
+    @ObservationIgnored
     private weak var activeIMKController: VoxFlowIMKController?
+    @ObservationIgnored
     private var activeCaretScreenRect: CGRect?
+    @ObservationIgnored
     private var activeContextIsSecure: Bool = false
-    private var tickTimer: DispatchSourceTimer?
+    @ObservationIgnored
+    private var isWantingMic: Bool = false
+    @ObservationIgnored
     private var welcomeWindow: NSWindow?
 
-    public init() {
-        self.aneRunner = CoreMLANERunner()
-        self.audioEngine = AudioCaptureEngine()
+    public convenience init() {
+        self.init(
+            aneRunner: CoreMLANERunner(),
+            enableHardwareAudioCapture: true,
+            customLexiconURL: nil
+        )
+    }
+
+    public init(
+        aneRunner: CoreMLANERunner,
+        enableHardwareAudioCapture: Bool = true,
+        customLexiconURL: URL? = nil
+    ) {
+        self.aneRunner = aneRunner
+        self.audioEngine = AudioCaptureEngine(enableHardwareCapture: enableHardwareAudioCapture)
         self.axInjector = AXContextInjector()
         self.globalTrigger = GlobalFnTrigger()
-        self.lexiconStore = UserLexiconStore()
+        self.lexiconStore = UserLexiconStore(customFileURL: customLexiconURL)
         self.capsuleStore = VoxCapsuleRenderStore()
         self.capsuleWindowController = VoxCapsuleWindowController(store: capsuleStore)
         self.showWelcomeCard = !UserDefaults.standard.bool(forKey: "com.voxflow.macos.welcomeCompleted")
 
         let bridge = MainActorCallbackBridge(coordinator: self)
         self.callbackBridge = bridge
+        let initialEntries = self.lexiconStore.entries
         do {
             let session = try VoxCoreSession(aneRunner: aneRunner, clientSink: bridge)
-            try? session.setHotwords(lexiconStore.entries)
             self.coreSession = session
+            enqueueSession { sess in
+                try? sess.setHotwords(initialEntries)
+            }
         } catch {
             logger.error("Failed initializing VoxCoreSession: \(error.localizedDescription, privacy: .public)")
         }
@@ -225,11 +285,43 @@ public final class VoxFlowCoordinator {
         startMonotonicTickTimer()
     }
 
+    deinit {
+        timerCleanup.replace(nil)
+    }
+
+    /// Current number of PCM chunks queued onto `sessionQueue` (`0...8`).
+    public nonisolated var inFlightPCMChunkCount: Int {
+        pcmBackpressureGate.currentCount
+    }
+
+    /// Latest `VoxSessionStateTag` published by `sessionQueue` without acquiring `VoxCoreSession`'s lock.
+    public nonisolated var sessionStateTag: VoxSessionStateTag {
+        shadowStateBox.withLock { $0 }
+    }
+
+    /// True when `VoxFlow`'s own Welcome / Test Pad window is visible and focused in-process.
+    public var isWelcomeSandboxActive: Bool {
+        let windowOpen = (welcomeWindow?.isVisible == true) || showWelcomeCard
+        return windowOpen && axInjector.isSelfProcessFocused
+    }
+
     public func bootstrapAsync() {
         globalTrigger.start()
         let runner = self.aneRunner
         Task {
             await runner.warmupModels()
+        }
+    }
+
+    /// Suspends until all currently queued `sessionQueue` operations and their `@MainActor` UI callbacks complete.
+    public func drainPendingEvents() async {
+        let queue = self.sessionQueue
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            queue.async {
+                DispatchQueue.main.async {
+                    continuation.resume()
+                }
+            }
         }
     }
 
@@ -303,73 +395,78 @@ public final class VoxFlowCoordinator {
 
     public func toggleHandsFreeFromMenu() {
         let now = MonotonicMillis.now()
-        guard let session = coreSession else { return }
-        if session.stateTag == .idle {
+        let shadow = currentShadowState
+        if shadow == .idle || shadow == .committedWatch {
             let ctx = captureCurrentEditorContext()
             activeCaretScreenRect = ctx.caretScreenRect
             activeContextIsSecure = ctx.isSecureField
-            do {
-                try session.swipeUpLock(at: now, context: ctx)
-                syncAudioCaptureWithSessionState()
-            } catch {
-                logger.error("Failed starting Hands-Free session: \(error.localizedDescription, privacy: .public)")
+            enqueueSession { session in
+                if session.stateTag == .idle || session.stateTag == .committedWatch {
+                    try? session.swipeUpLock(at: now, context: ctx)
+                } else {
+                    try? session.cancel(at: now)
+                }
             }
         } else {
-            _ = try? session.cancel(at: now)
-            syncAudioCaptureWithSessionState()
+            enqueueSession { session in
+                try? session.cancel(at: now)
+            }
         }
     }
 
     public func handleEscapeKey(at now: MonotonicMillis = .now()) -> Bool {
-        guard let session = coreSession else { return false }
-        let state = session.stateTag
-        guard state == .capturing || state == .polishing || state == .injecting || state == .notice else {
+        let shadow = currentShadowState
+        let hudState = hudSnapshot.state
+        let active = shadow == .capturing || shadow == .polishing || shadow == .injecting || shadow == .notice
+            || hudState == .capturing || hudState == .polishing || hudState == .injecting || hudState == .notice
+            || hudSnapshot.visible
+        guard active else {
             return false
         }
-        try? session.cancel(at: now)
-        syncAudioCaptureWithSessionState()
+        enqueueSession { session in
+            try? session.cancel(at: now)
+        }
         return true
     }
 
     public func handleEnterKey(at now: MonotonicMillis = .now()) -> Bool {
-        guard let session = coreSession,
-              hudSnapshot.state == .capturing,
+        guard hudSnapshot.state == .capturing,
               hudSnapshot.triggerMode != .pushToTalk
         else {
             return false
         }
-        try? session.enterPressed(at: now)
-        syncAudioCaptureWithSessionState()
+        enqueueSession { session in
+            try? session.enterPressed(at: now)
+        }
         return true
     }
 
     public func handleUndoShortcut(at now: MonotonicMillis = .now()) -> Bool {
-        guard let session = coreSession,
-              session.stateTag == .committedWatch
-        else {
+        guard currentShadowState == .committedWatch else {
             return false
         }
-        do {
-            try session.undo(at: now)
-            return true
-        } catch {
-            return false
+        enqueueSession { session in
+            try? session.undo(at: now)
         }
+        return true
     }
 
     public func observePostCommitSurroundingEdit(_ editedText: String, at now: MonotonicMillis = .now()) {
-        guard !activeContextIsSecure, !AXContextInjector.isSystemSecureInputActive(),
-              let session = coreSession
-        else {
+        guard !activeContextIsSecure, !AXContextInjector.isSystemSecureInputActive() else {
             return
         }
-        try? session.observeSurroundingEdit(editedText: editedText, at: now)
-        drainLearnedObservations()
+        enqueueSession { [weak self] session in
+            try? session.observeSurroundingEdit(editedText: editedText, at: now)
+            Self.drainSessionObservationsIfNeeded(session: session, coordinator: self)
+        }
     }
 
     public func removeLearnedWord(_ canonical: String) {
         lexiconStore.removeEntry(canonical: canonical)
-        try? coreSession?.setHotwords(lexiconStore.entries)
+        let entries = lexiconStore.entries
+        enqueueSession { session in
+            try? session.setHotwords(entries)
+        }
     }
 
     fileprivate func applyClientSetPreedit(_ text: String) -> Bool {
@@ -392,6 +489,9 @@ public final class VoxFlowCoordinator {
         if let imk = activeIMKController, imk.commitInlineText(text, replaceSelection: replaceSelection) {
             return true
         }
+        if commitIntoWelcomeSandboxIfActive(text, replaceSelection: replaceSelection) {
+            return true
+        }
         if axInjector.tryCommitViaAccessibility(text) {
             return true
         }
@@ -400,6 +500,9 @@ public final class VoxFlowCoordinator {
 
     fileprivate func applyClientReplaceLastCommit(oldText: String, newText: String) -> Bool {
         if let imk = activeIMKController, imk.replaceLastCommittedSpan(oldText: oldText, newText: newText) {
+            return true
+        }
+        if replaceInWelcomeSandboxIfActive(oldText: oldText, newText: newText) {
             return true
         }
         if !newText.isEmpty && axInjector.tryCommitViaAccessibility(newText) {
@@ -411,64 +514,190 @@ public final class VoxFlowCoordinator {
     fileprivate func applyClientHudUpdate(_ snapshot: HudCapsuleSnapshot) {
         self.hudSnapshot = snapshot
         capsuleWindowController.apply(snapshot: snapshot, caretScreenRect: activeCaretScreenRect)
-        syncAudioCaptureWithSessionState()
+        let shouldCaptureMic = (snapshot.state == .capturing)
+        if shouldCaptureMic != isWantingMic {
+            isWantingMic = shouldCaptureMic
+            if shouldCaptureMic {
+                do {
+                    try audioEngine.startCapture()
+                } catch {
+                    isWantingMic = false
+                    logger.error("Microphone start failed: \(error.localizedDescription, privacy: .public)")
+                    let now = MonotonicMillis.now()
+                    enqueueSession { session in
+                        try? session.micDisconnected(at: now)
+                    }
+                }
+            } else {
+                audioEngine.stopCapture()
+            }
+        } else if !shouldCaptureMic && audioEngine.isCapturing {
+            audioEngine.stopCapture()
+        }
     }
 
     fileprivate func applyClientClipboardFallback(_ text: String) -> Bool {
-        axInjector.commitViaGuardedPasteboard(text, synthesizeCommandV: false)
+        if commitIntoWelcomeSandboxIfActive(text, replaceSelection: false) {
+            return true
+        }
+        return axInjector.commitViaGuardedPasteboard(text, synthesizeCommandV: false)
+    }
+
+    private var currentShadowState: VoxSessionStateTag {
+        shadowStateBox.withLock { $0 }
+    }
+
+    private func enqueueSession(_ operation: @escaping @Sendable (VoxCoreSession) -> Void) {
+        guard let session = coreSession else { return }
+        let queue = self.sessionQueue
+        let shadowBox = self.shadowStateBox
+        queue.async {
+            operation(session)
+            let updated = session.stateTag
+            shadowBox.withLock { $0 = updated }
+        }
+    }
+
+    private nonisolated static func drainSessionObservationsIfNeeded(
+        session: VoxCoreSession,
+        coordinator: VoxFlowCoordinator?
+    ) {
+        guard session.pendingObservationCount > 0,
+              let payloads = try? session.drainObservationsJSON(),
+              !payloads.isEmpty
+        else {
+            return
+        }
+        DispatchQueue.main.async { [weak coordinator] in
+            MainActor.assumeIsolated {
+                coordinator?.ingestDrainedObservations(payloads)
+            }
+        }
+    }
+
+    private func ingestDrainedObservations(_ payloads: [String]) {
+        var updated = false
+        for payload in payloads {
+            if lexiconStore.ingestObservationJSON(payload) {
+                updated = true
+            }
+        }
+        if updated {
+            let entries = lexiconStore.entries
+            enqueueSession { session in
+                try? session.setHotwords(entries)
+            }
+        }
+    }
+
+    private func commitIntoWelcomeSandboxIfActive(_ text: String, replaceSelection: Bool) -> Bool {
+        guard isWelcomeSandboxActive else { return false }
+        if let textView = welcomeWindow?.firstResponder as? NSTextView, textView.isEditable {
+            let range = replaceSelection ? textView.selectedRange() : NSRange(location: textView.selectedRange().location, length: 0)
+            textView.insertText(text, replacementRange: range)
+            welcomeSandboxText = textView.string
+        } else if replaceSelection || welcomeSandboxText.isEmpty {
+            welcomeSandboxText = text
+        } else {
+            let needsSpace = !welcomeSandboxText.hasSuffix(" ")
+                && !welcomeSandboxText.hasSuffix("\n")
+                && !text.hasPrefix(" ")
+            welcomeSandboxText += (needsSpace ? " " : "") + text
+        }
+        if welcomeSandboxText.count >= 12 {
+            completeWelcomeOnboarding()
+        }
+        return true
+    }
+
+    private func replaceInWelcomeSandboxIfActive(oldText: String, newText: String) -> Bool {
+        guard isWelcomeSandboxActive, !oldText.isEmpty else { return false }
+        guard let range = welcomeSandboxText.range(of: oldText, options: .backwards) else {
+            return false
+        }
+        welcomeSandboxText.replaceSubrange(range, with: newText)
+        if newText.isEmpty {
+            welcomeSandboxText = welcomeSandboxText.trimmingCharacters(in: .whitespaces)
+        }
+        if let textView = welcomeWindow?.firstResponder as? NSTextView, textView.isEditable {
+            textView.string = welcomeSandboxText
+        }
+        return true
     }
 
     private func wireSubsystems() {
         let sessionRef = self.coreSession
+        let queue = self.sessionQueue
+        let gate = self.pcmBackpressureGate
+        let shadowBox = self.shadowStateBox
+
         audioEngine.onPCMFrames = { samples, sampleRate in
-            guard let sessionRef else { return }
-            samples.withUnsafeBufferPointer { buf in
-                if sessionRef.isMicActive {
-                    try? sessionRef.pushAudio(
-                        samples: buf,
-                        sampleRate: SampleRateHz(sampleRate),
-                        at: .now()
-                    )
-                } else {
-                    try? sessionRef.feedPrerollPCM(
-                        samples: buf,
-                        sampleRate: SampleRateHz(sampleRate)
-                    )
+            guard let sessionRef, !samples.isEmpty, gate.tryAcquire() else { return }
+            let capturedAt = MonotonicMillis.now()
+            queue.async {
+                defer { gate.release() }
+                samples.withUnsafeBufferPointer { buf in
+                    if sessionRef.isMicActive {
+                        try? sessionRef.pushAudio(
+                            samples: buf,
+                            sampleRate: SampleRateHz(sampleRate),
+                            at: capturedAt
+                        )
+                    } else {
+                        try? sessionRef.feedPrerollPCM(
+                            samples: buf,
+                            sampleRate: SampleRateHz(sampleRate)
+                        )
+                    }
                 }
+                let updated = sessionRef.stateTag
+                shadowBox.withLock { $0 = updated }
             }
         }
 
         audioEngine.onMicDisconnected = { [weak self] in
-            guard let self, let session = self.coreSession else { return }
-            try? session.micDisconnected(at: .now())
-            self.syncAudioCaptureWithSessionState()
+            guard let self else { return }
+            self.isWantingMic = false
+            let now = MonotonicMillis.now()
+            self.enqueueSession { session in
+                try? session.micDisconnected(at: now)
+            }
         }
 
         globalTrigger.onTriggerDown = { [weak self] now in
-            guard let self, let session = self.coreSession else { return }
+            guard let self else { return }
             let ctx = self.captureCurrentEditorContext()
             self.activeCaretScreenRect = ctx.caretScreenRect
             self.activeContextIsSecure = ctx.isSecureField
-            try? session.triggerDown(at: now, context: ctx)
-            self.syncAudioCaptureWithSessionState()
+            self.enqueueSession { session in
+                try? session.triggerDown(at: now, context: ctx)
+            }
         }
 
         globalTrigger.onTriggerUp = { [weak self] now in
-            guard let self, let session = self.coreSession else { return }
-            try? session.triggerUp(at: now)
-            self.syncAudioCaptureWithSessionState()
+            guard let self else { return }
+            self.enqueueSession { session in
+                try? session.triggerUp(at: now)
+            }
         }
 
         globalTrigger.onDoubleTap = { [weak self] now in
-            guard let self, let session = self.coreSession else { return }
-            if session.stateTag == .idle {
-                let ctx = self.captureCurrentEditorContext()
+            guard let self else { return }
+            let shadow = self.currentShadowState
+            let capturedCtx: EditorContextSnapshot? = (shadow == .idle || shadow == .committedWatch)
+                ? self.captureCurrentEditorContext()
+                : nil
+            if let ctx = capturedCtx {
                 self.activeCaretScreenRect = ctx.caretScreenRect
                 self.activeContextIsSecure = ctx.isSecureField
-                try? session.triggerDown(at: now, context: ctx)
             }
-            try? session.doubleTap(at: now)
-            self.syncAudioCaptureWithSessionState()
+            self.enqueueSession { session in
+                if session.stateTag == .idle || session.stateTag == .committedWatch {
+                    let ctx = capturedCtx ?? AXContextInjector.makeInProcessSelfContextSnapshot()
+                    try? session.triggerDown(at: now, context: ctx)
+                }
+                try? session.doubleTap(at: now)
+            }
         }
 
         globalTrigger.onEscapePressed = { [weak self] now in
@@ -491,58 +720,48 @@ public final class VoxFlowCoordinator {
                 return ctx
             }
         }
+        if isWelcomeSandboxActive {
+            return AXContextInjector.makeInProcessSelfContextSnapshot(
+                cursorBefore: String(welcomeSandboxText.suffix(256))
+            )
+        }
         return axInjector.snapshotFocusedAppContext()
     }
 
-    private func syncAudioCaptureWithSessionState() {
-        guard let session = coreSession else { return }
-        if session.isMicActive {
-            do {
-                try audioEngine.startCapture()
-            } catch {
-                logger.error("Microphone start failed: \(error.localizedDescription, privacy: .public)")
-                try? session.micDisconnected(at: .now())
-            }
-        } else {
-            audioEngine.stopCapture()
-        }
-    }
-
     private func startMonotonicTickTimer() {
-        let timer = DispatchSource.makeTimerSource(queue: .main)
+        guard let sessionRef = coreSession else { return }
+        let shadowBox = self.shadowStateBox
+        let timer = DispatchSource.makeTimerSource(queue: sessionQueue)
         timer.schedule(deadline: .now() + 0.25, repeating: 0.25)
         timer.setEventHandler { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, let session = self.coreSession else { return }
-                let now = MonotonicMillis.now()
-                if session.stateTag != .idle {
-                    try? session.tickTimer(at: now)
-                    if self.activeIMKController == nil,
-                       session.stateTag == .committedWatch,
-                       !self.activeContextIsSecure,
-                       let axSlice = self.axInjector.readFocusedValueSlice()
-                    {
-                        self.observePostCommitSurroundingEdit(axSlice, at: now)
+            let currentState = sessionRef.stateTag
+            guard currentState != .idle else {
+                shadowBox.withLock { $0 = .idle }
+                return
+            }
+            let now = MonotonicMillis.now()
+            try? sessionRef.tickTimer(at: now)
+            Self.drainSessionObservationsIfNeeded(session: sessionRef, coordinator: self)
+            let updatedState = sessionRef.stateTag
+            shadowBox.withLock { $0 = updatedState }
+
+            if updatedState == .committedWatch {
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self,
+                              self.activeIMKController == nil,
+                              !self.activeContextIsSecure,
+                              !self.isWelcomeSandboxActive,
+                              let axSlice = self.axInjector.readFocusedValueSlice()
+                        else {
+                            return
+                        }
+                        self.observePostCommitSurroundingEdit(axSlice, at: .now())
                     }
-                    self.drainLearnedObservations()
                 }
             }
         }
         timer.resume()
-        self.tickTimer = timer
-    }
-
-    private func drainLearnedObservations() {
-        guard let session = coreSession, session.pendingObservationCount > 0 else { return }
-        guard let payloads = try? session.drainObservationsJSON(), !payloads.isEmpty else { return }
-        var updated = false
-        for payload in payloads {
-            if lexiconStore.ingestObservationJSON(payload) {
-                updated = true
-            }
-        }
-        if updated {
-            try? session.setHotwords(lexiconStore.entries)
-        }
+        timerCleanup.replace(timer)
     }
 }

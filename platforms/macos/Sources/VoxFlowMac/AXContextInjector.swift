@@ -15,6 +15,9 @@ private struct SavedPasteboardItem: Sendable {
 public final class AXContextInjector {
     public static let pasteMutexDurationSeconds: TimeInterval = 0.500
     public static let clipboardRestoreDelaySeconds: TimeInterval = 0.180
+    public static let axMessagingTimeoutSeconds: Float = 0.08
+
+    internal var simulateSelfPIDFrontmost: Bool = false
 
     private let logger = Logger(subsystem: "com.voxflow.inputmethod.macos", category: "AXInjector")
     private var pasteMutexLockedUntil: MonotonicMillis = MonotonicMillis(0)
@@ -24,6 +27,58 @@ public final class AXContextInjector {
     /// True when the user granted macOS Accessibility (`AXIsProcessTrusted()`) for global `Fn` outside `IMKInputController`.
     public var isAccessibilityTrusted: Bool {
         AXIsProcessTrusted()
+    }
+
+    /// True when `VoxFlowMac` itself owns the active frontmost window, requiring `0 ms` in-process access instead of `AXUIElement` Mach IPC.
+    public var isSelfProcessFocused: Bool {
+        if simulateSelfPIDFrontmost {
+            return true
+        }
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == selfPID {
+            return true
+        }
+        if NSApp?.isActive == true || NSApp?.keyWindow != nil {
+            return true
+        }
+        return false
+    }
+
+    /// Returns `true` when `pid` matches the running `VoxFlowMac` process identifier.
+    nonisolated public static func isCurrentProcess(pid: pid_t?) -> Bool {
+        guard let pid else { return false }
+        return pid == ProcessInfo.processInfo.processIdentifier
+    }
+
+    /// Builds an in-process `EditorContextSnapshot` for `VoxFlow`'s own Welcome / Test Pad window in `0 ms` with zero `AXUIElement` IPC.
+    nonisolated public static func makeInProcessSelfContextSnapshot(
+        cursorBefore: String = "",
+        selectedText: String? = nil
+    ) -> EditorContextSnapshot {
+        let bundleID = Bundle.main.bundleIdentifier ?? "com.voxflow.inputmethod.macos"
+        let secureField = isSystemSecureInputActive()
+        let cleanSelected = secureField ? nil : selectedText
+        let (profile, _) = classifyProfile(
+            bundleID: bundleID,
+            windowTitle: "Welcome to VoxFlow",
+            selectedText: cleanSelected
+        )
+        return EditorContextSnapshot(
+            profile: profile,
+            chineseScript: inferChineseScriptFromLocaleStatic(),
+            appName: "VoxFlow",
+            appBundleID: bundleID,
+            windowTitle: "Welcome to VoxFlow",
+            localeIdentifier: Locale.current.identifier,
+            languageHint: nil,
+            cursorBefore: secureField ? "" : cursorBefore,
+            cursorAfter: "",
+            selectedText: cleanSelected,
+            screenContext: nil,
+            isSecureField: secureField,
+            supportsInlinePreedit: false,
+            caretScreenRect: nil
+        )
     }
 
     /// Prompts macOS System Settings -> Privacy & Security -> Accessibility only when explicitly requested from the welcome card.
@@ -106,6 +161,10 @@ public final class AXContextInjector {
     /// Reads the focused element via `AXUIElementCreateSystemWide()` when triggered globally outside `IMKInputController`.
     public func snapshotFocusedAppContext() -> EditorContextSnapshot {
         let frontApp = NSWorkspace.shared.frontmostApplication
+        if simulateSelfPIDFrontmost || Self.isCurrentProcess(pid: frontApp?.processIdentifier) || isSelfProcessFocused {
+            return snapshotInProcessSelfEditorContext()
+        }
+
         let appName = frontApp?.localizedName ?? ""
         let bundleID = frontApp?.bundleIdentifier ?? ""
         var secureField = Self.isSystemSecureInputActive()
@@ -115,8 +174,8 @@ public final class AXContextInjector {
         var cursorAfter = ""
 
         if AXIsProcessTrusted() {
-            let systemWide = AXUIElementCreateSystemWide()
-            if let focusedElement = copyAXElementAttribute(systemWide, attribute: kAXFocusedUIElementAttribute) {
+            let systemWide = makeTimedSystemWideElement()
+            if let focusedElement = copyExternalFocusedElement(from: systemWide) {
                 if let role = copyAXStringAttribute(focusedElement, attribute: kAXRoleAttribute),
                    role == "AXSecureTextField"
                 {
@@ -128,10 +187,11 @@ public final class AXContextInjector {
                     secureField = true
                 }
 
-                if let win = copyAXElementAttribute(focusedElement, attribute: kAXWindowAttribute),
-                   let title = copyAXStringAttribute(win, attribute: kAXTitleAttribute)
-                {
-                    windowTitle = title
+                if let win = copyAXElementAttribute(focusedElement, attribute: kAXWindowAttribute) {
+                    _ = AXUIElementSetMessagingTimeout(win, Self.axMessagingTimeoutSeconds)
+                    if let title = copyAXStringAttribute(win, attribute: kAXTitleAttribute) {
+                        windowTitle = title
+                    }
                 }
 
                 if !secureField {
@@ -167,7 +227,7 @@ public final class AXContextInjector {
 
         return EditorContextSnapshot(
             profile: profile,
-            chineseScript: inferChineseScriptFromLocale(),
+            chineseScript: Self.inferChineseScriptFromLocaleStatic(),
             appName: appName,
             appBundleID: bundleID,
             windowTitle: windowTitle,
@@ -185,11 +245,11 @@ public final class AXContextInjector {
 
     /// Reads current surrounding text from the focused `AXUIElement` during the 15-second post-commit lexicon watch window.
     public func readFocusedValueSlice(maxCharacters: Int = 512) -> String? {
-        guard AXIsProcessTrusted(), !Self.isSystemSecureInputActive() else {
+        guard !isSelfProcessFocused, AXIsProcessTrusted(), !Self.isSystemSecureInputActive() else {
             return nil
         }
-        let systemWide = AXUIElementCreateSystemWide()
-        guard let focusedElement = copyAXElementAttribute(systemWide, attribute: kAXFocusedUIElementAttribute),
+        let systemWide = makeTimedSystemWideElement()
+        guard let focusedElement = copyExternalFocusedElement(from: systemWide),
               let value = copyAXStringAttribute(focusedElement, attribute: kAXValueAttribute),
               !value.isEmpty
         else {
@@ -203,9 +263,16 @@ public final class AXContextInjector {
 
     /// Tier-2 direct Accessibility commit via `kAXSelectedTextAttribute` (zero `NSPasteboard` touch).
     public func tryCommitViaAccessibility(_ text: String) -> Bool {
+        if isSelfProcessFocused {
+            if let textView = NSApp?.keyWindow?.firstResponder as? NSTextView, textView.isEditable {
+                textView.insertText(text, replacementRange: textView.selectedRange())
+                return true
+            }
+            return false
+        }
         guard AXIsProcessTrusted() else { return false }
-        let systemWide = AXUIElementCreateSystemWide()
-        guard let focusedElement = copyAXElementAttribute(systemWide, attribute: kAXFocusedUIElementAttribute) else {
+        let systemWide = makeTimedSystemWideElement()
+        guard let focusedElement = copyExternalFocusedElement(from: systemWide) else {
             return false
         }
         var isSettable = DarwinBoolean(false)
@@ -315,6 +382,46 @@ public final class AXContextInjector {
         return true
     }
 
+    private func snapshotInProcessSelfEditorContext() -> EditorContextSnapshot {
+        var cursorBefore = ""
+        var selectedText: String?
+        if let textView = NSApp?.keyWindow?.firstResponder as? NSTextView {
+            let nsValue = textView.string as NSString
+            let selRange = textView.selectedRange()
+            if selRange.location != NSNotFound && selRange.location >= 0 {
+                let safeLoc = min(selRange.location, nsValue.length)
+                let beforeStart = max(0, safeLoc - 256)
+                cursorBefore = nsValue.substring(with: NSRange(location: beforeStart, length: safeLoc - beforeStart))
+                let safeLen = min(max(0, selRange.length), nsValue.length - safeLoc)
+                if safeLen > 0 {
+                    selectedText = nsValue.substring(with: NSRange(location: safeLoc, length: safeLen))
+                }
+            }
+        }
+        return Self.makeInProcessSelfContextSnapshot(
+            cursorBefore: cursorBefore,
+            selectedText: selectedText
+        )
+    }
+
+    private func makeTimedSystemWideElement() -> AXUIElement {
+        let systemWide = AXUIElementCreateSystemWide()
+        _ = AXUIElementSetMessagingTimeout(systemWide, Self.axMessagingTimeoutSeconds)
+        return systemWide
+    }
+
+    private func copyExternalFocusedElement(from systemWide: AXUIElement) -> AXUIElement? {
+        guard let focused = copyAXElementAttribute(systemWide, attribute: kAXFocusedUIElementAttribute) else {
+            return nil
+        }
+        var ownerPID: pid_t = 0
+        if AXUIElementGetPid(focused, &ownerPID) == .success, Self.isCurrentProcess(pid: ownerPID) {
+            return nil
+        }
+        _ = AXUIElementSetMessagingTimeout(focused, Self.axMessagingTimeoutSeconds)
+        return focused
+    }
+
     private func copyAXElementAttribute(_ element: AXUIElement, attribute: String) -> AXUIElement? {
         var rawValue: CFTypeRef?
         let status = AXUIElementCopyAttributeValue(element, attribute as CFString, &rawValue)
@@ -353,7 +460,7 @@ public final class AXContextInjector {
         return NSRange(location: max(0, cfRange.location), length: max(0, cfRange.length))
     }
 
-    private func inferChineseScriptFromLocale() -> VoxChineseScriptTag {
+    nonisolated private static func inferChineseScriptFromLocaleStatic() -> VoxChineseScriptTag {
         let id = Locale.current.identifier.lowercased()
         if id.contains("hant-hk") || id.contains("zh_hk") {
             return .traditionalHK

@@ -108,6 +108,23 @@ public enum ANEPolishProfile: UInt32, CaseIterable, Sendable, Equatable {
     }
 }
 
+/// Deterministic streaming/final ASR hook executed on `aneSerialQueue` during headless CI stress tests.
+public struct SpeechTranscriberOverride: Sendable {
+    public let onPushPCM: @Sendable (_ samples16k: [Float]) -> String
+    public let onFinalizeUtterance: @Sendable () -> String
+    public let onReset: @Sendable () -> Void
+
+    public init(
+        onPushPCM: @escaping @Sendable (_ samples16k: [Float]) -> String,
+        onFinalizeUtterance: @escaping @Sendable () -> String,
+        onReset: @escaping @Sendable () -> Void = {}
+    ) {
+        self.onPushPCM = onPushPCM
+        self.onFinalizeUtterance = onFinalizeUtterance
+        self.onReset = onReset
+    }
+}
+
 /// CoreML Apple Neural Engine inference runner enforcing all 7 ANE rules on a dedicated serial DMA queue with built-in On-Device `SFSpeechRecognizer` fallback.
 public final class CoreMLANERunner: @unchecked Sendable {
     public let hardwareProfile: ANEHardwareProfile
@@ -126,6 +143,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
         qos: .userInteractive
     )
     private let speechCallbackQueue: OperationQueue
+    private let speechOverride: SpeechTranscriberOverride?
 
     private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var vadModel: MLModel?
@@ -176,9 +194,11 @@ public final class CoreMLANERunner: @unchecked Sendable {
 
     public init(
         hardwareProfile: ANEHardwareProfile = .probeCurrentHost(),
-        modelDirectory: URL? = nil
+        modelDirectory: URL? = nil,
+        speechOverride: SpeechTranscriberOverride? = nil
     ) {
         self.hardwareProfile = hardwareProfile
+        self.speechOverride = speechOverride
         let cbQueue = OperationQueue()
         cbQueue.name = "com.voxflow.ane.speech.callbacks"
         cbQueue.maxConcurrentOperationCount = 1
@@ -266,6 +286,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
             accumulatedSegmentPCM.removeAll(keepingCapacity: true)
             pendingStreamingPCM.removeAll(keepingCapacity: true)
             latestPartialText = ""
+            speechOverride?.onReset()
             if #available(macOS 15.0, *), let store = stateStoreBox as? StatefulANESnapshotStore,
                let model = streamingASRModels[.ms160]
             {
@@ -279,6 +300,13 @@ public final class CoreMLANERunner: @unchecked Sendable {
         guard !pcm.isEmpty else { return "" }
         return aneSerialQueue.sync {
             let normalized = resampleTo16kHzIfNeeded(pcm: pcm, sampleRateHz: sampleRateHz)
+            if let override = speechOverride {
+                let partial = override.onPushPCM(normalized)
+                if !partial.isEmpty {
+                    latestPartialText = partial
+                }
+                return latestPartialText
+            }
             if !hasCustomCoreMLASRLocked() {
                 return pushToOnDeviceSpeechFrameworkLocked(samples16k: normalized)
             }
@@ -315,6 +343,13 @@ public final class CoreMLANERunner: @unchecked Sendable {
         aneSerialQueue.sync {
             defer {
                 pendingStreamingPCM.removeAll(keepingCapacity: true)
+            }
+            if let override = speechOverride {
+                accumulatedSegmentPCM.removeAll(keepingCapacity: true)
+                let recognized = override.onFinalizeUtterance().trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolved = recognized.isEmpty ? latestPartialText : recognized
+                latestPartialText = resolved
+                return resolved
             }
             if let session = activeSpeechSession {
                 activeSpeechSession = nil
@@ -458,7 +493,9 @@ public final class CoreMLANERunner: @unchecked Sendable {
         if activeSpeechSession == nil {
             let authStatus = SFSpeechRecognizer.authorizationStatus()
             if authStatus == .notDetermined {
-                SFSpeechRecognizer.requestAuthorization { _ in }
+                if Bundle.main.object(forInfoDictionaryKey: "NSSpeechRecognitionUsageDescription") != nil {
+                    SFSpeechRecognizer.requestAuthorization { _ in }
+                }
                 return latestPartialText
             }
             guard authStatus == .authorized,
