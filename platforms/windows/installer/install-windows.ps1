@@ -16,7 +16,7 @@ $DllTarget = Join-Path $BinDir "voxflow_tsf.dll"
 $StartupDir = [Environment]::GetFolderPath("Startup")
 $ShortcutPath = Join-Path $StartupDir "VoxFlow Voice Input.lnk"
 
-$ModelsReleaseUrlDefault = "https://github.com/focus000/VoxFlow/releases/download/v0.1.0/voxflow-models-ncnn-v0.1.0.tar.gz"
+$ModelsReleaseUrlDefault = "https://github.com/focus000/VoxFlow/releases/download/v0.1.1/voxflow-models-ncnn-v0.1.1.tar.gz"
 $ModelsReleaseSha256Default = "bd45272cebbfd095fe483ed91300b69b535f60e7e722da42972acd3882dc4fe5"
 $ModelsReleaseUrl = if ($env:VOXFLOW_MODELS_URL) { $env:VOXFLOW_MODELS_URL } else { $ModelsReleaseUrlDefault }
 $ModelsReleaseSha256 = if ($env:VOXFLOW_MODELS_SHA256) { $env:VOXFLOW_MODELS_SHA256 } else { $ModelsReleaseSha256Default }
@@ -267,8 +267,8 @@ if (-not $SkipModels -and -not (Test-ModelsDirComplete -Root $ModelsDir)) {
     try {
         $localModelsAdj = Join-Path $SourceDir "models"
         $repoModels = Join-Path $SourceDir "..\..\..\models"
-        $localTarAdj = Join-Path $SourceDir "voxflow-models-ncnn-v0.1.0.tar.gz"
-        $localTarParent = Join-Path $SourceDir "..\voxflow-models-ncnn-v0.1.0.tar.gz"
+        $localTarAdj = Join-Path $SourceDir "voxflow-models-ncnn-v0.1.1.tar.gz"
+        $localTarParent = Join-Path $SourceDir "..\voxflow-models-ncnn-v0.1.1.tar.gz"
 
         if (Test-ModelsDirComplete -Root $localModelsAdj) {
             Copy-Item -Path $localModelsAdj -Destination $stageDir -Recurse -Force

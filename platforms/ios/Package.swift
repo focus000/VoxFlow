@@ -1,4 +1,4 @@
-// swift-tools-version: 6.2
+// swift-tools-version: 6.0
 import PackageDescription
 
 let package = Package(
@@ -39,8 +39,7 @@ let package = Package(
                 "include"
             ],
             swiftSettings: [
-                .swiftLanguageMode(.v6),
-                .enableUpcomingFeature("NonisolatedNonsendingByDefault")
+                .swiftLanguageMode(.v6)
             ]
         ),
         .target(
@@ -50,9 +49,7 @@ let package = Package(
             ],
             path: "Sources/VoxFlowKeyboardExtension",
             swiftSettings: [
-                .swiftLanguageMode(.v6),
-                .defaultIsolation(MainActor.self),
-                .enableUpcomingFeature("NonisolatedNonsendingByDefault")
+                .swiftLanguageMode(.v6)
             ]
         ),
         .target(
@@ -64,8 +61,6 @@ let package = Package(
             path: "Sources/VoxFlowApp",
             swiftSettings: [
                 .swiftLanguageMode(.v6),
-                .defaultIsolation(MainActor.self),
-                .enableUpcomingFeature("NonisolatedNonsendingByDefault"),
                 .define("VOXFLOW_LIBRARY_BUILD")
             ]
         ),
@@ -77,8 +72,6 @@ let package = Package(
             path: "Sources/VoxFlowLiveActivityWidget",
             swiftSettings: [
                 .swiftLanguageMode(.v6),
-                .defaultIsolation(MainActor.self),
-                .enableUpcomingFeature("NonisolatedNonsendingByDefault"),
                 .define("VOXFLOW_LIBRARY_BUILD")
             ]
         ),
@@ -92,8 +85,7 @@ let package = Package(
             ],
             path: "Tests/VoxFlowIOSTests",
             swiftSettings: [
-                .swiftLanguageMode(.v6),
-                .enableUpcomingFeature("NonisolatedNonsendingByDefault")
+                .swiftLanguageMode(.v6)
             ]
         )
     ]

@@ -7,7 +7,7 @@ import AVFAudio
 #endif
 
 /// Audio input route classification mirrored into `ipc.shm` telemetry.
-public nonisolated enum AudioInputRouteKind: UInt32, Sendable {
+public enum AudioInputRouteKind: UInt32, Sendable {
     case builtInMic = 0
     case bluetoothHFP = 1
     case wiredHeadset = 2
@@ -15,7 +15,7 @@ public nonisolated enum AudioInputRouteKind: UInt32, Sendable {
 }
 
 /// Background `AVAudioSession` + `AVAudioEngine` 16 kHz capture pipeline with `300 ms` pre-roll and `MicDisconnected` rescue.
-public nonisolated final class BackgroundAudioEngine: @unchecked Sendable {
+public final class BackgroundAudioEngine: @unchecked Sendable {
     public static let targetSampleRate: Double = 16_000.0
     public static let preRollSamples300ms: Int = 4_800
 
@@ -120,14 +120,17 @@ public nonisolated final class BackgroundAudioEngine: @unchecked Sendable {
             return
         }
 
-        var consumed = false
+        final class InputConsumedBox: @unchecked Sendable {
+            var consumed = false
+        }
+        let stateBox = InputConsumedBox()
         var error: NSError?
         _ = converter.convert(to: converted, error: &error) { _, outStatus in
-            if consumed {
+            if stateBox.consumed {
                 outStatus.pointee = .noDataNow
                 return nil
             }
-            consumed = true
+            stateBox.consumed = true
             outStatus.pointee = .haveData
             return buffer
         }

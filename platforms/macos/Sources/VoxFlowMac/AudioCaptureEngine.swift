@@ -1,11 +1,11 @@
-import AVFoundation
+@preconcurrency import AVFoundation
 import AudioToolbox
 import CoreAudio
 import Foundation
 import os
 
 /// Cascaded 4th-order Butterworth 80 Hz high-pass filter (two RBJ biquads in Transposed Direct Form II).
-nonisolated struct Butterworth80HzHighPassFilter: Sendable {
+struct Butterworth80HzHighPassFilter: Sendable {
     private var z1Stage1: Double = 0.0
     private var z2Stage1: Double = 0.0
     private var z1Stage2: Double = 0.0
@@ -24,7 +24,7 @@ nonisolated struct Butterworth80HzHighPassFilter: Sendable {
     private let a1Stage2: Double
     private let a2Stage2: Double
 
-    nonisolated init(sampleRate: Double = 16_000.0, cutoffHz: Double = 80.0) {
+    init(sampleRate: Double = 16_000.0, cutoffHz: Double = 80.0) {
         let omega = 2.0 * Double.pi * cutoffHz / max(1_000.0, sampleRate)
         let cosW = cos(omega)
         let sinW = sin(omega)
@@ -48,7 +48,7 @@ nonisolated struct Butterworth80HzHighPassFilter: Sendable {
         self.a2Stage2 = (1.0 - alpha2) / a0_2
     }
 
-    nonisolated mutating func reset() {
+    mutating func reset() {
         z1Stage1 = 0.0
         z2Stage1 = 0.0
         z1Stage2 = 0.0
@@ -56,7 +56,7 @@ nonisolated struct Butterworth80HzHighPassFilter: Sendable {
         settled = false
     }
 
-    nonisolated mutating func processInPlace(_ samples: inout [Float]) {
+    mutating func processInPlace(_ samples: inout [Float]) {
         guard !samples.isEmpty else { return }
         if !settled {
             let settleWindow = min(samples.count, 320)
@@ -85,7 +85,103 @@ nonisolated struct Butterworth80HzHighPassFilter: Sendable {
     }
 }
 
+private final class AudioCleanupBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var configObserver: NSObjectProtocol?
+    private var watchdogTimer: DispatchSourceTimer?
+    private var bluetoothHoldTimer: DispatchSourceTimer?
+    private var bluetoothHoldDeviceID: AudioDeviceID = kAudioObjectUnknown
+    private var bluetoothHoldIOProcID: AudioDeviceIOProcID?
+
+    func setConfigObserver(_ observer: NSObjectProtocol?) {
+        lock.lock()
+        let old = configObserver
+        configObserver = observer
+        lock.unlock()
+        if let old {
+            NotificationCenter.default.removeObserver(old)
+        }
+    }
+
+    func setWatchdogTimer(_ timer: DispatchSourceTimer?) {
+        lock.lock()
+        let old = watchdogTimer
+        watchdogTimer = timer
+        lock.unlock()
+        old?.cancel()
+    }
+
+    func armBluetoothHold(
+        deviceID: AudioDeviceID,
+        procID: AudioDeviceIOProcID,
+        timer: DispatchSourceTimer
+    ) {
+        lock.lock()
+        let oldTimer = bluetoothHoldTimer
+        let oldProc = bluetoothHoldIOProcID
+        let oldDev = bluetoothHoldDeviceID
+        bluetoothHoldDeviceID = deviceID
+        bluetoothHoldIOProcID = procID
+        bluetoothHoldTimer = timer
+        lock.unlock()
+
+        oldTimer?.cancel()
+        if let oldProc, oldDev != kAudioObjectUnknown {
+            AudioDeviceStop(oldDev, oldProc)
+            AudioDeviceDestroyIOProcID(oldDev, oldProc)
+        }
+    }
+
+    func releaseBluetoothHold() {
+        lock.lock()
+        let oldTimer = bluetoothHoldTimer
+        let oldProc = bluetoothHoldIOProcID
+        let oldDev = bluetoothHoldDeviceID
+        bluetoothHoldTimer = nil
+        bluetoothHoldIOProcID = nil
+        bluetoothHoldDeviceID = kAudioObjectUnknown
+        lock.unlock()
+
+        oldTimer?.cancel()
+        if let oldProc, oldDev != kAudioObjectUnknown {
+            AudioDeviceStop(oldDev, oldProc)
+            AudioDeviceDestroyIOProcID(oldDev, oldProc)
+        }
+    }
+
+    func releaseAll() {
+        setConfigObserver(nil)
+        setWatchdogTimer(nil)
+        releaseBluetoothHold()
+    }
+}
+
+private final class RealtimeTapContext: @unchecked Sendable {
+    let converter: AVAudioConverter?
+    let targetFormat: AVAudioFormat
+    let hwSampleRate: Double
+    let frameTracker: AtomicTimestampBox
+    let pcmCallback: (@Sendable (_ samples: [Float], _ sampleRateHz: UInt32) -> Void)?
+    var highPass: Butterworth80HzHighPassFilter
+
+    init(
+        converter: AVAudioConverter?,
+        targetFormat: AVAudioFormat,
+        hwSampleRate: Double,
+        frameTracker: AtomicTimestampBox,
+        pcmCallback: (@Sendable (_ samples: [Float], _ sampleRateHz: UInt32) -> Void)?
+    ) {
+        self.converter = converter
+        self.targetFormat = targetFormat
+        self.hwSampleRate = hwSampleRate
+        self.frameTracker = frameTracker
+        self.pcmCallback = pcmCallback
+        self.highPass = Butterworth80HzHighPassFilter(sampleRate: 16_000.0)
+    }
+}
+
 /// Low-latency 16 kHz `AVAudioEngine` capture with Voxt's 20-second silent Bluetooth `IOProc` hold and `MicDisconnected` rescue.
+@MainActor
 public final class AudioCaptureEngine {
     public static let bluetoothHoldDurationSeconds: TimeInterval = 20.0
     public static let callbackWatchdogSeconds: TimeInterval = 1.2
@@ -93,12 +189,8 @@ public final class AudioCaptureEngine {
     private let logger = Logger(subsystem: "com.voxflow.inputmethod.macos", category: "AudioCapture")
     private let audioEngine = AVAudioEngine()
     private let processingQueue = DispatchQueue(label: "com.voxflow.audio.capture", qos: .userInteractive)
+    private let cleanup = AudioCleanupBox()
 
-    private var configObserver: NSObjectProtocol?
-    private var watchdogTimer: DispatchSourceTimer?
-    private var bluetoothHoldTimer: DispatchSourceTimer?
-    private var bluetoothHoldDeviceID: AudioDeviceID = kAudioObjectUnknown
-    private var bluetoothHoldIOProcID: AudioDeviceIOProcID?
     private var activeInputDeviceID: AudioDeviceID = kAudioObjectUnknown
     private var isStreamCapturing: Bool = false
     private var lastFrameUptimeNanos: UInt64 = 0
@@ -111,11 +203,7 @@ public final class AudioCaptureEngine {
     }
 
     deinit {
-        if let observer = configObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
-        watchdogTimer?.cancel()
-        releaseBluetoothSilentHold()
+        cleanup.releaseAll()
     }
 
     /// Requests macOS microphone permission if undetermined.
@@ -162,22 +250,42 @@ public final class AudioCaptureEngine {
         }
 
         let converter = AVAudioConverter(from: hwFormat, to: targetFormat)
-        let pcmCallback = self.onPCMFrames
-        var highPass = Butterworth80HzHighPassFilter(sampleRate: 16_000.0)
         let frameTracker = AtomicTimestampBox()
         frameTracker.touch()
         self.lastFrameUptimeNanos = frameTracker.read()
         self.activeInputDeviceID = Self.defaultInputAudioDeviceID()
 
+        let tapContext = RealtimeTapContext(
+            converter: converter,
+            targetFormat: targetFormat,
+            hwSampleRate: hwFormat.sampleRate,
+            frameTracker: frameTracker,
+            pcmCallback: self.onPCMFrames
+        )
+
         inputNode.removeTap(onBus: 0)
+        Self.installRealtimeInputTap(on: inputNode, format: hwFormat, context: tapContext)
+
+        audioEngine.prepare()
+        try audioEngine.start()
+        isStreamCapturing = true
+        armCaptureWatchdog(frameTracker: frameTracker)
+    }
+
+    // Install AVAudioNodeTapBlock from a nonisolated static context so Swift 6.0 never injects a MainActor runtime check onto CoreAudio's realtime IO thread.
+    nonisolated private static func installRealtimeInputTap(
+        on inputNode: AVAudioInputNode,
+        format hwFormat: AVAudioFormat,
+        context: RealtimeTapContext
+    ) {
         inputNode.installTap(onBus: 0, bufferSize: 512, format: hwFormat) { buffer, _ in
-            frameTracker.touch()
+            context.frameTracker.touch()
             var samples16k: [Float] = []
 
-            if let converter {
-                let ratio = 16_000.0 / hwFormat.sampleRate
+            if let converter = context.converter {
+                let ratio = 16_000.0 / context.hwSampleRate
                 let outCapacity = AVAudioFrameCount(max(64, Int(Double(buffer.frameLength) * ratio) + 32))
-                if let convertedBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCapacity) {
+                if let convertedBuf = AVAudioPCMBuffer(pcmFormat: context.targetFormat, frameCapacity: outCapacity) {
                     final class InputConsumedBox: @unchecked Sendable {
                         var consumed = false
                     }
@@ -204,22 +312,16 @@ public final class AudioCaptureEngine {
             }
 
             guard !samples16k.isEmpty else { return }
-            highPass.processInPlace(&samples16k)
-            pcmCallback?(samples16k, 16_000)
+            context.highPass.processInPlace(&samples16k)
+            context.pcmCallback?(samples16k, 16_000)
         }
-
-        audioEngine.prepare()
-        try audioEngine.start()
-        isStreamCapturing = true
-        armCaptureWatchdog(frameTracker: frameTracker)
     }
 
     /// Stops hardware microphone capture so the macOS orange mic privacy dot extinguishes immediately (`MicClosedWhenIdle`).
     public func stopCapture() {
         guard isStreamCapturing else { return }
         isStreamCapturing = false
-        watchdogTimer?.cancel()
-        watchdogTimer = nil
+        cleanup.setWatchdogTimer(nil)
 
         audioEngine.inputNode.removeTap(onBus: 0)
         audioEngine.stop()
@@ -232,7 +334,7 @@ public final class AudioCaptureEngine {
     }
 
     private func installConfigurationChangeObserver() {
-        configObserver = NotificationCenter.default.addObserver(
+        let observer = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: audioEngine,
             queue: .main
@@ -248,10 +350,10 @@ public final class AudioCaptureEngine {
                 }
             }
         }
+        cleanup.setConfigObserver(observer)
     }
 
     private func armCaptureWatchdog(frameTracker: AtomicTimestampBox) {
-        watchdogTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: processingQueue)
         timer.schedule(
             deadline: .now() + Self.callbackWatchdogSeconds,
@@ -270,7 +372,7 @@ public final class AudioCaptureEngine {
             }
         }
         timer.resume()
-        self.watchdogTimer = timer
+        cleanup.setWatchdogTimer(timer)
     }
 
     // AirPods Pro / macOS Bluetooth HFP erratum (Voxt #4909): starting capture 5-15s after stopping produces 500ms of digital zeros.
@@ -320,32 +422,21 @@ public final class AudioCaptureEngine {
         }
 
         if AudioDeviceStart(deviceID, procID) == noErr {
-            self.bluetoothHoldDeviceID = deviceID
-            self.bluetoothHoldIOProcID = procID
-
+            let cleanupBox = self.cleanup
             let timer = DispatchSource.makeTimerSource(queue: .main)
             timer.schedule(deadline: .now() + Self.bluetoothHoldDurationSeconds)
-            timer.setEventHandler { [weak self] in
-                MainActor.assumeIsolated {
-                    self?.releaseBluetoothSilentHold()
-                }
+            timer.setEventHandler {
+                cleanupBox.releaseBluetoothHold()
             }
             timer.resume()
-            self.bluetoothHoldTimer = timer
+            cleanup.armBluetoothHold(deviceID: deviceID, procID: procID, timer: timer)
         } else {
             AudioDeviceDestroyIOProcID(deviceID, procID)
         }
     }
 
     public func releaseBluetoothSilentHold() {
-        bluetoothHoldTimer?.cancel()
-        bluetoothHoldTimer = nil
-        if let procID = bluetoothHoldIOProcID, bluetoothHoldDeviceID != kAudioObjectUnknown {
-            AudioDeviceStop(bluetoothHoldDeviceID, procID)
-            AudioDeviceDestroyIOProcID(bluetoothHoldDeviceID, procID)
-        }
-        bluetoothHoldIOProcID = nil
-        bluetoothHoldDeviceID = kAudioObjectUnknown
+        cleanup.releaseBluetoothHold()
     }
 
     nonisolated private static func defaultInputAudioDeviceID() -> AudioDeviceID {
@@ -410,18 +501,18 @@ public final class AudioCaptureEngine {
     }
 }
 
-nonisolated private final class AtomicTimestampBox: @unchecked Sendable {
+private final class AtomicTimestampBox: @unchecked Sendable {
     private let lock = NSLock()
     private var uptimeNanos: UInt64 = DispatchTime.now().uptimeNanoseconds
 
-    nonisolated func touch() {
+    func touch() {
         let now = DispatchTime.now().uptimeNanoseconds
         lock.lock()
         uptimeNanos = now
         lock.unlock()
     }
 
-    nonisolated func read() -> UInt64 {
+    func read() -> UInt64 {
         lock.lock()
         let val = uptimeNanos
         lock.unlock()

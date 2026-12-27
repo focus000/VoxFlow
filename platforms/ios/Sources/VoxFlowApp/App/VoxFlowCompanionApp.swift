@@ -515,6 +515,7 @@ private struct MomentumSwipeLexiconRow: View {
 
 #if !VOXFLOW_LIBRARY_BUILD
 @main
+@MainActor
 struct VoxFlowIOSApp: App {
     @State private var store = VoxFlowAppStore()
 

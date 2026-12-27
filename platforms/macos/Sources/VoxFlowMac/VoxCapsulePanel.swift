@@ -41,6 +41,7 @@ public final class VoxCapsulePanel: NSPanel {
 }
 
 /// Manages lifecycle and ProMotion screen positioning of `VoxCapsulePanel` without ever stealing editor focus.
+@MainActor
 public final class VoxCapsuleWindowController {
     public let panel: VoxCapsulePanel
     public var placementMode: CapsulePlacementMode = .bottomCenter24pt

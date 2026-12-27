@@ -1,6 +1,11 @@
-// swift-tools-version: 6.3
+// swift-tools-version: 6.0
 
 import PackageDescription
+
+let packageDir = Context.packageDirectory
+let ffiIncludePath = "\(packageDir)/../../include"
+let universalLibPath = "\(packageDir)/build/universal"
+let cargoReleaseLibPath = "\(packageDir)/../../target/release"
 
 let package = Package(
     name: "VoxFlowMac",
@@ -17,7 +22,7 @@ let package = Package(
             targets: ["RustCoreBridge"]
         ),
         .executable(
-            name: "VoxFlow",
+            name: "VoxFlowMac",
             targets: ["VoxFlowMac"]
         )
     ],
@@ -41,12 +46,12 @@ let package = Package(
             path: "Sources/RustCoreBridge",
             swiftSettings: [
                 .swiftLanguageMode(.v6),
-                .unsafeFlags(["-I", "../../include"])
+                .unsafeFlags(["-I", ffiIncludePath])
             ],
             linkerSettings: [
                 .unsafeFlags([
-                    "-L", "build/universal",
-                    "-L", "../../target/release",
+                    "-L", universalLibPath,
+                    "-L", cargoReleaseLibPath,
                     "-lvoxflow_ffi"
                 ])
             ]
@@ -60,8 +65,7 @@ let package = Package(
             path: "Sources/VoxFlowMac",
             swiftSettings: [
                 .swiftLanguageMode(.v6),
-                .defaultIsolation(MainActor.self),
-                .unsafeFlags(["-I", "../../include"])
+                .unsafeFlags(["-I", ffiIncludePath])
             ],
             linkerSettings: [
                 .linkedFramework("AppKit"),
@@ -85,7 +89,7 @@ let package = Package(
             path: "Tests/VoxFlowMacTests",
             swiftSettings: [
                 .swiftLanguageMode(.v6),
-                .unsafeFlags(["-I", "../../include"])
+                .unsafeFlags(["-I", ffiIncludePath])
             ]
         )
     ]

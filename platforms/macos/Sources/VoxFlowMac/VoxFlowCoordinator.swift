@@ -6,6 +6,7 @@ import RustCoreBridge
 import os
 
 /// Persistent JSON store for implicit `UserLexicon` vocabulary learned from 15-second post-commit user edits.
+@MainActor
 public final class UserLexiconStore {
     public private(set) var entries: [UserLexiconEntry] = []
     private let fileURL: URL
@@ -88,69 +89,79 @@ public final class UserLexiconStore {
 }
 
 /// Nonisolated FFI callback trampoline forwarding `libvoxflow_ffi` events onto `@MainActor` `VoxFlowCoordinator`.
-nonisolated private final class MainActorCallbackBridge: VoxClientCallbackSink {
+private final class MainActorCallbackBridge: VoxClientCallbackSink, @unchecked Sendable {
+    private let lock = NSLock()
     private weak var coordinator: VoxFlowCoordinator?
 
-    nonisolated init(coordinator: VoxFlowCoordinator) {
+    init(coordinator: VoxFlowCoordinator) {
         self.coordinator = coordinator
     }
 
-    nonisolated func onSetPreedit(_ preeditText: String) -> Bool {
+    private func currentCoordinator() -> VoxFlowCoordinator? {
+        lock.lock()
+        defer { lock.unlock() }
+        return coordinator
+    }
+
+    func onSetPreedit(_ preeditText: String) -> Bool {
         invokeOnMainActor(defaultValue: false) { coord in
             coord.applyClientSetPreedit(preeditText)
         }
     }
 
-    nonisolated func onClearPreedit() -> Bool {
+    func onClearPreedit() -> Bool {
         invokeOnMainActor(defaultValue: true) { coord in
             coord.applyClientClearPreedit()
         }
     }
 
-    nonisolated func onCommitText(_ committedText: String, replaceSelection: Bool) -> Bool {
+    func onCommitText(_ committedText: String, replaceSelection: Bool) -> Bool {
         invokeOnMainActor(defaultValue: false) { coord in
             coord.applyClientCommitText(committedText, replaceSelection: replaceSelection)
         }
     }
 
-    nonisolated func onReplaceLastCommit(oldText: String, newText: String) -> Bool {
+    func onReplaceLastCommit(oldText: String, newText: String) -> Bool {
         invokeOnMainActor(defaultValue: false) { coord in
             coord.applyClientReplaceLastCommit(oldText: oldText, newText: newText)
         }
     }
 
-    nonisolated func onHudUpdate(_ snapshot: HudCapsuleSnapshot) {
+    func onHudUpdate(_ snapshot: HudCapsuleSnapshot) {
         if Thread.isMainThread {
+            let coord = currentCoordinator()
             MainActor.assumeIsolated {
-                coordinator?.applyClientHudUpdate(snapshot)
+                coord?.applyClientHudUpdate(snapshot)
             }
         } else {
-            Task { @MainActor [weak coordinator] in
-                coordinator?.applyClientHudUpdate(snapshot)
+            let coord = currentCoordinator()
+            Task { @MainActor in
+                coord?.applyClientHudUpdate(snapshot)
             }
         }
     }
 
-    nonisolated func onClipboardFallback(_ text: String) -> Bool {
+    func onClipboardFallback(_ text: String) -> Bool {
         invokeOnMainActor(defaultValue: false) { coord in
             coord.applyClientClipboardFallback(text)
         }
     }
 
-    nonisolated private func invokeOnMainActor<T: Sendable>(
+    private func invokeOnMainActor<T: Sendable>(
         defaultValue: T,
         _ block: @MainActor (VoxFlowCoordinator) -> T
     ) -> T {
+        let coord = currentCoordinator()
         if Thread.isMainThread {
             return MainActor.assumeIsolated {
-                guard let coordinator else { return defaultValue }
-                return block(coordinator)
+                guard let coord else { return defaultValue }
+                return block(coord)
             }
         }
         return DispatchQueue.main.sync {
             MainActor.assumeIsolated {
-                guard let coordinator else { return defaultValue }
-                return block(coordinator)
+                guard let coord else { return defaultValue }
+                return block(coord)
             }
         }
     }
@@ -158,6 +169,7 @@ nonisolated private final class MainActorCallbackBridge: VoxClientCallbackSink {
 
 /// Single `@MainActor` session owner driving `VoxCoreSession`, `CoreMLANERunner`, `AudioCaptureEngine`, `VoxFlowIMKController`, `GlobalFnTrigger`, and `VoxCapsulePanel`.
 @Observable
+@MainActor
 public final class VoxFlowCoordinator {
     public static let shared = VoxFlowCoordinator()
 

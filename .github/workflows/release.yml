@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release version tag (for example v0.1.0)'
+        description: 'Release version tag (for example v0.1.1)'
         required: false
-        default: 'v0.1.0'
+        default: 'v0.1.1'
       overwrite_assets:
         description: 'Overwrite existing assets on GitHub Release'
         required: false
@@ -21,7 +21,7 @@ permissions:
 
 jobs:
   linux-x86_64:
-    name: Build & Verify Linux x86_64 + Model Bundle
+    name: Build & Verify Linux x86_64 (.deb + .tar.gz + Model Bundle)
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -37,7 +37,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build pkg-config curl git zip file python3 clang \
+            build-essential cmake ninja-build pkg-config curl git zip file python3 clang dpkg-dev \
             libasound2-dev libgtk-3-dev libgtk-layer-shell-dev libxtst-dev \
             libx11-dev libxfixes-dev libxext-dev libibus-1.0-dev libfcitx5core-dev \
             libfcitx5utils-dev libvulkan1 mesa-vulkan-drivers
@@ -63,13 +63,14 @@ jobs:
           cmake -S platforms/linux/ibus-voxflow -B platforms/linux/ibus-voxflow/build -DCMAKE_BUILD_TYPE=Release
           cmake --build platforms/linux/ibus-voxflow/build --parallel
 
-      - name: Package Linux archive, ncnn model bundle, and workbench simulator
+      - name: Package Linux .deb, .tar.gz, ncnn model bundle, and workbench simulator
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             VERSION="${GITHUB_REF_NAME}"
           else
-            VERSION="${{ inputs.tag || 'v0.1.0' }}"
+            VERSION="${{ inputs.tag || 'v0.1.1' }}"
           fi
+          CLEAN_VERSION="${VERSION#v}"
           OUT_DIR="/tmp/vf-ci-dist"
           STAGE_NAME="voxflow-${VERSION}-linux-x86_64"
           STAGE_DIR="/tmp/vf-ci-stage/${STAGE_NAME}"
@@ -95,6 +96,14 @@ jobs:
           LC_ALL=C tar -C /tmp/vf-ci-stage --sort=name --mtime='UTC 2026-01-01' \
             --owner=0 --group=0 --numeric-owner -cf - "${STAGE_NAME}" \
             | gzip -n -9 > "${OUT_DIR}/${STAGE_NAME}.tar.gz"
+
+          chmod +x platforms/linux/build-deb.sh
+          ./platforms/linux/build-deb.sh --version "${VERSION}" --out-dir "${OUT_DIR}"
+          dpkg-deb --info "${OUT_DIR}/voxflow_${CLEAN_VERSION}_amd64.deb"
+          dpkg-deb --contents "${OUT_DIR}/voxflow_${CLEAN_VERSION}_amd64.deb"
+          sudo dpkg -i "${OUT_DIR}/voxflow_${CLEAN_VERSION}_amd64.deb"
+          /usr/bin/voxflow-linux-daemon --status
+          sudo dpkg -r voxflow
 
           LC_ALL=C tar -C models --exclude='sense-voice-int8/test_wavs' \
             --sort=name --mtime='UTC 2026-01-01' --owner=0 --group=0 --numeric-owner \
@@ -163,7 +172,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             VERSION="${GITHUB_REF_NAME}"
           else
-            VERSION="${{ inputs.tag || 'v0.1.0' }}"
+            VERSION="${{ inputs.tag || 'v0.1.1' }}"
           fi
           OUT_DIR="/tmp/vf-ci-win-dist"
           STAGE_NAME="voxflow-${VERSION}-windows-x86_64"
@@ -186,11 +195,231 @@ jobs:
           path: /tmp/vf-ci-win-dist/*
           if-no-files-found: error
 
+  macos-universal:
+    name: Build & Package macOS Universal (.pkg + .dmg)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Inspect macOS 15 Xcode and Swift toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          swift --version
+
+      - name: Install Rust stable toolchain with Apple Silicon and Intel Darwin targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Configure Apple Developer ID signing keychain (or clean ad-hoc fallback)
+        env:
+          APP_CERT_P12: ${{ secrets.APPLE_DEVELOPER_ID_APP_CERT_P12 }}
+          APP_CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_APP_CERT_PASSWORD }}
+          INSTALLER_CERT_P12: ${{ secrets.APPLE_DEVELOPER_ID_INSTALLER_CERT_P12 }}
+          INSTALLER_CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_INSTALLER_CERT_PASSWORD }}
+          NOTARY_API_KEY_P8: ${{ secrets.APPLE_NOTARY_API_KEY_P8 }}
+          NOTARY_API_KEY_ID: ${{ secrets.APPLE_NOTARY_API_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          if [[ -n "${APP_CERT_P12}" ]]; then
+            KEYCHAIN_PATH="${RUNNER_TEMP}/voxflow-signing.keychain-db"
+            KEYCHAIN_PASS="$(openssl rand -base64 32)"
+            security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+            security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+
+            printf '%s' "${APP_CERT_P12}" | base64 --decode > "${RUNNER_TEMP}/app-cert.p12"
+            security import "${RUNNER_TEMP}/app-cert.p12" -P "${APP_CERT_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+            rm -f "${RUNNER_TEMP}/app-cert.p12"
+
+            if [[ -n "${INSTALLER_CERT_P12}" ]]; then
+              printf '%s' "${INSTALLER_CERT_P12}" | base64 --decode > "${RUNNER_TEMP}/installer-cert.p12"
+              security import "${RUNNER_TEMP}/installer-cert.p12" -P "${INSTALLER_CERT_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+              rm -f "${RUNNER_TEMP}/installer-cert.p12"
+            fi
+
+            security set-key-partition-list -S apple-tool:,apple: -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security list-keychains -d user -s "${KEYCHAIN_PATH}" login.keychain-db
+
+            APP_IDENTITY="$(security find-identity -v -p codesigning "${KEYCHAIN_PATH}" | awk -F'"' '/Developer ID Application/ {print $2; exit}')"
+            INST_IDENTITY="$(security find-identity -v "${KEYCHAIN_PATH}" | awk -F'"' '/Developer ID Installer/ {print $2; exit}')"
+            if [[ -z "${APP_IDENTITY}" ]]; then
+              echo "::error::APPLE_DEVELOPER_ID_APP_CERT_P12 did not contain a Developer ID Application certificate"
+              exit 1
+            fi
+            echo "VOXFLOW_CODESIGN_IDENTITY=${APP_IDENTITY}" >> "${GITHUB_ENV}"
+            if [[ -n "${INST_IDENTITY}" ]]; then
+              echo "VOXFLOW_INSTALLER_IDENTITY=${INST_IDENTITY}" >> "${GITHUB_ENV}"
+            fi
+
+            if [[ -n "${NOTARY_API_KEY_P8}" && -n "${NOTARY_API_KEY_ID}" && -n "${NOTARY_ISSUER_ID}" ]]; then
+              KEY_PATH="${RUNNER_TEMP}/AuthKey_${NOTARY_API_KEY_ID}.p8"
+              printf '%s' "${NOTARY_API_KEY_P8}" > "${KEY_PATH}"
+              echo "APPLE_NOTARY_KEY_PATH=${KEY_PATH}" >> "${GITHUB_ENV}"
+              echo "APPLE_NOTARY_KEY_ID=${NOTARY_API_KEY_ID}" >> "${GITHUB_ENV}"
+              echo "APPLE_NOTARY_ISSUER_ID=${NOTARY_ISSUER_ID}" >> "${GITHUB_ENV}"
+            fi
+          else
+            echo "No paid Apple Developer certificate secret configured; signing universal Mach-O bundle with strict ad-hoc signature (--sign -)."
+            echo "VOXFLOW_CODESIGN_IDENTITY=-" >> "${GITHUB_ENV}"
+          fi
+
+      - name: Build universal VoxFlow.app and run macOS Swift & C99 FFI test suites
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+          else
+            VERSION="${{ inputs.tag || 'v0.1.1' }}"
+          fi
+          chmod +x platforms/macos/build-macos.sh platforms/macos/package-macos.sh
+          VOXFLOW_VERSION="${VERSION}" ./platforms/macos/build-macos.sh
+
+          clang -std=c11 -O2 -Wall -Wextra -Werror \
+            -I include \
+            platforms/macos/Tests/verify_macos_ffi_bridge.c \
+            platforms/macos/build/universal/libvoxflow_ffi.a \
+            -lm -lpthread -o /tmp/verify_macos_ffi_bridge
+          /tmp/verify_macos_ffi_bridge
+
+          swift test --package-path platforms/macos
+          platforms/macos/build/VoxFlow.app/Contents/MacOS/voxflow-register-ime --dry-run platforms/macos/build/VoxFlow.app
+
+      - name: Package and verify macOS universal .pkg and .dmg installers
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+          else
+            VERSION="${{ inputs.tag || 'v0.1.1' }}"
+          fi
+          OUT_DIR="/tmp/vf-ci-macos-dist"
+          rm -rf "${OUT_DIR}"
+          ./platforms/macos/package-macos.sh --version "${VERSION}" --out-dir "${OUT_DIR}"
+
+          PKG_FILE="${OUT_DIR}/VoxFlow-${VERSION}-macos-universal.pkg"
+          DMG_FILE="${OUT_DIR}/VoxFlow-${VERSION}-macos-universal.dmg"
+          test -s "${PKG_FILE}"
+          test -s "${DMG_FILE}"
+
+          rm -rf /tmp/vf-pkg-expand
+          pkgutil --expand-full "${PKG_FILE}" /tmp/vf-pkg-expand
+          test -x /tmp/vf-pkg-expand/VoxFlowComponent.pkg/Payload/VoxFlow.app/Contents/MacOS/VoxFlowMac
+          test -x /tmp/vf-pkg-expand/VoxFlowComponent.pkg/Payload/VoxFlow.app/Contents/MacOS/voxflow-register-ime
+          test -f /tmp/vf-pkg-expand/VoxFlowComponent.pkg/Payload/VoxFlow.app/Contents/Resources/AppIcon.icns
+          test -x /tmp/vf-pkg-expand/VoxFlowComponent.pkg/Scripts/postinstall
+          codesign --verify --deep --strict --verbose=2 /tmp/vf-pkg-expand/VoxFlowComponent.pkg/Payload/VoxFlow.app
+          rm -rf /tmp/vf-pkg-expand
+
+          mkdir -p /tmp/vf-dmg-mnt
+          hdiutil attach "${DMG_FILE}" -nobrowse -readonly -mountpoint /tmp/vf-dmg-mnt
+          test -d /tmp/vf-dmg-mnt/VoxFlow.app
+          test -f /tmp/vf-dmg-mnt/VoxFlow-Installer.pkg
+          test -L "/tmp/vf-dmg-mnt/Input Methods"
+          codesign --verify --deep --strict --verbose=2 /tmp/vf-dmg-mnt/VoxFlow.app
+          hdiutil detach /tmp/vf-dmg-mnt
+
+          ls -lh "${OUT_DIR}"
+
+      - name: Upload macOS universal release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
+          path: /tmp/vf-ci-macos-dist/*
+          if-no-files-found: error
+
+  ios-ipa:
+    name: Build & Package iOS arm64 (.ipa)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain with iOS arm64 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Ensure XcodeGen is installed
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+          xcodebuild -version
+
+      - name: Build aarch64-apple-ios Rust FFI library, verify C11 SHM IPC, and generate VoxFlowIOS.xcodeproj
+        run: |
+          ./platforms/ios/build-ios.sh
+          lipo -info platforms/ios/build/rust-ffi/libvoxflow_ffi.a
+
+      - name: Compile VoxFlowApp + KeyboardExtension + LiveActivityWidget and package .ipa
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+          else
+            VERSION="${{ inputs.tag || 'v0.1.1' }}"
+          fi
+          rm -rf /tmp/vf-ios-dd /tmp/vf-ci-ios-dist /tmp/vf-ios-ipa-stage
+          mkdir -p /tmp/vf-ci-ios-dist /tmp/vf-ios-ipa-stage/Payload
+
+          xcodebuild \
+            -project platforms/ios/VoxFlowIOS.xcodeproj \
+            -scheme VoxFlowApp \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath /tmp/vf-ios-dd \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            build
+
+          APP_DIR="/tmp/vf-ios-dd/Build/Products/Release-iphoneos/VoxFlowApp.app"
+          test -f "${APP_DIR}/VoxFlowApp"
+          test -f "${APP_DIR}/PlugIns/VoxFlowKeyboardExtension.appex/VoxFlowKeyboardExtension"
+          test -f "${APP_DIR}/PlugIns/VoxFlowLiveActivityWidget.appex/VoxFlowLiveActivityWidget"
+          test -f "${APP_DIR}/Frameworks/VoxFlowSharedIPC.framework/VoxFlowSharedIPC"
+          lipo -info "${APP_DIR}/VoxFlowApp"
+          lipo -info "${APP_DIR}/PlugIns/VoxFlowKeyboardExtension.appex/VoxFlowKeyboardExtension"
+          lipo -info "${APP_DIR}/PlugIns/VoxFlowLiveActivityWidget.appex/VoxFlowLiveActivityWidget"
+
+          ditto "${APP_DIR}" /tmp/vf-ios-ipa-stage/Payload/VoxFlowApp.app
+          codesign --force --sign - /tmp/vf-ios-ipa-stage/Payload/VoxFlowApp.app/Frameworks/VoxFlowSharedIPC.framework
+          codesign --force --sign - /tmp/vf-ios-ipa-stage/Payload/VoxFlowApp.app/PlugIns/VoxFlowKeyboardExtension.appex
+          codesign --force --sign - /tmp/vf-ios-ipa-stage/Payload/VoxFlowApp.app/PlugIns/VoxFlowLiveActivityWidget.appex
+          codesign --force --sign - /tmp/vf-ios-ipa-stage/Payload/VoxFlowApp.app
+
+          IPA_OUT="/tmp/vf-ci-ios-dist/VoxFlow-${VERSION}-ios-arm64.ipa"
+          (cd /tmp/vf-ios-ipa-stage && zip -qry -9 "${IPA_OUT}" Payload)
+
+          unzip -l "${IPA_OUT}" | grep -E "Payload/VoxFlowApp\.app/(Info\.plist|VoxFlowApp|PlugIns/)"
+          ls -lh /tmp/vf-ci-ios-dist
+
+      - name: Upload iOS release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-ios
+          path: /tmp/vf-ci-ios-dist/*
+          if-no-files-found: error
+
   publish-release:
     name: Publish GitHub Release Assets
     needs:
       - linux-x86_64
       - windows-x86_64
+      - macos-universal
+      - ios-ipa
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     steps:
@@ -209,12 +438,24 @@ jobs:
           (
             cd /tmp/vf-publish
             LC_ALL=C sha256sum \
+              VoxFlow-*-macos-universal.pkg \
+              VoxFlow-*-macos-universal.dmg \
+              VoxFlow-*-ios-arm64.ipa \
+              voxflow_*_amd64.deb \
               voxflow-*-linux-x86_64.tar.gz \
               voxflow-*-windows-x86_64.zip \
               voxflow-models-ncnn-*.tar.gz \
               voxflow-*-workbench-simulator.html > SHA256SUMS.txt
             sha256sum -c SHA256SUMS.txt
+            ls -lh
           )
+
+      - name: Upload assembled SHA256SUMS bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-sha256sums
+          path: /tmp/vf-publish/SHA256SUMS.txt
+          if-no-files-found: error
 
       - name: Upload release assets idempotently
         if: startsWith(github.ref, 'refs/tags/v')
@@ -222,16 +463,28 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF_NAME}"
+          CLEAN_VER="${TAG#v}"
           OVERWRITE="${{ inputs.overwrite_assets || false }}"
+          BASE_DL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
           NOTES_FILE="/tmp/vf-release-notes.md"
           {
             printf '## VoxFlow %s\n\n' "${TAG}"
-            printf '100%% local, zero-configuration voice input method for Linux (`Fcitx5` / `IBus`), Windows 10/11 (`TSF` COM IME + Win32 Acrylic Daemon), macOS 15+ (`InputMethodKit` + CoreML ANE), and iOS 18+ (`UIInputViewController` Keyboard Extension + `256 KB` POSIX `mmap` `SeqLock` + Dynamic Island).\n\n'
-            printf '### One-Line Zero-Config Desktop Install\n\n'
-            printf -- '- **Linux (`x86_64`, `Fcitx5` & `IBus`)**:\n  ```bash\n  curl -fsSL https://github.com/%s/releases/download/%s/voxflow-%s-linux-x86_64.tar.gz | tar -xz -C /tmp && /tmp/voxflow-%s-linux-x86_64/install-linux.sh --user\n  ```\n' "${GITHUB_REPOSITORY}" "${TAG}" "${TAG}" "${TAG}"
-            printf -- '- **Windows 10 / 11 (`x86_64`, `TSF` IME + Win32 Daemon)**:\n  ```powershell\n  powershell -NoProfile -ExecutionPolicy Bypass -Command "$z=\\"$env:TEMP\\vf.zip\\"; $d=\\"$env:TEMP\\vf\\"; curl.exe -fsSLo $z https://github.com/%s/releases/download/%s/voxflow-%s-windows-x86_64.zip; Expand-Archive -Force $z $d; & \\"$d\\voxflow-%s-windows-x86_64\\install-windows.ps1\\""\n  ```\n' "${GITHUB_REPOSITORY}" "${TAG}" "${TAG}" "${TAG}"
-            printf -- '- **macOS 15+ (`arm64` + `x86_64`)**: Run `xattr -cr VoxFlow.app && cp -R VoxFlow.app ~/Library/Input\\ Methods/` (or `./platforms/macos/build-macos.sh --install`), then enable **VoxFlow** in **System Settings -> Keyboard -> Input Sources**.\n'
-            printf -- '- **iOS 18+ (`A15..A19`)**: Follow [`docs/INSTALL_IOS.md`](https://github.com/%s/blob/%s/docs/INSTALL_IOS.md) for single-setting `VOXFLOW_APP_GROUP` signing, **Allow Full Access** (`ipc.shm` `mmap` sandbox requirement with `0` network calls), and Dynamic Island session arming.\n\n' "${GITHUB_REPOSITORY}" "${TAG}"
+            printf '100%% local, zero-configuration voice input method for macOS 15+ (`InputMethodKit` + CoreML ANE), iOS 18+ (`UIInputViewController` Keyboard Extension + `256 KB` POSIX `mmap` `SeqLock` + Dynamic Island), Linux (`Fcitx5` / `IBus`), and Windows 10/11 (`TSF` COM IME + Win32 Acrylic Daemon).\n\n'
+            printf '### Direct Native Installers\n\n'
+            printf -- '- **macOS 15+ Universal (`arm64` + `x86_64`)**:\n'
+            printf -- '  - One-click `.pkg` installer (installs `/Library/Input Methods/VoxFlow.app` and auto-registers in macOS Input Sources): [`VoxFlow-%s-macos-universal.pkg`](%s/VoxFlow-%s-macos-universal.pkg)\n' "${TAG}" "${BASE_DL}" "${TAG}"
+            printf -- '  - Disk image (`.dmg` with `VoxFlow.app` + `VoxFlow-Installer.pkg`): [`VoxFlow-%s-macos-universal.dmg`](%s/VoxFlow-%s-macos-universal.dmg)\n' "${TAG}" "${BASE_DL}" "${TAG}"
+            printf -- '  - Zero-quarantine one-line install:\n    ```bash\n    curl -fsSL https://raw.githubusercontent.com/%s/%s/platforms/macos/install-macos.sh | bash\n    ```\n' "${GITHUB_REPOSITORY}" "${TAG}"
+            printf -- '- **iOS 18+ (`arm64`, `A15..A19`, SideStore / AltStore / Feather / Sideloadly)**:\n'
+            printf -- '  - Direct `.ipa` bundle (keep App Extensions enabled during sideloading): [`VoxFlow-%s-ios-arm64.ipa`](%s/VoxFlow-%s-ios-arm64.ipa)\n' "${TAG}" "${BASE_DL}" "${TAG}"
+            printf -- '  - Setup guide: [`docs/INSTALL_IOS.md`](https://github.com/%s/blob/%s/docs/INSTALL_IOS.md)\n' "${GITHUB_REPOSITORY}" "${TAG}"
+            printf -- '- **Linux (`x86_64`, Ubuntu / Debian `.deb` & Standalone Tarball)**:\n'
+            printf -- '  - Debian package: [`voxflow_%s_amd64.deb`](%s/voxflow_%s_amd64.deb)\n' "${CLEAN_VER}" "${BASE_DL}" "${CLEAN_VER}"
+            printf -- '  - Portable tarball: [`voxflow-%s-linux-x86_64.tar.gz`](%s/voxflow-%s-linux-x86_64.tar.gz)\n' "${TAG}" "${BASE_DL}" "${TAG}"
+            printf -- '  - User-prefix install:\n    ```bash\n    curl -fsSL %s/voxflow-%s-linux-x86_64.tar.gz | tar -xz -C /tmp && /tmp/voxflow-%s-linux-x86_64/install-linux.sh --user\n    ```\n' "${BASE_DL}" "${TAG}" "${TAG}"
+            printf -- '- **Windows 10 / 11 (`x86_64`, `TSF` IME + Win32 Daemon)**:\n'
+            printf -- '  - Portable installer archive: [`voxflow-%s-windows-x86_64.zip`](%s/voxflow-%s-windows-x86_64.zip)\n' "${TAG}" "${BASE_DL}" "${TAG}"
+            printf -- '  - PowerShell one-liner:\n    ```powershell\n    powershell -NoProfile -ExecutionPolicy Bypass -Command "$z=\\"$env:TEMP\\vf.zip\\"; $d=\\"$env:TEMP\\vf\\"; curl.exe -fsSLo $z %s/voxflow-%s-windows-x86_64.zip; Expand-Archive -Force $z $d; & \\"$d\\voxflow-%s-windows-x86_64\\install-windows.ps1\\""\n    ```\n\n' "${BASE_DL}" "${TAG}" "${TAG}"
             printf '### SHA-256 Checksums (`SHA256SUMS.txt`)\n\n```text\n'
             cat /tmp/vf-publish/SHA256SUMS.txt
             printf '```\n'
@@ -243,6 +496,7 @@ jobs:
               --title "VoxFlow ${TAG}" \
               --notes-file "${NOTES_FILE}"
           elif [[ "${OVERWRITE}" == "true" ]]; then
+            gh release edit "${TAG}" -R "${GITHUB_REPOSITORY}" --title "VoxFlow ${TAG}" --notes-file "${NOTES_FILE}"
             gh release upload "${TAG}" /tmp/vf-publish/* -R "${GITHUB_REPOSITORY}" --clobber
           else
             EXISTING="$(gh release view "${TAG}" -R "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name')"

@@ -8,7 +8,14 @@ VoxFlow iOS 采用双进程架构 (`VoxFlowKeyboardExtension` `< 24 MB` 键盘�
 
 iOS 拒绝安装未签名二进制，且免费个人 Apple ID 无法注册他人名下的默认 `group.com.voxflow.shared` 容器。VoxFlow 已将全部 3 个 Target (`VoxFlowApp`、`VoxFlowKeyboardExtension`、`VoxFlowLiveActivityWidget`) 的 `.entitlements` 与 `Info.plist` (`VoxFlowAppGroup`) 收敛至同一构建变量 `VOXFLOW_APP_GROUP`，无需修改任何 Swift 源码。
 
-### 方式 A：Xcode 16.3+ 个人免费 Apple ID 或开发者账号直装 (Mac + 数据线)
+### 方式 A：免 Mac / 免 Xcode 直接下载 `.ipa` 侧载 (SideStore / AltStore / Feather / Sideloadly)
+
+1. 直接从 GitHub Release `v0.1.1` 下载预编译好的原生 `arm64` 安装包（内置 `VoxFlowApp`、`VoxFlowKeyboardExtension.appex` 与 `VoxFlowLiveActivityWidget.appex`）：
+   - 直链下载：[`VoxFlow-v0.1.1-ios-arm64.ipa`](https://github.com/focus000/VoxFlow/releases/download/v0.1.1/VoxFlow-v0.1.1-ios-arm64.ipa)
+2. 在 **SideStore**、**AltStore**、**Feather** 或 **Sideloadly** 中导入 `VoxFlow-v0.1.1-ios-arm64.ipa`。
+3. 弹窗提示应用扩展时，务必选择 **Keep App Extensions (保留应用扩展)**。侧载工具会自动将宿主 App、键盘扩展与灵动岛组件重签至你 Apple ID 账号下的同一 App Group 容器。
+
+### 方式 B：Xcode 16+ 源码编译与真机直装 (Mac + 数据线)
 
 1. 编辑 `platforms/ios/project.yml` 中的两行标识（将 `<yourid>` 替换为你的唯一前缀）：
 
@@ -20,7 +27,7 @@ settings:
     VOXFLOW_APP_GROUP: group.com.<yourid>.voxflow.shared
 ```
 
-2. 在 macOS 终端编译 `aarch64-apple-ios` Rust 静态库并生成 Xcode 工程：
+2. 在 macOS 15+ 终端编译 `aarch64-apple-ios` Rust 静态库并生成 Xcode 工程：
 
 ```bash
 rustup target add aarch64-apple-ios
@@ -29,11 +36,7 @@ brew install xcodegen
 open platforms/ios/VoxFlowIOS.xcodeproj
 ```
 
-3. 在 Xcode 中选中 `VoxFlowIOS` 工程，将 3 个 Target 的 **Signing & Capabilities -> Team** 设为你的 Apple ID Personal Team，连接 iPhone (iOS 18.0+, A15..A19) 按 `Cmd + R` 安装。若使用免费个人 Apple ID，需在 iPhone **设置 -> 通用 -> VPN 与设备管理** 中信任开发者证书（免费证书每 7 天续签一次，付费开发者账号有效期 1 年）。
-
-### 方式 B：SideStore / AltStore 侧载 `.ipa`
-
-在 `SideStore` 或 `AltStore` 中导入 `VoxFlowIOS.ipa` 时，弹窗务必勾选 **Keep App Extensions (保留应用扩展)**。侧载工具会自动将宿主 App、键盘扩展与灵动岛小组件重签至你账号下的同一 App Group 容器。
+3. 在 Xcode 16+ 中选中 `VoxFlowIOS` 工程，将 3 个 Target 的 **Signing & Capabilities -> Team** 设为你的 Apple ID Personal Team，连接 iPhone (iOS 18.0+, A15..A19) 按 `Cmd + R` 安装。若使用免费个人 Apple ID，需在 iPhone **设置 -> 通用 -> VPN 与设备管理** 中信任开发者证书（免费证书每 7 天续签一次，付费开发者账号有效期 1 年）。
 
 ## 2. 添加键盘并开启“允许完全访问” (Enable Keyboard & Allow Full Access)
 

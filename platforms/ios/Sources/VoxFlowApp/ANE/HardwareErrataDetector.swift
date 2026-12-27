@@ -6,19 +6,19 @@ import Darwin
 #endif
 
 /// CoreML ANE encoder quantization tier selected silently by `HardwareErrataDetector`.
-public nonisolated enum EncoderQuantizationTier: String, Sendable, Equatable {
+public enum EncoderQuantizationTier: String, Sendable, Equatable {
     case fp16OrPalettizedLUT6 = "fp16-lut6"
     case int8OrSparsePalette = "int8-sparse-palette"
 }
 
 /// CoreML ANE post-ASR FastPolish tier selected silently by physical RAM and chip generation.
-public nonisolated enum LocalPolishTierPolicy: String, Sendable, Equatable {
+public enum LocalPolishTierPolicy: String, Sendable, Equatable {
     case tier1And2EditTagger = "tier1-2-tagger-29mb"
     case tier1To3MultifunctionSLM = "tier1-2-3-slm-mlstate"
 }
 
 /// Immutable Apple Silicon iOS hardware profile (`Tier S2`) with `FluidAudio #828` A16 INT8 erratum guard.
-public nonisolated struct IOSHardwareProfile: Sendable, Equatable {
+public struct IOSHardwareProfile: Sendable, Equatable {
     /// Apple A16 Bionic model identifiers affected by CoreML linear INT8 Conformer plan error `-14` (`FluidAudio #828`).
     public static let a16ErratumModelIdentifiers: Set<String> = [
         "iPhone15,2",
@@ -87,7 +87,7 @@ public nonisolated struct IOSHardwareProfile: Sendable, Equatable {
 }
 
 /// Zero-config hardware capability probe for iOS 18+ Apple Neural Engine execution.
-public nonisolated enum HardwareErrataDetector {
+public enum HardwareErrataDetector {
     public static func probeCurrentDevice() -> IOSHardwareProfile {
         let machine = queryMachineIdentifier()
         let ram = ProcessInfo.processInfo.physicalMemory

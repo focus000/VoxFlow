@@ -1,23 +1,74 @@
 import AppKit
-import Carbon.HIToolbox
+@preconcurrency import Carbon.HIToolbox
 import Foundation
-import IOKit.hid
+@preconcurrency import IOKit.hid
 import RustCoreBridge
 import os
 
+private final class TriggerCleanupBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var hidManager: IOHIDManager?
+    private var monitors: [Any] = []
+
+    var hasHIDManager: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return hidManager != nil
+    }
+
+    func setHIDManager(_ manager: IOHIDManager?) {
+        lock.lock()
+        let old = hidManager
+        hidManager = manager
+        lock.unlock()
+        if let old {
+            IOHIDManagerClose(old, IOOptionBits(kIOHIDOptionsTypeNone))
+        }
+    }
+
+    func setMonitors(_ newMonitors: [Any]) {
+        lock.lock()
+        let old = monitors
+        monitors = newMonitors
+        lock.unlock()
+        for monitor in old {
+            NSEvent.removeMonitor(monitor)
+        }
+    }
+
+    func stopAll(unscheduleFromMainRunLoop: Bool) {
+        lock.lock()
+        let oldManager = hidManager
+        let oldMonitors = monitors
+        hidManager = nil
+        monitors = []
+        lock.unlock()
+
+        if let oldManager {
+            if unscheduleFromMainRunLoop {
+                IOHIDManagerUnscheduleFromRunLoop(
+                    oldManager,
+                    CFRunLoopGetMain(),
+                    CFRunLoopMode.commonModes.rawValue
+                )
+            }
+            IOHIDManagerClose(oldManager, IOOptionBits(kIOHIDOptionsTypeNone))
+        }
+        for monitor in oldMonitors {
+            NSEvent.removeMonitor(monitor)
+        }
+    }
+}
+
 /// Dual-path global `Fn`/Globe (`IOHIDManager` `0x00FF` / `0x0003` + `NSEvent` monitors) and `Right Option` voice trigger.
+@MainActor
 public final class GlobalFnTrigger {
     public static let appleVendorUsagePage: UInt32 = 0x00FF
     public static let appleFnGlobeUsage: UInt32 = 0x0003
     public static let doubleTapWindowMillis: UInt64 = 300
 
     private let logger = Logger(subsystem: "com.voxflow.inputmethod.macos", category: "GlobalFnTrigger")
-
-    private var hidManager: IOHIDManager?
-    private var globalFlagsMonitor: Any?
-    private var localFlagsMonitor: Any?
-    private var globalKeyMonitor: Any?
-    private var localKeyMonitor: Any?
+    private let cleanup = TriggerCleanupBox()
 
     private var isPhysicalTriggerDown: Bool = false
     private var lastTapReleaseMillis: MonotonicMillis = MonotonicMillis(0)
@@ -33,13 +84,7 @@ public final class GlobalFnTrigger {
     public init() {}
 
     deinit {
-        if let manager = hidManager {
-            IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone))
-        }
-        if let monitor = globalFlagsMonitor { NSEvent.removeMonitor(monitor) }
-        if let monitor = localFlagsMonitor { NSEvent.removeMonitor(monitor) }
-        if let monitor = globalKeyMonitor { NSEvent.removeMonitor(monitor) }
-        if let monitor = localKeyMonitor { NSEvent.removeMonitor(monitor) }
+        cleanup.stopAll(unscheduleFromMainRunLoop: false)
     }
 
     public func start() {
@@ -48,31 +93,7 @@ public final class GlobalFnTrigger {
     }
 
     public func stop() {
-        if let manager = hidManager {
-            IOHIDManagerUnscheduleFromRunLoop(
-                manager,
-                CFRunLoopGetMain(),
-                CFRunLoopMode.commonModes.rawValue
-            )
-            IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone))
-            hidManager = nil
-        }
-        if let monitor = globalFlagsMonitor {
-            NSEvent.removeMonitor(monitor)
-            globalFlagsMonitor = nil
-        }
-        if let monitor = localFlagsMonitor {
-            NSEvent.removeMonitor(monitor)
-            localFlagsMonitor = nil
-        }
-        if let monitor = globalKeyMonitor {
-            NSEvent.removeMonitor(monitor)
-            globalKeyMonitor = nil
-        }
-        if let monitor = localKeyMonitor {
-            NSEvent.removeMonitor(monitor)
-            localKeyMonitor = nil
-        }
+        cleanup.stopAll(unscheduleFromMainRunLoop: true)
         isPhysicalTriggerDown = false
     }
 
@@ -109,7 +130,7 @@ public final class GlobalFnTrigger {
 
     // Apple keyboards report Fn/Globe on HID Vendor Usage Page 0x00FF, Usage 0x0003.
     private func installIOHIDFnGlobeMonitor() {
-        guard hidManager == nil else { return }
+        guard !cleanup.hasHIDManager else { return }
         let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
 
         let keyboardMatch: [String: Any] = [
@@ -142,7 +163,9 @@ public final class GlobalFnTrigger {
                 }
             } else {
                 DispatchQueue.main.async {
-                    trigger.handlePhysicalTriggerEdge(pressed: pressed, at: now)
+                    MainActor.assumeIsolated {
+                        trigger.handlePhysicalTriggerEdge(pressed: pressed, at: now)
+                    }
                 }
             }
         }
@@ -155,38 +178,50 @@ public final class GlobalFnTrigger {
         )
         let openResult = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
         if openResult == kIOReturnSuccess {
-            self.hidManager = manager
+            cleanup.setHIDManager(manager)
         } else {
             logger.info("IOHIDManager open returned \(openResult, privacy: .public); relying on NSEvent flagsChanged monitor")
         }
     }
 
     private func installNSEventMonitors() {
-        globalFlagsMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+        var installed: [Any] = []
+
+        if let globalFlags = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged, handler: { [weak self] event in
             MainActor.assumeIsolated {
                 self?.processFlagsChangedEvent(event)
             }
+        }) {
+            installed.append(globalFlags)
         }
 
-        localFlagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+        if let localFlags = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged, handler: { [weak self] event in
             MainActor.assumeIsolated {
                 self?.processFlagsChangedEvent(event)
             }
             return event
+        }) {
+            installed.append(localFlags)
         }
 
-        globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        if let globalKey = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: { [weak self] event in
             MainActor.assumeIsolated {
                 _ = self?.processSpecialKeyEvent(event)
             }
+        }) {
+            installed.append(globalKey)
         }
 
-        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        if let localKey = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { [weak self] event in
             let consumed = MainActor.assumeIsolated {
                 self?.processSpecialKeyEvent(event) ?? false
             }
             return consumed ? nil : event
+        }) {
+            installed.append(localKey)
         }
+
+        cleanup.setMonitors(installed)
     }
 
     private func processFlagsChangedEvent(_ event: NSEvent) {

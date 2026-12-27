@@ -6,9 +6,11 @@ import AppIntents
 /// Shared iOS 18 `AudioRecordingIntent` (`LiveActivityIntent`) arming background capture from Keyboard or Dynamic Island.
 @available(iOS 18.0, *)
 public struct VoxFlowArmRecordingIntent: AudioRecordingIntent, LiveActivityIntent {
-    public static let title: LocalizedStringResource = "Start VoxFlow Voice Input"
-    public static let description = IntentDescription("Arms local Apple Neural Engine voice dictation in the background.")
-    public static let openAppWhenRun: Bool = false
+    public static var title: LocalizedStringResource { "Start VoxFlow Voice Input" }
+    public static var description: IntentDescription {
+        IntentDescription("Arms local Apple Neural Engine voice dictation in the background.")
+    }
+    public static var openAppWhenRun: Bool { false }
 
     public init() {}
 
@@ -37,8 +39,8 @@ public struct VoxFlowArmRecordingIntent: AudioRecordingIntent, LiveActivityInten
 /// Dynamic Island `LiveActivityIntent` toggling microphone privacy mute without opening `VoxFlowApp`.
 @available(iOS 18.0, *)
 public struct VoxFlowToggleMuteIntent: LiveActivityIntent {
-    public static let title: LocalizedStringResource = "Pause or Resume VoxFlow Microphone"
-    public static let openAppWhenRun: Bool = false
+    public static var title: LocalizedStringResource { "Pause or Resume VoxFlow Microphone" }
+    public static var openAppWhenRun: Bool { false }
 
     public init() {}
 
@@ -66,8 +68,8 @@ public struct VoxFlowToggleMuteIntent: LiveActivityIntent {
 /// Dynamic Island `LiveActivityIntent` terminating the background audio session cleanly.
 @available(iOS 18.0, *)
 public struct VoxFlowEndSessionIntent: LiveActivityIntent {
-    public static let title: LocalizedStringResource = "End VoxFlow Voice Session"
-    public static let openAppWhenRun: Bool = false
+    public static var title: LocalizedStringResource { "End VoxFlow Voice Session" }
+    public static var openAppWhenRun: Bool { false }
 
     public init() {}
 

@@ -98,7 +98,6 @@ public final class CoreMLANERunner: @unchecked Sendable {
     }
 
     /// Warms up CoreML ANE `.mlmodelc` bundles and frozen system-prompt `MLState` KV snapshots off the main actor.
-    @concurrent
     public func warmupModels() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             aneSerialQueue.async { [weak self] in

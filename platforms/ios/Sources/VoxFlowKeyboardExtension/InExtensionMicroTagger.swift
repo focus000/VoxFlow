@@ -12,7 +12,7 @@ import Darwin.Mach
 
 /// Read-only `mmap` CoreML LUT4 micro-tagger for offline selected-text cleanup inside `VoxFlowKeyboardExtension`.
 /// Enforces `< 5 MB` dirty heap delta and `< 24 MB` total extension `phys_footprint` against iOS Jetsam limits.
-public nonisolated actor InExtensionMicroTagger {
+public actor InExtensionMicroTagger {
     public static let maxDirtyFootprintBytes: UInt64 = 24 * 1024 * 1024
     public static let maxTaggerDirtyDeltaBytes: UInt64 = 5 * 1024 * 1024
     public static let modelDirectoryName = "EditTaggerLUT4.mlmodelc"

@@ -7,6 +7,8 @@ BUILD_DIR="${SCRIPT_DIR}/build"
 UNIVERSAL_LIB_DIR="${BUILD_DIR}/universal"
 APP_OUT="${BUILD_DIR}/VoxFlow.app"
 INSTALL_IMK=0
+BUNDLE_VERSION="${VOXFLOW_VERSION:-0.1.1}"
+BUNDLE_VERSION="${BUNDLE_VERSION#v}"
 
 for arg in "$@"; do
     case "${arg}" in
@@ -21,7 +23,7 @@ for arg in "$@"; do
 done
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
-    printf 'build-macos.sh requires macOS Xcode 16.3+ (Swift 6.3, lipo, codesign). Current host: %s\n' "$(uname -s)" >&2
+    printf 'build-macos.sh requires macOS 15+ with Xcode 16+ (Swift 6.0+, lipo, codesign). Current host: %s\n' "$(uname -s)" >&2
     exit 1
 fi
 
@@ -35,7 +37,8 @@ cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" \
     --release -p voxflow-ffi --target x86_64-apple-darwin
 
 TMP_LIB="${UNIVERSAL_LIB_DIR}/.libvoxflow_ffi.a.$$"
-trap 'rm -rf "${TMP_LIB}" "${BUILD_DIR}/.VoxFlow.app.staging.$$"' EXIT
+STAGING_APP="${BUILD_DIR}/.VoxFlow.app.staging.$$"
+trap 'rm -rf "${TMP_LIB}" "${STAGING_APP}"' EXIT
 
 lipo -create \
     "${REPO_ROOT}/target/aarch64-apple-darwin/release/libvoxflow_ffi.a" \
@@ -47,24 +50,49 @@ lipo -info "${UNIVERSAL_LIB_DIR}/libvoxflow_ffi.a"
 swift build --package-path "${SCRIPT_DIR}" -c release --arch arm64 --arch x86_64
 
 SWIFT_BIN_PATH="$(swift build --package-path "${SCRIPT_DIR}" -c release --arch arm64 --arch x86_64 --show-bin-path)"
-STAGING_APP="${BUILD_DIR}/.VoxFlow.app.staging.$$"
 mkdir -p "${STAGING_APP}/Contents/MacOS" "${STAGING_APP}/Contents/Resources"
 
-cp -f "${SWIFT_BIN_PATH}/VoxFlow" "${STAGING_APP}/Contents/MacOS/VoxFlow"
-chmod 0755 "${STAGING_APP}/Contents/MacOS/VoxFlow"
+cp -f "${SWIFT_BIN_PATH}/VoxFlowMac" "${STAGING_APP}/Contents/MacOS/VoxFlowMac"
+chmod 0755 "${STAGING_APP}/Contents/MacOS/VoxFlowMac"
+lipo -info "${STAGING_APP}/Contents/MacOS/VoxFlowMac"
+
+clang -arch arm64 -arch x86_64 -mmacosx-version-min=15.0 -O2 -fobjc-arc \
+    -framework Carbon -framework Foundation \
+    "${SCRIPT_DIR}/Tools/voxflow_register_ime.m" \
+    -o "${STAGING_APP}/Contents/MacOS/voxflow-register-ime"
+chmod 0755 "${STAGING_APP}/Contents/MacOS/voxflow-register-ime"
+lipo -info "${STAGING_APP}/Contents/MacOS/voxflow-register-ime"
+
 cp -f "${SCRIPT_DIR}/Resources/Info.plist" "${STAGING_APP}/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${BUNDLE_VERSION}" "${STAGING_APP}/Contents/Info.plist"
+
 cp -f "${REPO_ROOT}/ui/tokens/apple-tokens.json" "${STAGING_APP}/Contents/Resources/apple-tokens.json"
 printf 'APPL????' > "${STAGING_APP}/Contents/PkgInfo"
+
+swift "${SCRIPT_DIR}/Tools/generate_macos_icons.swift" "${STAGING_APP}/Contents/Resources"
 
 if [[ -d "${REPO_ROOT}/models/coreml" ]]; then
     cp -R "${REPO_ROOT}/models/coreml" "${STAGING_APP}/Contents/Resources/CoreMLModels"
 fi
 
 SIGN_IDENTITY="${VOXFLOW_CODESIGN_IDENTITY:--}"
-codesign --force --options runtime \
-    --entitlements "${SCRIPT_DIR}/Resources/VoxFlow.entitlements" \
-    --sign "${SIGN_IDENTITY}" \
-    "${STAGING_APP}"
+if [[ "${SIGN_IDENTITY}" != "-" ]]; then
+    codesign --force --options runtime --timestamp \
+        --sign "${SIGN_IDENTITY}" \
+        "${STAGING_APP}/Contents/MacOS/voxflow-register-ime"
+    codesign --force --options runtime --timestamp \
+        --entitlements "${SCRIPT_DIR}/Resources/VoxFlow.entitlements" \
+        --sign "${SIGN_IDENTITY}" \
+        "${STAGING_APP}"
+else
+    codesign --force --sign - "${STAGING_APP}/Contents/MacOS/voxflow-register-ime"
+    codesign --force --deep \
+        --entitlements "${SCRIPT_DIR}/Resources/VoxFlow.entitlements" \
+        --sign - \
+        "${STAGING_APP}"
+fi
+
+codesign --verify --deep --strict --verbose=2 "${STAGING_APP}"
 
 rm -rf "${APP_OUT}"
 mv "${STAGING_APP}" "${APP_OUT}"
@@ -77,8 +105,10 @@ if [[ "${INSTALL_IMK}" -eq 1 ]]; then
     mkdir -p "${DEST_DIR}"
     rm -rf "${TMP_DEST}"
     cp -R "${APP_OUT}" "${TMP_DEST}"
+    xattr -dr com.apple.quarantine "${TMP_DEST}" 2>/dev/null || true
     rm -rf "${DEST_APP}"
     mv "${TMP_DEST}" "${DEST_APP}"
-    killall -HUP VoxFlow 2>/dev/null || true
-    printf 'Installed Input Method bundle: %s\n' "${DEST_APP}"
+    "${DEST_APP}/Contents/MacOS/voxflow-register-ime" "${DEST_APP}" || true
+    killall -HUP VoxFlowMac 2>/dev/null || true
+    printf 'Installed and registered Input Method bundle: %s\n' "${DEST_APP}"
 fi

@@ -8,39 +8,39 @@ import CoreFoundation
 #endif
 
 #if canImport(ActivityKit)
-import ActivityKit
+@preconcurrency import ActivityKit
 #endif
 
 /// Branded monotonic session identifier matching `VoxFlowFFI` `SessionId`.
-public nonisolated struct IpcSessionId: RawRepresentable, Hashable, Sendable, Codable {
+public struct IpcSessionId: RawRepresentable, Hashable, Sendable, Codable {
     public let rawValue: UInt64
     public init(rawValue: UInt64) { self.rawValue = rawValue }
     public static let none = IpcSessionId(rawValue: 0)
 }
 
 /// Branded duration or monotonic timestamp in milliseconds.
-public nonisolated struct Millis: RawRepresentable, Hashable, Comparable, Sendable, Codable {
+public struct Millis: RawRepresentable, Hashable, Comparable, Sendable, Codable {
     public let rawValue: UInt64
     public init(rawValue: UInt64) { self.rawValue = rawValue }
     public static func < (lhs: Millis, rhs: Millis) -> Bool { lhs.rawValue < rhs.rawValue }
 }
 
 /// Branded acoustic RMS level in dBFS (`[-60.0, 0.0]`).
-public nonisolated struct Decibels: RawRepresentable, Hashable, Comparable, Sendable, Codable {
+public struct Decibels: RawRepresentable, Hashable, Comparable, Sendable, Codable {
     public let rawValue: Float
     public init(rawValue: Float) { self.rawValue = rawValue }
     public static func < (lhs: Decibels, rhs: Decibels) -> Bool { lhs.rawValue < rhs.rawValue }
 }
 
 /// Branded audio sample rate in Hertz.
-public nonisolated struct SampleRateHz: RawRepresentable, Hashable, Sendable, Codable {
+public struct SampleRateHz: RawRepresentable, Hashable, Sendable, Codable {
     public let rawValue: UInt32
     public init(rawValue: UInt32) { self.rawValue = rawValue }
     public static let pcm16kHz = SampleRateHz(rawValue: VF_IOS_PCM_SAMPLE_RATE_HZ)
 }
 
 /// Inline zero-heap 9-bar perceptual speech energy vector (`[0.0, 1.0]`).
-public nonisolated struct NineBarVector: Hashable, Sendable, Codable {
+public struct NineBarVector: Hashable, Sendable, Codable {
     public var b0: Float
     public var b1: Float
     public var b2: Float
@@ -102,7 +102,7 @@ public nonisolated struct NineBarVector: Hashable, Sendable, Codable {
 }
 
 /// Exhaustive domain session phase mirrored across `VoxFlowFFI`, `ipc.shm`, and `ActivityKit`.
-public nonisolated enum SharedSessionPhase: UInt32, Sendable, Hashable, Codable {
+public enum SharedSessionPhase: UInt32, Sendable, Hashable, Codable {
     case idle = 0
     case capturing = 1
     case polishing = 2
@@ -116,7 +116,7 @@ public nonisolated enum SharedSessionPhase: UInt32, Sendable, Hashable, Codable 
 }
 
 /// Single-trigger activation mode (`220ms` hysteresis + `28pt` rubber-banded swipe-up lock).
-public nonisolated enum SharedTriggerMode: UInt32, Sendable, Hashable, Codable {
+public enum SharedTriggerMode: UInt32, Sendable, Hashable, Codable {
     case pushToTalk = 0
     case toggleToTalk = 1
     case handsFreeLocked = 2
@@ -127,7 +127,7 @@ public nonisolated enum SharedTriggerMode: UInt32, Sendable, Hashable, Codable {
 }
 
 /// Target application context profile detected from `UITextDocumentProxy` traits.
-public nonisolated enum SharedContextProfile: UInt32, Sendable, Hashable, Codable {
+public enum SharedContextProfile: UInt32, Sendable, Hashable, Codable {
     case proseDocument = 0
     case codeIde = 1
     case terminalCli = 2
@@ -152,7 +152,7 @@ public nonisolated enum SharedContextProfile: UInt32, Sendable, Hashable, Codabl
 }
 
 /// Keyboard -> App IPC command tags matching `VfIosIpcCommandTag`.
-public nonisolated enum SharedIpcCommand: UInt32, Sendable, Hashable {
+public enum SharedIpcCommand: UInt32, Sendable, Hashable {
     case none = 0
     case triggerDown = 1
     case triggerUp = 2
@@ -167,14 +167,14 @@ public nonisolated enum SharedIpcCommand: UInt32, Sendable, Hashable {
 }
 
 /// Two-Stage Undo state (`polished -> raw -> empty`).
-public nonisolated enum SharedUndoStage: UInt8, Sendable, Hashable, Codable {
+public enum SharedUndoStage: UInt8, Sendable, Hashable, Codable {
     case none = 0
     case polishedActive = 1
     case revertedToRaw = 2
 }
 
 /// Non-blocking status notices surfaced on the `44pt` Voice Bar.
-public nonisolated enum SharedNoticeKind: UInt8, Sendable, Hashable, Codable {
+public enum SharedNoticeKind: UInt8, Sendable, Hashable, Codable {
     case none = 0
     case micDisconnectedRescued = 1
     case clipboardFallback = 2
@@ -191,7 +191,7 @@ public nonisolated enum SharedNoticeKind: UInt8, Sendable, Hashable, Codable {
 }
 
 /// Tear-free 60/120Hz waveform snapshot read from `ipc.shm`.
-public nonisolated struct SharedWaveformSnapshot: Sendable, Hashable, Codable {
+public struct SharedWaveformSnapshot: Sendable, Hashable, Codable {
     public let frameSeq: UInt64
     public let sessionId: IpcSessionId
     public let elapsed: Millis
@@ -214,7 +214,7 @@ public nonisolated struct SharedWaveformSnapshot: Sendable, Hashable, Codable {
 }
 
 /// Active editor field context captured by `VoxFlowKeyboardExtension` and sent over `ipc.shm`.
-public nonisolated struct SharedFieldContext: Sendable, Hashable {
+public struct SharedFieldContext: Sendable, Hashable {
     public let cmdGen: UInt64
     public let timestamp: Millis
     public let command: SharedIpcCommand
@@ -261,7 +261,7 @@ public nonisolated struct SharedFieldContext: Sendable, Hashable {
 }
 
 /// Streaming ghost partial and atomic polished commit payload read by `VoxFlowKeyboardExtension`.
-public nonisolated struct SharedTranscriptSnapshot: Sendable, Hashable {
+public struct SharedTranscriptSnapshot: Sendable, Hashable {
     public let sessionId: IpcSessionId
     public let commitGen: UInt64
     public let partialGen: UInt64
@@ -281,7 +281,7 @@ public nonisolated struct SharedTranscriptSnapshot: Sendable, Hashable {
 }
 
 /// Implicit `UserLexicon` post-commit correction learned from 15s `documentContextBeforeInput` diffs.
-public nonisolated struct LearnedLexiconObservation: Sendable, Hashable, Codable, Identifiable {
+public struct LearnedLexiconObservation: Sendable, Hashable, Codable, Identifiable {
     public let seq: UInt64
     public let original: String
     public let corrected: String
@@ -296,20 +296,20 @@ public nonisolated struct LearnedLexiconObservation: Sendable, Hashable, Codable
 }
 
 /// Errors emitted when opening or reading the `256 KB` App Group shared memory ring.
-public nonisolated enum SharedRingError: Error, Sendable, Equatable {
+public enum SharedRingError: Error, Sendable, Equatable {
     case appGroupContainerUnavailable(String)
     case openFailed(status: Int32, path: String)
     case corruptPayload(status: Int32)
 }
 
 /// Result of a non-blocking 120Hz `SeqLock` read (`busy` preserves previous UI frame with `0ms` hitch).
-public nonisolated enum SeqLockReadResult<Value: Sendable>: Sendable {
+public enum SeqLockReadResult<Value: Sendable>: Sendable {
     case value(Value)
     case busy
 }
 
 /// Unique non-copyable owner of a `256 KB` `MAP_SHARED` `ipc.shm` file descriptor (`write-swift` `~Copyable`).
-public nonisolated struct ShmFileMapping: ~Copyable {
+public struct ShmFileMapping: ~Copyable {
     fileprivate var raw: VfIosShmRegion
 
     public init(path: String, createIfMissing: Bool) throws(SharedRingError) {
@@ -333,7 +333,7 @@ public nonisolated struct ShmFileMapping: ~Copyable {
 }
 
 /// Ergonomic Swift 6.3 lock-free `SeqLock` ring wrapper over `group.com.voxflow.shared/ipc.shm` (`256 KB`).
-public nonisolated final class VoxFlowSharedRing: @unchecked Sendable {
+public final class VoxFlowSharedRing: @unchecked Sendable {
     public static let defaultAppGroupIdentifier = "group.com.voxflow.shared"
     public static let appGroupInfoPlistKey = "VoxFlowAppGroup"
 
@@ -715,7 +715,7 @@ public nonisolated final class VoxFlowSharedRing: @unchecked Sendable {
 }
 
 /// Typed Darwin Notification channels (`< 0.2 ms` kernel wakeup via `CFNotificationCenterGetDarwinNotifyCenter`).
-public nonisolated enum DarwinIpcChannel: String, Sendable, CaseIterable {
+public enum DarwinIpcChannel: String, Sendable, CaseIterable {
     case command = "com.voxflow.ipc.cmd"
     case partial = "com.voxflow.ipc.partial"
     case commit = "com.voxflow.ipc.commit"
@@ -723,7 +723,7 @@ public nonisolated enum DarwinIpcChannel: String, Sendable, CaseIterable {
 }
 
 /// Cross-process Darwin Notification observer routing `< 0.2 ms` kernel wakeups without `userInfo` boxing.
-public nonisolated final class DarwinNotificationObserver: @unchecked Sendable {
+public final class DarwinNotificationObserver: @unchecked Sendable {
     private let channel: DarwinIpcChannel
     private let onWake: @Sendable () -> Void
 
@@ -776,7 +776,7 @@ public nonisolated final class DarwinNotificationObserver: @unchecked Sendable {
 }
 
 /// Canonical Apple design tokens synchronized with `ui/tokens/apple-tokens.json`.
-public nonisolated enum AppleDesignTokens {
+public enum AppleDesignTokens {
     public static let voiceBarHeightPt: Double = 44.0
     public static let swipeLockThresholdPt: Double = 28.0
     public static let compactWidthThresholdPt: Double = 340.0
@@ -799,7 +799,7 @@ public nonisolated enum AppleDesignTokens {
     public static let waveformBarStiffness: Double = 380.0
     public static let waveformBarDamping: Double = 28.0
 
-    public nonisolated struct RGBA: Sendable, Equatable {
+    public struct RGBA: Sendable, Equatable {
         public let r: Double
         public let g: Double
         public let b: Double
@@ -832,7 +832,7 @@ public nonisolated enum AppleDesignTokens {
 }
 
 /// Fluid gesture physics from Apple WWDC Designing Fluid Interfaces (`apple-design` §5, §6, §9).
-public nonisolated enum FluidPhysics {
+public enum FluidPhysics {
     public static let rubberBandConstant: Double = 0.55
     public static let scrollDecelerationRate: Double = 0.998
     public static let momentumDeleteVelocityThresholdPtPerMs: Double = 0.11
@@ -873,7 +873,7 @@ public nonisolated enum FluidPhysics {
 }
 
 /// Shared `ActivityKit` payload used by `VoxFlowApp`, `VoxFlowKeyboardExtension`, and `VoxFlowLiveActivityWidget`.
-public nonisolated struct VoxFlowLiveActivityState: Codable, Hashable, Sendable {
+public struct VoxFlowLiveActivityState: Codable, Hashable, Sendable {
     public var sessionId: IpcSessionId
     public var phase: SharedSessionPhase
     public var triggerMode: SharedTriggerMode
@@ -913,7 +913,7 @@ public nonisolated struct VoxFlowLiveActivityState: Codable, Hashable, Sendable 
 
 #if canImport(ActivityKit)
 /// `ActivityKit` Dynamic Island and Lock Screen Live Activity contract for warm background voice sessions.
-public nonisolated struct VoxFlowActivityAttributes: ActivityAttributes, Sendable {
+public struct VoxFlowActivityAttributes: ActivityAttributes, Sendable {
     public typealias ContentState = VoxFlowLiveActivityState
 
     public let launchedFromHostBundleId: String

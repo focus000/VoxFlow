@@ -12,20 +12,36 @@ VoxFlow is a 100% local, zero-configuration voice input method for Linux, Window
   - `220 ms` Push-to-Talk vs Toggle-to-Talk hysteresis, `<= 300 ms` double-tap (`28 pt` swipe-up on iOS) Hands-Free Lock, `< 1 ms` universal `Esc` cancel, `<= 4 s` Two-Stage Undo (`polished -> raw -> empty`), and `15 s` implicit post-commit user-edit dictionary learning (`UserLexicon`).
   - Verified across `180,000` adversarial transitions (`0` violations) for `NoFocusSteal`, `ZeroOrphanPreedit`, `ClipboardIntegrity`, `UniversalInterruptibility`, and `MicClosedWhenIdle`.
 
-## Install from Release
+## Install from Release (`v0.1.1`)
 
-- **Linux (`x86_64`, `Fcitx5` & `IBus`)**:
-  ```bash
-  curl -fsSL https://github.com/focus000/VoxFlow/releases/download/v0.1.0/voxflow-v0.1.0-linux-x86_64.tar.gz | tar -xz -C /tmp && /tmp/voxflow-v0.1.0-linux-x86_64/install-linux.sh --user
-  ```
+Direct release downloads on [`GitHub Release v0.1.1`](https://github.com/focus000/VoxFlow/releases/tag/v0.1.1):
+
+- **macOS 15+ (`arm64` + `x86_64` Universal, `InputMethodKit` + CoreML ANE)**:
+  - Direct installers: [`VoxFlow-v0.1.1-macos-universal.pkg`](https://github.com/focus000/VoxFlow/releases/download/v0.1.1/VoxFlow-v0.1.1-macos-universal.pkg) | [`VoxFlow-v0.1.1-macos-universal.dmg`](https://github.com/focus000/VoxFlow/releases/download/v0.1.1/VoxFlow-v0.1.1-macos-universal.dmg)
+  - One-line installer (downloads and SHA-256-verifies the universal `.pkg`, installs `/Library/Input Methods/VoxFlow.app`, and registers + enables **VoxFlow** in macOS Input Sources automatically):
+    ```bash
+    curl -fsSL https://raw.githubusercontent.com/focus000/VoxFlow/v0.1.1/platforms/macos/install-macos.sh | bash
+    ```
+  - Select **VoxFlow** from the menu bar Input Sources icon and allow **Microphone** access on first `Fn` trigger press.
+- **iOS 18+ (`arm64`, `A15..A19`, Keyboard Extension + CoreML ANE + Dynamic Island)**:
+  - Direct `.ipa` for **SideStore / AltStore / Feather / Sideloadly** (no Mac or Xcode needed): [`VoxFlow-v0.1.1-ios-arm64.ipa`](https://github.com/focus000/VoxFlow/releases/download/v0.1.1/VoxFlow-v0.1.1-ios-arm64.ipa)
+  - Keep App Extensions enabled during sideloading, then follow [`docs/INSTALL_IOS.md`](docs/INSTALL_IOS.md) to toggle **Allow Full Access** (`ipc.shm` `mmap` sandbox requirement with `0` network calls) and arm the Dynamic Island session.
+- **Linux (`x86_64`, Ubuntu / Debian `.deb` & Standalone Tarball, `Fcitx5` & `IBus`)**:
+  - Direct packages: [`voxflow_0.1.1_amd64.deb`](https://github.com/focus000/VoxFlow/releases/download/v0.1.1/voxflow_0.1.1_amd64.deb) | [`voxflow-v0.1.1-linux-x86_64.tar.gz`](https://github.com/focus000/VoxFlow/releases/download/v0.1.1/voxflow-v0.1.1-linux-x86_64.tar.gz)
+  - Debian / Ubuntu `.deb` install:
+    ```bash
+    curl -fsSLo /tmp/voxflow_0.1.1_amd64.deb https://github.com/focus000/VoxFlow/releases/download/v0.1.1/voxflow_0.1.1_amd64.deb && sudo apt-get install -y /tmp/voxflow_0.1.1_amd64.deb
+    ```
+  - User-prefix zero-root install (fetches quantized `ncnn` speech models automatically):
+    ```bash
+    curl -fsSL https://github.com/focus000/VoxFlow/releases/download/v0.1.1/voxflow-v0.1.1-linux-x86_64.tar.gz | tar -xz -C /tmp && /tmp/voxflow-v0.1.1-linux-x86_64/install-linux.sh --user
+    ```
 - **Windows 10 / 11 (`x86_64`, `TSF` IME + Win32 Daemon)**:
-  ```powershell
-  powershell -NoProfile -ExecutionPolicy Bypass -Command "$z=\"$env:TEMP\vf.zip\"; $d=\"$env:TEMP\vf\"; curl.exe -fsSLo $z https://github.com/focus000/VoxFlow/releases/download/v0.1.0/voxflow-v0.1.0-windows-x86_64.zip; Expand-Archive -Force $z $d; & \"$d\voxflow-v0.1.0-windows-x86_64\install-windows.ps1\""
-  ```
-- **macOS 15+ (`arm64` + `x86_64`, `InputMethodKit` + CoreML ANE)**:
-  1. Clear Gatekeeper quarantine on unsigned builds and install the bundle: `xattr -cr VoxFlow.app && cp -R VoxFlow.app ~/Library/Input\ Methods/` (or build locally with `./platforms/macos/build-macos.sh --install`).
-  2. Enable **VoxFlow** in **System Settings -> Keyboard -> Text Input -> Input Sources -> Edit -> +** and allow **Microphone** access on first trigger press.
-- **iOS 18+ (`A15..A19`, Keyboard Extension + CoreML ANE + Dynamic Island)**: Follow [`docs/INSTALL_IOS.md`](docs/INSTALL_IOS.md) for single-setting `VOXFLOW_APP_GROUP` signing, **Allow Full Access** (`ipc.shm` `mmap` sandbox access with `0` network requests), and first-tap Dynamic Island arming.
+  - Direct archive: [`voxflow-v0.1.1-windows-x86_64.zip`](https://github.com/focus000/VoxFlow/releases/download/v0.1.1/voxflow-v0.1.1-windows-x86_64.zip)
+  - One-line PowerShell installer:
+    ```powershell
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "$z=\"$env:TEMP\vf.zip\"; $d=\"$env:TEMP\vf\"; curl.exe -fsSLo $z https://github.com/focus000/VoxFlow/releases/download/v0.1.1/voxflow-v0.1.1-windows-x86_64.zip; Expand-Archive -Force $z $d; & \"$d\voxflow-v0.1.1-windows-x86_64\install-windows.ps1\""
+    ```
 
 ## Hardware Acceleration Matrix
 
@@ -43,7 +59,7 @@ VoxFlow probes host silicon silently at startup in `0.072 ms` (`voxflow-hw`) and
 
 VoxFlow measurements come from `./scripts/bench-vm.sh` on a 4-core Intel Xeon Platinum 8581C AVX-512 VM (`N = 9` warm interleaved audio runs, `N = 625` `VF-EVAL-25` runs). Full per-stage breakdowns, SHA-256 digests, and all 7 `benchmark-checklist` gates live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
-| Capability / Metric | VoxFlow (`v0.1.0`, Measured) | Voxt 2.2 / 2.2.1-beta | Typeless (Commercial Cloud) |
+| Capability / Metric | VoxFlow (`v0.1.1`, Measured) | Voxt 2.2 / 2.2.1-beta | Typeless (Commercial Cloud) |
 | :--- | :--- | :--- | :--- |
 | **Execution & Network Requirement** | 100% local offline (`0` outbound packets) | Hybrid (local MLX/CUDA ASR; zero built-in LLM since Voxt 2.1) | 100% cloud WebSocket streaming (no offline mode) |
 | **Subscription Cost** | Free & open-source (`MIT OR Apache-2.0`) | Free open-source app + paid LLM API keys or manual Ollama server | \$144/yr (\$30/mo monthly Pro; \$200/mo Ultra) |
@@ -75,7 +91,7 @@ voxflow/
 ├── platforms/
 │   ├── linux/              # voxflow-linux-daemon (GTK/Wayland layer-shell/X11 HUD), fcitx5-voxflow, ibus-voxflow
 │   ├── windows/            # voxflow-tsf-ime (<400KB TSF COM DLL), voxflow-win-app (Win32 Acrylic/WASAPI/UIA)
-│   ├── macos/              # Swift 6.3 InputMethodKit bundle, CoreMLANEBridge (BC1S + MLState), NSPanel HUD
+│   ├── macos/              # Swift 6 InputMethodKit bundle, CoreMLANEBridge (BC1S + MLState), .pkg & .dmg
 │   └── ios/                # UIInputViewController (<24MB), 256KB POSIX mmap SeqLock, Containing App, Live Activity
 ├── ui/
 │   ├── tokens/             # Cross-platform design tokens compiler (CSS, GTK, Apple, Win32)
@@ -139,18 +155,19 @@ powershell -ExecutionPolicy Bypass -File .\platforms\windows\dist\install-window
 
 ### 5. macOS 15+ (`InputMethodKit` + CoreML Apple Neural Engine)
 
-Verifies all 7 CoreML ANE graph transformations (`BC1S` `1x1 Conv2d`, per-head split `einsum`, `M2 Pro` `x * x` rewrite, static buckets, `MLState`, `PLD K=8`, `A16` `#828` guard), then builds and installs the universal (`arm64 + x86_64`) `VoxFlow.app` Input Method bundle into `~/Library/Input Methods/VoxFlow.app`:
+Verifies all 7 CoreML ANE graph transformations (`BC1S` `1x1 Conv2d`, per-head split `einsum`, `M2 Pro` `x * x` rewrite, static buckets, `MLState`, `PLD K=8`, `A16` `#828` guard), then builds the universal (`arm64 + x86_64`) `VoxFlow.app` Input Method bundle, `.pkg`, and `.dmg`:
 
 ```bash
 python3 scripts/export_coreml_ane.py --self-test
 
-# On macOS 15+ with Xcode 16.3+ (Swift 6.3):
+# On macOS 15+ with Xcode 16+ (Swift 6.0+):
 ./platforms/macos/build-macos.sh --install
+./platforms/macos/package-macos.sh --version v0.1.1
 ```
 
 ### 6. iOS 18+ (`UIInputViewController` Keyboard Extension + Containing App + Dynamic Island)
 
-Runs the multi-threaded C11 POSIX `mmap` `SeqLock` + `VoxFlowFFI` verification suite (`50,000` concurrent 120Hz waveform + multilingual UTF-8 updates, `< 24 MB` dirty-RAM check, and Swift 6.3 static quality audit), and on macOS builds `libvoxflow_ffi.a` (`aarch64-apple-ios`) plus the Xcode project (`VoxFlowApp`, `VoxFlowKeyboardExtension`, `VoxFlowLiveActivityWidget`):
+Runs the multi-threaded C11 POSIX `mmap` `SeqLock` + `VoxFlowFFI` verification suite (`50,000` concurrent 120Hz waveform + multilingual UTF-8 updates, `< 24 MB` dirty-RAM check, and Swift 6 static quality audit), and on macOS builds `libvoxflow_ffi.a` (`aarch64-apple-ios`) plus the Xcode project (`VoxFlowApp`, `VoxFlowKeyboardExtension`, `VoxFlowLiveActivityWidget`):
 
 ```bash
 ./platforms/ios/build-ios.sh

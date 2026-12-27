@@ -5,6 +5,7 @@ import SwiftUI
 
 /// Observable render store driving the 120Hz ProMotion SwiftUI capsule view.
 @Observable
+@MainActor
 public final class VoxCapsuleRenderStore {
     public var snapshot: HudCapsuleSnapshot = .idle
     public var isTuckedInHardwareNotch: Bool = false

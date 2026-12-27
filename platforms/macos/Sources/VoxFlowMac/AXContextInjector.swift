@@ -1,16 +1,17 @@
 import AppKit
-import ApplicationServices
-import Carbon.HIToolbox
+@preconcurrency import ApplicationServices
+@preconcurrency import Carbon.HIToolbox
 import Foundation
 import RustCoreBridge
 import os
 
 /// Snapshot of a single `NSPasteboardItem` saved prior to a guarded fallback paste transaction.
-private struct SavedPasteboardItem {
+private struct SavedPasteboardItem: Sendable {
     let payloadsByType: [(NSPasteboard.PasteboardType, Data)]
 }
 
 /// `AXUIElement` active-editor context reader, secure-field detector, and `changeCount`-guarded `500 ms`-mutex fallback injector.
+@MainActor
 public final class AXContextInjector {
     public static let pasteMutexDurationSeconds: TimeInterval = 0.500
     public static let clipboardRestoreDelaySeconds: TimeInterval = 0.180
@@ -33,12 +34,12 @@ public final class AXContextInjector {
     }
 
     /// Checks Carbon `IsSecureEventInputEnabled()` (`break-ui` #11) to detect active password / `sudo` fields system-wide.
-    public static func isSystemSecureInputActive() -> Bool {
+    nonisolated public static func isSystemSecureInputActive() -> Bool {
         IsSecureEventInputEnabled()
     }
 
     /// Classifies an application bundle identifier, window title, and optional selected text into `VoxContextProfileTag`.
-    public static func classifyProfile(
+    nonisolated public static func classifyProfile(
         bundleID: String,
         windowTitle: String,
         selectedText: String?
@@ -256,11 +257,13 @@ public final class AXContextInjector {
         }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.clipboardRestoreDelaySeconds) { [weak self] in
-            self?.restorePasteboardIfUnchanged(
-                pasteboard,
-                expectedChangeCount: ourChangeCount,
-                snapshot: snapshot
-            )
+            MainActor.assumeIsolated {
+                self?.restorePasteboardIfUnchanged(
+                    NSPasteboard.general,
+                    expectedChangeCount: ourChangeCount,
+                    snapshot: snapshot
+                )
+            }
         }
         return true
     }
@@ -364,7 +367,7 @@ public final class AXContextInjector {
         return .auto
     }
 
-    private static func inferProgrammingLanguage(fromWindowTitle lowerTitle: String) -> String? {
+    nonisolated private static func inferProgrammingLanguage(fromWindowTitle lowerTitle: String) -> String? {
         let mappings: [(String, String)] = [
             (".swift", "swift"),
             (".rs", "rust"),

@@ -1,13 +1,13 @@
 import AppKit
-import Carbon.HIToolbox
+@preconcurrency import Carbon.HIToolbox
 import Foundation
-import InputMethodKit
+@preconcurrency import InputMethodKit
 import RustCoreBridge
 import os
 
-/// Native macOS `InputMethodKit` controller (`~/Library/Input Methods/VoxFlow.app`) supporting inline ghost `MarkedText`, `0 ms` zero-clipboard `insertText`, Two-Stage `⌘Z` Undo, and 15-second implicit lexicon learning.
+/// Native macOS `InputMethodKit` controller (`/Library/Input Methods/VoxFlow.app`) supporting inline ghost `MarkedText`, `0 ms` zero-clipboard `insertText`, Two-Stage `⌘Z` Undo, and 15-second implicit lexicon learning.
 @objc(VoxFlowIMKController)
-public final class VoxFlowIMKController: IMKInputController {
+public final class VoxFlowIMKController: IMKInputController, @unchecked Sendable {
     private let logger = Logger(subsystem: "com.voxflow.inputmethod.macos", category: "IMKController")
 
     private var hasActivePreedit: Bool = false
@@ -28,13 +28,17 @@ public final class VoxFlowIMKController: IMKInputController {
 
     public override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
-        VoxFlowCoordinator.shared.registerActiveIMKController(self)
+        MainActor.assumeIsolated {
+            VoxFlowCoordinator.shared.registerActiveIMKController(self)
+        }
     }
 
     public override func deactivateServer(_ sender: Any!) {
-        _ = clearInlinePreedit()
-        stopPostCommitWatcher()
-        VoxFlowCoordinator.shared.unregisterActiveIMKController(self)
+        MainActor.assumeIsolated {
+            _ = clearInlinePreedit()
+            stopPostCommitWatcher()
+            VoxFlowCoordinator.shared.unregisterActiveIMKController(self)
+        }
         super.deactivateServer(sender)
     }
 
@@ -45,6 +49,13 @@ public final class VoxFlowIMKController: IMKInputController {
 
     public override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
         guard let event else { return false }
+        return MainActor.assumeIsolated {
+            handleMainActor(event)
+        }
+    }
+
+    @MainActor
+    private func handleMainActor(_ event: NSEvent) -> Bool {
         VoxFlowCoordinator.shared.registerActiveIMKController(self)
 
         if event.type == .flagsChanged {
@@ -80,6 +91,7 @@ public final class VoxFlowIMKController: IMKInputController {
     }
 
     /// Streams intermediate ASR ghost tokens inline at the editor caret with a `1px` dotted translucent underline (`opacity: 0.72`).
+    @MainActor
     public func setInlinePreedit(_ preeditText: String) -> Bool {
         guard let textClient = activeTextClient() else { return false }
         if preeditText.isEmpty {
@@ -106,6 +118,7 @@ public final class VoxFlowIMKController: IMKInputController {
     }
 
     /// Clears any active inline IME composition buffer (`INVARIANT ZeroOrphanPreedit`).
+    @MainActor
     public func clearInlinePreedit() -> Bool {
         guard let textClient = activeTextClient() else {
             hasActivePreedit = false
@@ -123,6 +136,7 @@ public final class VoxFlowIMKController: IMKInputController {
     }
 
     /// Atomically commits polished UTF-8 text in `0 ms` without touching `NSPasteboard` (`INVARIANT ClipboardIntegrity`).
+    @MainActor
     public func commitInlineText(_ committedText: String, replaceSelection: Bool) -> Bool {
         guard let textClient = activeTextClient() else { return false }
         let isSecure = AXContextInjector.isSystemSecureInputActive()
@@ -153,6 +167,7 @@ public final class VoxFlowIMKController: IMKInputController {
     }
 
     /// Executes Two-Stage `⌘Z` Undo (`<= 4 s`): replaces `oldText` (`polished` or `raw`) with `newText` (`raw` or `""`) in place.
+    @MainActor
     public func replaceLastCommittedSpan(oldText: String, newText: String) -> Bool {
         guard let textClient = activeTextClient() else { return false }
         let oldUTF16Len = (oldText as NSString).length
@@ -199,6 +214,7 @@ public final class VoxFlowIMKController: IMKInputController {
     }
 
     /// Builds a complete `EditorContextSnapshot` from `IMKTextInput` (`bundleIdentifier`, `selectedRange`, `attributedSubstring`, `firstRect`, and `IsSecureEventInputEnabled`).
+    @MainActor
     public func captureEditorContext() -> EditorContextSnapshot {
         let secureField = AXContextInjector.isSystemSecureInputActive()
         guard let textClient = activeTextClient() else {
@@ -272,6 +288,7 @@ public final class VoxFlowIMKController: IMKInputController {
         )
     }
 
+    @MainActor
     private func startPostCommitWatcher(committedRange: NSRange, initialText: String) {
         stopPostCommitWatcher()
         lastObservedSurroundingText = initialText
@@ -292,6 +309,7 @@ public final class VoxFlowIMKController: IMKInputController {
         self.postCommitWatchTimer = timer
     }
 
+    @MainActor
     private func pollPostCommitSurroundingDiff(
         committedOrigin: Int,
         initialLength: Int,
@@ -329,11 +347,13 @@ public final class VoxFlowIMKController: IMKInputController {
         VoxFlowCoordinator.shared.observePostCommitSurroundingEdit(currentText, at: now)
     }
 
+    @MainActor
     public func stopPostCommitWatcher() {
         postCommitWatchTimer?.cancel()
         postCommitWatchTimer = nil
     }
 
+    @MainActor
     private func activeTextClient() -> (any IMKTextInput)? {
         guard let rawClient = client() else { return nil }
         return rawClient as? (any IMKTextInput)

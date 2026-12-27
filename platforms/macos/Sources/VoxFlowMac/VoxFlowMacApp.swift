@@ -4,6 +4,7 @@ import RustCoreBridge
 import SwiftUI
 
 /// AppKit delegate registering `IMKServer` on launch and keeping `VoxFlow.app` Dock-free (`LSUIElement = true`).
+@MainActor
 public final class VoxFlowAppDelegate: NSObject, NSApplicationDelegate {
     private var imkServer: IMKServer?
 

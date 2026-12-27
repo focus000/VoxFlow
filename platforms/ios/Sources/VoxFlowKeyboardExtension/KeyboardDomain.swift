@@ -2,14 +2,14 @@ import Foundation
 import VoxFlowSharedIPC
 
 /// Fixed geometry contract guaranteeing `0.0pt` vertical key-grid shift across all voice states.
-public nonisolated struct KeyboardGeometry: Sendable, Equatable {
+public struct KeyboardGeometry: Sendable, Equatable {
     public let containerWidthPt: Double
     public let voiceBarHeightPt: Double
     public let keyGridOriginYPt: Double
     public let keyGridHeightPt: Double
     public let layoutDensity: LayoutDensity
 
-    public nonisolated enum LayoutDensity: Sendable, Equatable {
+    public enum LayoutDensity: Sendable, Equatable {
         case standard
         case compact320
     }
@@ -29,13 +29,13 @@ public nonisolated struct KeyboardGeometry: Sendable, Equatable {
 }
 
 /// Active keyboard alpha/symbol plane and bilingual input mode.
-public nonisolated enum KeyboardPlane: Sendable, Equatable {
+public enum KeyboardPlane: Sendable, Equatable {
     case englishQWERTY(shift: ShiftMode)
     case chinesePinyin
     case numbersAndPunctuation
     case codeAndSymbols
 
-    public nonisolated enum ShiftMode: Sendable, Equatable {
+    public enum ShiftMode: Sendable, Equatable {
         case lower
         case upperOnce
         case capsLocked
@@ -43,7 +43,7 @@ public nonisolated enum KeyboardPlane: Sendable, Equatable {
 }
 
 /// Exhaustive Voice Bar interaction state machine (`principle-model-the-domain`, zero scattered booleans).
-public nonisolated enum VoiceBarInteractionState: Sendable, Equatable {
+public enum VoiceBarInteractionState: Sendable, Equatable {
     case idle
     case pressingHysteresis(
         startedAt: Millis,
@@ -65,7 +65,7 @@ public nonisolated enum VoiceBarInteractionState: Sendable, Equatable {
 }
 
 /// Pure input events driving `VoiceBarReducer`.
-public nonisolated enum VoiceBarEvent: Sendable, Equatable {
+public enum VoiceBarEvent: Sendable, Equatable {
     case pillTouchDown(now: Millis, isAppWarm: Bool)
     case pillDragVertical(deltaUpPt: Double)
     case pillTouchUp(now: Millis)
@@ -86,7 +86,7 @@ public nonisolated enum VoiceBarEvent: Sendable, Equatable {
 }
 
 /// Side effects emitted by `VoiceBarReducer` for the `UIInputViewController` shell to execute.
-public nonisolated enum VoiceBarEffect: Sendable, Equatable {
+public enum VoiceBarEffect: Sendable, Equatable {
     case fireTouchDownHaptic
     case fireSelectionSnapHaptic
     case armColdContainingApp
@@ -96,7 +96,7 @@ public nonisolated enum VoiceBarEffect: Sendable, Equatable {
 }
 
 /// Pure deterministic state reducer for the `44pt` Voice Bar (`220ms` hysteresis + `28pt` rubber-band swipe lock).
-public nonisolated enum VoiceBarReducer {
+public enum VoiceBarReducer {
     public static let pttHysteresisMs: UInt64 = 220
     public static let undoWindowDurationMs: UInt64 = 4_000
     public static let noticeDurationMs: UInt64 = 4_000
@@ -328,7 +328,7 @@ public nonisolated enum VoiceBarReducer {
 }
 
 /// Critically-damped / under-damped 120Hz 9-bar spring integrator (`stiffness: 380, damping: 28`).
-public nonisolated struct WaveformSpringAnimator: Sendable {
+public struct WaveformSpringAnimator: Sendable {
     public private(set) var positions: NineBarVector = .idleFloor
     private var velocities: NineBarVector = .zero
 
@@ -371,7 +371,7 @@ public nonisolated struct WaveformSpringAnimator: Sendable {
 }
 
 /// Zero-heap static bilingual QWERTY + Pinyin syllable composer (`< 12 KB` clean `__TEXT` pages).
-public nonisolated struct BilingualInputComposer: Sendable, Equatable {
+public struct BilingualInputComposer: Sendable, Equatable {
     public private(set) var plane: KeyboardPlane = .englishQWERTY(shift: .upperOnce)
     public private(set) var pinyinBuffer: String = ""
 
@@ -522,7 +522,7 @@ public nonisolated struct BilingualInputComposer: Sendable, Equatable {
 }
 
 /// 15-second post-commit `documentContextBeforeInput` diff watcher for implicit `UserLexicon` learning.
-public nonisolated struct SurroundingEditWatcher: Sendable, Equatable {
+public struct SurroundingEditWatcher: Sendable, Equatable {
     public static let watchDurationMs: UInt64 = 15_000
 
     private struct ArmedWatch: Sendable, Equatable {

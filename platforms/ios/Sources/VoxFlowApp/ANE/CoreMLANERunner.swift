@@ -13,7 +13,7 @@ import CoreVideo
 #endif
 
 /// Static sequence buckets preventing CoreML `aned` dynamic-shape rejection (`04-hardware-ncnn-ane-architecture.md` §3.1 #4).
-public nonisolated enum ANEStaticShapeBucket: Sendable, Equatable {
+public enum ANEStaticShapeBucket: Sendable, Equatable {
     public enum StreamingAudio: Int, Sendable, CaseIterable {
         case chunk160ms = 2560
         case chunk320ms = 5120
@@ -46,7 +46,7 @@ public nonisolated enum ANEStaticShapeBucket: Sendable, Equatable {
 }
 
 /// 4D `BC1S` `(Batch=1, Channels=C, Height=1, Sequence=S)` descriptor with 64-byte / 32-FP16 row alignment.
-public nonisolated struct BC1STensorLayout: Sendable, Equatable {
+public struct BC1STensorLayout: Sendable, Equatable {
     public static let cacheLineBytes = 64
     public static let fp16AlignmentElements = 32
 
@@ -73,7 +73,7 @@ public nonisolated struct BC1STensorLayout: Sendable, Equatable {
 }
 
 /// Input-Transcript Prompt-Lookup Speculative Decoding (`PLD K=8`) drafter (`< 0.01 ms` 3-gram index).
-public nonisolated struct PromptLookupSpeculativeDrafter: Sendable {
+public struct PromptLookupSpeculativeDrafter: Sendable {
     public static let draftWindowK = 8
 
     private var trigramNextIndex: [UInt64: Int] = [:]
@@ -189,7 +189,7 @@ final class ANEPingPongSurfacePool: @unchecked Sendable {
 #endif
 
 /// Dedicated Apple Neural Engine inference runner and `VfNeuralBackendVTable` / `VfClientCallbacks` bridge.
-public nonisolated final class CoreMLANERunner: @unchecked Sendable {
+public final class CoreMLANERunner: @unchecked Sendable {
     public let hardwareProfile: IOSHardwareProfile
     public let sharedRing: VoxFlowSharedRing
 
@@ -232,7 +232,6 @@ public nonisolated final class CoreMLANERunner: @unchecked Sendable {
     }
 
     /// Offloads CoreML `.mlmodelc` ANE compilation and `IOSurface` pool setup off `@MainActor` (`write-swift` §3).
-    @concurrent
     public func prewarmModels() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             aneSerialQueue.async { [self] in
@@ -443,7 +442,7 @@ public nonisolated final class CoreMLANERunner: @unchecked Sendable {
 }
 
 /// Safe Swift 6.3 wrapper owning a `VfSessionHandle` (`include/voxflow.h`) wired to `CoreMLANERunner` and `VoxFlowSharedRing`.
-public nonisolated final class VoxFlowFFISessionBridge: @unchecked Sendable {
+public final class VoxFlowFFISessionBridge: @unchecked Sendable {
     private var handle: OpaquePointer?
     private let runner: CoreMLANERunner
     private let logger = Logger(subsystem: "com.voxflow.ios.app", category: "FFIBridge")
@@ -588,7 +587,7 @@ public nonisolated final class VoxFlowFFISessionBridge: @unchecked Sendable {
 
     @discardableResult
     public func syncHotwordsJSON(_ json: String) -> Int32 {
-        guard let handle else { return VF_ERR_NULL_POINTER }
+        guard let handle else { return VF_ERR_INVALID_VALUE.rawValue }
         let utf8 = Array(json.utf8)
         return utf8.withUnsafeBufferPointer { buf -> Int32 in
             guard let base = buf.baseAddress else {

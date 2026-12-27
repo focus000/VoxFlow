@@ -4,7 +4,7 @@ import VoxFlowSharedIPC
 import os
 
 #if canImport(ActivityKit)
-import ActivityKit
+@preconcurrency import ActivityKit
 #endif
 
 #if canImport(UIKit)
@@ -23,7 +23,7 @@ public enum CompanionEngineState: Sendable, Equatable {
 }
 
 /// Persistent `UserLexicon` entry learned from 15-second post-commit user edits.
-public nonisolated struct UserLexiconItem: Codable, Hashable, Sendable, Identifiable {
+public struct UserLexiconItem: Codable, Hashable, Sendable, Identifiable {
     public let id: UUID
     public let spokenForm: String
     public let preferredForm: String
@@ -51,7 +51,7 @@ public nonisolated struct UserLexiconItem: Codable, Hashable, Sendable, Identifi
 }
 
 /// Rust `LexiconEntry` FFI wire payload passed to `vf_session_set_hotwords_json`.
-public nonisolated struct FFILexiconEntryPayload: Codable, Equatable, Sendable {
+public struct FFILexiconEntryPayload: Codable, Equatable, Sendable {
     public let canonical: String
     public let aliases: [String]
     public let phoneticKeys: [String]
