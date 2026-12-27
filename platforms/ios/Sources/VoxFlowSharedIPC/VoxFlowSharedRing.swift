@@ -848,6 +848,13 @@ public enum AppleDesignTokens {
         public let g: Double
         public let b: Double
         public let a: Double
+
+        public init(r: Double, g: Double, b: Double, a: Double) {
+            self.r = r
+            self.g = g
+            self.b = b
+            self.a = a
+        }
     }
 
     public static let lightSurfaceHud = RGBA(r: 0.9742, g: 0.9714, b: 0.9658, a: 0.78)

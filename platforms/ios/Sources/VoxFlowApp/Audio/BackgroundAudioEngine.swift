@@ -6,6 +6,12 @@ import os
 import AVFAudio
 #endif
 
+#if canImport(AVFAudio) && os(iOS) && compiler(<6.2)
+private extension AVAudioSession.CategoryOptions {
+    static var allowBluetoothHFP: AVAudioSession.CategoryOptions { .allowBluetooth }
+}
+#endif
+
 /// Audio input route classification mirrored into `ipc.shm` telemetry.
 public enum AudioInputRouteKind: UInt32, Sendable {
     case builtInMic = 0

@@ -63,9 +63,9 @@ public actor InExtensionMicroTagger {
         guard FileManager.default.fileExists(atPath: modelURL.path(percentEncoded: false)) else {
             return
         }
-        /* CoreML memory-maps .mlmodelc weights as clean read-only pages; .neuralEngine keeps dirty heap < 5 MB. */
+        /* CoreML memory-maps .mlmodelc weights as clean read-only pages; .cpuAndNeuralEngine keeps dirty heap < 5 MB. */
         let config = MLModelConfiguration()
-        config.computeUnits = .neuralEngine
+        config.computeUnits = .cpuAndNeuralEngine
         do {
             let model = try MLModel(contentsOf: modelURL, configuration: config)
             let postLoadDirty = Self.currentDirtyFootprintBytes()
