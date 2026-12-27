@@ -157,6 +157,10 @@ def audit_comments_and_prose(path: pathlib.Path, text: str, comments: list[tuple
 
 
 def audit_plists(errors: list[str]) -> None:
+    project_yml = (IOS_ROOT / "project.yml").read_text(encoding="utf-8")
+    if "VOXFLOW_APP_GROUP: group.com.voxflow.shared" not in project_yml:
+        errors.append("project.yml missing VOXFLOW_APP_GROUP: group.com.voxflow.shared")
+
     app_plist = plistlib.loads((IOS_ROOT / "Config/VoxFlowApp-Info.plist").read_bytes())
     if app_plist.get("UIBackgroundModes") != ["audio"]:
         errors.append("VoxFlowApp-Info.plist missing UIBackgroundModes=['audio']")
@@ -170,14 +174,24 @@ def audit_plists(errors: list[str]) -> None:
     if attrs.get("PrimaryLanguage") != "mul":
         errors.append("VoxFlowKeyboardExtension-Info.plist missing PrimaryLanguage='mul'")
 
+    for plist_name in (
+        "VoxFlowApp-Info.plist",
+        "VoxFlowKeyboardExtension-Info.plist",
+        "VoxFlowLiveActivityWidget-Info.plist",
+    ):
+        pl = plistlib.loads((IOS_ROOT / "Config" / plist_name).read_bytes())
+        if pl.get("VoxFlowAppGroup") not in ("$(VOXFLOW_APP_GROUP)", "group.com.voxflow.shared"):
+            errors.append(f"{plist_name} missing VoxFlowAppGroup=$(VOXFLOW_APP_GROUP)")
+
     for ent_name in (
         "VoxFlowApp.entitlements",
         "VoxFlowKeyboardExtension.entitlements",
         "VoxFlowLiveActivityWidget.entitlements",
     ):
         ent = plistlib.loads((IOS_ROOT / "Config" / ent_name).read_bytes())
-        if ent.get("com.apple.security.application-groups") != ["group.com.voxflow.shared"]:
-            errors.append(f"{ent_name} missing group.com.voxflow.shared")
+        groups = ent.get("com.apple.security.application-groups")
+        if groups not in (["$(VOXFLOW_APP_GROUP)"], ["group.com.voxflow.shared"]):
+            errors.append(f"{ent_name} missing $(VOXFLOW_APP_GROUP) or group.com.voxflow.shared")
 
 
 def audit_domain_invariants(errors: list[str]) -> None:

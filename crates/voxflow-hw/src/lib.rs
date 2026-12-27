@@ -452,56 +452,103 @@ pub fn auto_profile() -> VoxResult<(HardwareCapabilities, RuntimeProfile)> {
 fn is_valid_models_dir(candidate: &Path) -> bool {
     candidate.is_dir()
         && (candidate.join("silero-vad/silero.ncnn.param").is_file()
-            || candidate.join("MANIFEST.json").is_file()
-            || candidate.join("sense-voice-int8/model.ncnn.param").is_file())
+            || candidate.join("sense-voice-int8/model.ncnn.param").is_file()
+            || candidate
+                .join("streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.param")
+                .is_file())
 }
 
-/// Pure testable model-directory resolver following the zero-config search hierarchy:
-/// `VOXFLOW_MODELS_DIR` -> `./models` -> `<exe_dir>/../share/voxflow/models` -> `~/.local/share/voxflow/models`.
-pub fn discover_models_dir_with_inputs(
-    env_models_dir: Option<&Path>,
-    current_dir: Option<&Path>,
-    current_exe: Option<&Path>,
-    home_dir: Option<&Path>,
-) -> VoxResult<PathBuf> {
+fn non_empty_env_path(key: &str) -> Option<PathBuf> {
+    env::var_os(key).and_then(|val| {
+        if val.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(val))
+        }
+    })
+}
+
+/// Environment and filesystem roots inspected by zero-config model bundle discovery.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ModelDiscoveryInputs<'a> {
+    pub env_models_dir: Option<&'a Path>,
+    pub current_dir: Option<&'a Path>,
+    pub current_exe: Option<&'a Path>,
+    pub local_app_data: Option<&'a Path>,
+    pub xdg_data_home: Option<&'a Path>,
+    pub home_dir: Option<&'a Path>,
+}
+
+/// Resolves the zero-config model bundle directory across standalone archives, Linux XDG, Windows `LOCALAPPDATA`, and macOS Application Support.
+pub fn discover_models_dir_from(inputs: ModelDiscoveryInputs<'_>) -> VoxResult<PathBuf> {
     let mut searched = Vec::new();
 
-    if let Some(env_dir) = env_models_dir {
+    if let Some(env_dir) = inputs.env_models_dir {
         if !env_dir.as_os_str().is_empty() {
-            if env_dir.is_dir() {
+            if is_valid_models_dir(env_dir) {
                 return Ok(env_dir.to_path_buf());
             }
             searched.push(env_dir.to_path_buf());
         }
     }
 
-    if let Some(cwd) = current_dir {
-        let cwd_models = cwd.join("models");
-        if is_valid_models_dir(&cwd_models) {
-            return Ok(cwd_models);
+    let mut candidates = Vec::with_capacity(10);
+
+    if let Some(cwd) = inputs.current_dir {
+        if !cwd.as_os_str().is_empty() {
+            candidates.push(cwd.join("models"));
         }
-        searched.push(cwd_models);
     }
 
-    if let Some(exe) = current_exe {
+    if let Some(exe) = inputs.current_exe {
         if let Some(exe_dir) = exe.parent() {
-            let share_models = exe_dir.join("../share/voxflow/models");
-            if is_valid_models_dir(&share_models) {
-                return Ok(share_models);
+            if !exe_dir.as_os_str().is_empty() {
+                candidates.push(exe_dir.join("models"));
+                candidates.push(exe_dir.join("..").join("models"));
+                candidates.push(exe_dir.join("..").join("Resources").join("models"));
+                candidates.push(exe_dir.join("..").join("share").join("voxflow").join("models"));
             }
-            searched.push(share_models);
         }
     }
 
-    if let Some(home) = home_dir {
-        let user_share = home.join(".local/share/voxflow/models");
-        if is_valid_models_dir(&user_share) {
-            return Ok(user_share);
+    if let Some(local_app_data) = inputs.local_app_data {
+        if !local_app_data.as_os_str().is_empty() {
+            candidates.push(local_app_data.join("VoxFlow").join("models"));
         }
-        searched.push(user_share);
     }
 
-    if let Some(cwd) = current_dir {
+    if let Some(xdg_data) = inputs.xdg_data_home {
+        if !xdg_data.as_os_str().is_empty() {
+            candidates.push(xdg_data.join("voxflow").join("models"));
+        }
+    }
+
+    if let Some(home) = inputs.home_dir {
+        if !home.as_os_str().is_empty() {
+            candidates.push(home.join(".local").join("share").join("voxflow").join("models"));
+            candidates.push(
+                home.join("Library")
+                    .join("Application Support")
+                    .join("VoxFlow")
+                    .join("models"),
+            );
+            candidates.push(
+                home.join("AppData")
+                    .join("Local")
+                    .join("VoxFlow")
+                    .join("models"),
+            );
+        }
+    }
+
+    for candidate in candidates {
+        if is_valid_models_dir(&candidate) {
+            return Ok(candidate);
+        }
+        searched.push(candidate);
+    }
+
+    if let Some(cwd) = inputs.current_dir {
         let mut anc = cwd.parent();
         while let Some(dir) = anc {
             let candidate = dir.join("models");
@@ -519,21 +566,40 @@ pub fn discover_models_dir_with_inputs(
     })
 }
 
+/// Pure testable model-directory resolver accepting basic environment, working directory, executable, and home paths.
+pub fn discover_models_dir_with_inputs(
+    env_models_dir: Option<&Path>,
+    current_dir: Option<&Path>,
+    current_exe: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> VoxResult<PathBuf> {
+    discover_models_dir_from(ModelDiscoveryInputs {
+        env_models_dir,
+        current_dir,
+        current_exe,
+        local_app_data: None,
+        xdg_data_home: None,
+        home_dir,
+    })
+}
+
 /// Auto-discovers the local VoxFlow `models/` directory with zero user configuration.
 pub fn discover_models_dir() -> VoxResult<PathBuf> {
-    let env_dir = env::var_os(ENV_MODELS_DIR).map(PathBuf::from);
+    let env_dir = non_empty_env_path(ENV_MODELS_DIR);
     let cwd = env::current_dir().ok();
     let exe = env::current_exe().ok();
-    let home = env::var_os("HOME")
-        .or_else(|| env::var_os("USERPROFILE"))
-        .map(PathBuf::from);
+    let local_app_data = non_empty_env_path("LOCALAPPDATA");
+    let xdg_data_home = non_empty_env_path("XDG_DATA_HOME");
+    let home = non_empty_env_path("HOME").or_else(|| non_empty_env_path("USERPROFILE"));
 
-    discover_models_dir_with_inputs(
-        env_dir.as_deref(),
-        cwd.as_deref(),
-        exe.as_deref(),
-        home.as_deref(),
-    )
+    discover_models_dir_from(ModelDiscoveryInputs {
+        env_models_dir: env_dir.as_deref(),
+        current_dir: cwd.as_deref(),
+        current_exe: exe.as_deref(),
+        local_app_data: local_app_data.as_deref(),
+        xdg_data_home: xdg_data_home.as_deref(),
+        home_dir: home.as_deref(),
+    })
 }
 
 /// Resolved file paths for Stage-0 Silero VAD, Path-A Streaming Zipformer, and Path-B SenseVoice.
@@ -759,5 +825,88 @@ mod tests {
         assert!(bundles.zipformer_encoder_param.is_file());
         assert!(bundles.zipformer_encoder_bin.is_file());
         assert!(bundles.zipformer_tokens.is_file());
+    }
+
+    #[test]
+    fn discovers_standalone_exe_dir_windows_localappdata_linux_xdg_and_macos_app_support() {
+        use std::fs;
+        use std::process;
+
+        let sandbox = env::temp_dir().join(format!("vf-hw-discover-{}", process::id()));
+        let _ = fs::remove_dir_all(&sandbox);
+
+        let touch_valid_models = |models_dir: &Path| {
+            let vad_dir = models_dir.join("silero-vad");
+            fs::create_dir_all(&vad_dir).expect("create vad dir");
+            fs::write(vad_dir.join("silero.ncnn.param"), "7767517\n1 1\n").expect("write param");
+        };
+
+        let manifest_only_cwd = sandbox.join("fresh-git-clone");
+        fs::create_dir_all(manifest_only_cwd.join("models")).expect("create manifest-only models");
+        fs::write(manifest_only_cwd.join("models/MANIFEST.json"), "{}").expect("write manifest");
+
+        let standalone_dir = sandbox.join("unpacked-release");
+        let standalone_exe = standalone_dir.join("voxflow-windows.exe");
+        let standalone_models = standalone_dir.join("models");
+        touch_valid_models(&standalone_models);
+
+        let resolved_exe_models = discover_models_dir_from(ModelDiscoveryInputs {
+            env_models_dir: None,
+            current_dir: Some(&manifest_only_cwd),
+            current_exe: Some(&standalone_exe),
+            local_app_data: None,
+            xdg_data_home: None,
+            home_dir: None,
+        })
+        .expect("must skip manifest-only cwd and discover <exe_dir>/models");
+        assert_eq!(resolved_exe_models, standalone_models);
+
+        let win_local_app_data = sandbox.join("WinLocalAppData");
+        let win_models = win_local_app_data.join("VoxFlow").join("models");
+        touch_valid_models(&win_models);
+        let resolved_win = discover_models_dir_from(ModelDiscoveryInputs {
+            env_models_dir: None,
+            current_dir: Some(&manifest_only_cwd),
+            current_exe: Some(&sandbox.join("elsewhere/voxflow-windows.exe")),
+            local_app_data: Some(&win_local_app_data),
+            xdg_data_home: None,
+            home_dir: None,
+        })
+        .expect("must discover %LOCALAPPDATA%\\VoxFlow\\models");
+        assert_eq!(resolved_win, win_models);
+
+        let xdg_root = sandbox.join("xdg-data");
+        let xdg_models = xdg_root.join("voxflow").join("models");
+        touch_valid_models(&xdg_models);
+        let resolved_xdg = discover_models_dir_from(ModelDiscoveryInputs {
+            env_models_dir: None,
+            current_dir: None,
+            current_exe: None,
+            local_app_data: None,
+            xdg_data_home: Some(&xdg_root),
+            home_dir: None,
+        })
+        .expect("must discover $XDG_DATA_HOME/voxflow/models");
+        assert_eq!(resolved_xdg, xdg_models);
+
+        let mac_home = sandbox.join("mac-home");
+        let mac_models = mac_home
+            .join("Library")
+            .join("Application Support")
+            .join("VoxFlow")
+            .join("models");
+        touch_valid_models(&mac_models);
+        let resolved_mac = discover_models_dir_from(ModelDiscoveryInputs {
+            env_models_dir: None,
+            current_dir: None,
+            current_exe: None,
+            local_app_data: None,
+            xdg_data_home: None,
+            home_dir: Some(&mac_home),
+        })
+        .expect("must discover ~/Library/Application Support/VoxFlow/models");
+        assert_eq!(resolved_mac, mac_models);
+
+        let _ = fs::remove_dir_all(&sandbox);
     }
 }

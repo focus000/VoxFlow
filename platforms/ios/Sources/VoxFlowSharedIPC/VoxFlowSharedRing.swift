@@ -334,7 +334,26 @@ public nonisolated struct ShmFileMapping: ~Copyable {
 
 /// Ergonomic Swift 6.3 lock-free `SeqLock` ring wrapper over `group.com.voxflow.shared/ipc.shm` (`256 KB`).
 public nonisolated final class VoxFlowSharedRing: @unchecked Sendable {
-    public static let appGroupIdentifier = "group.com.voxflow.shared"
+    public static let defaultAppGroupIdentifier = "group.com.voxflow.shared"
+    public static let appGroupInfoPlistKey = "VoxFlowAppGroup"
+
+    /// Resolves the active App Group identifier from an `Info.plist` value. Defaults to `group.com.voxflow.shared` when unset or unexpanded.
+    public static func resolveAppGroupIdentifier(infoValue: String?) -> String {
+        guard let trimmed = infoValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              !trimmed.contains("$(")
+        else {
+            return defaultAppGroupIdentifier
+        }
+        return trimmed
+    }
+
+    public static var appGroupIdentifier: String {
+        resolveAppGroupIdentifier(
+            infoValue: Bundle.main.object(forInfoDictionaryKey: appGroupInfoPlistKey) as? String
+        )
+    }
+
     public static let shmFileName = "ipc.shm"
     public static let totalSlabBytes = Int(VF_IOS_SHM_TOTAL_BYTES)
     public static let maxExtensionDirtyRamBytes: UInt64 = 24 * 1024 * 1024

@@ -231,4 +231,12 @@ struct VoxFlowIOSArchitectureTests {
         #expect(decoded[1].canonical == "C++")
         #expect(decoded[1].aliases == ["西加加"])
     }
+
+    @Test
+    func `VoxFlowAppGroup Info plist override falls back cleanly when unset or unexpanded`() {
+        #expect(VoxFlowSharedRing.resolveAppGroupIdentifier(infoValue: nil) == "group.com.voxflow.shared")
+        #expect(VoxFlowSharedRing.resolveAppGroupIdentifier(infoValue: "   ") == "group.com.voxflow.shared")
+        #expect(VoxFlowSharedRing.resolveAppGroupIdentifier(infoValue: "$(VOXFLOW_APP_GROUP)") == "group.com.voxflow.shared")
+        #expect(VoxFlowSharedRing.resolveAppGroupIdentifier(infoValue: "group.com.alice.voxflow") == "group.com.alice.voxflow")
+    }
 }

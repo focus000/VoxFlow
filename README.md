@@ -12,6 +12,21 @@ VoxFlow is a 100% local, zero-configuration voice input method for Linux, Window
   - `220 ms` Push-to-Talk vs Toggle-to-Talk hysteresis, `<= 300 ms` double-tap (`28 pt` swipe-up on iOS) Hands-Free Lock, `< 1 ms` universal `Esc` cancel, `<= 4 s` Two-Stage Undo (`polished -> raw -> empty`), and `15 s` implicit post-commit user-edit dictionary learning (`UserLexicon`).
   - Verified across `180,000` adversarial transitions (`0` violations) for `NoFocusSteal`, `ZeroOrphanPreedit`, `ClipboardIntegrity`, `UniversalInterruptibility`, and `MicClosedWhenIdle`.
 
+## Install from Release
+
+- **Linux (`x86_64`, `Fcitx5` & `IBus`)**:
+  ```bash
+  curl -fsSL https://github.com/focus000/VoxFlow/releases/download/v0.1.0/voxflow-v0.1.0-linux-x86_64.tar.gz | tar -xz -C /tmp && /tmp/voxflow-v0.1.0-linux-x86_64/install-linux.sh --user
+  ```
+- **Windows 10 / 11 (`x86_64`, `TSF` IME + Win32 Daemon)**:
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -Command "$z=\"$env:TEMP\vf.zip\"; $d=\"$env:TEMP\vf\"; curl.exe -fsSLo $z https://github.com/focus000/VoxFlow/releases/download/v0.1.0/voxflow-v0.1.0-windows-x86_64.zip; Expand-Archive -Force $z $d; & \"$d\voxflow-v0.1.0-windows-x86_64\install-windows.ps1\""
+  ```
+- **macOS 15+ (`arm64` + `x86_64`, `InputMethodKit` + CoreML ANE)**:
+  1. Clear Gatekeeper quarantine on unsigned builds and install the bundle: `xattr -cr VoxFlow.app && cp -R VoxFlow.app ~/Library/Input\ Methods/` (or build locally with `./platforms/macos/build-macos.sh --install`).
+  2. Enable **VoxFlow** in **System Settings -> Keyboard -> Text Input -> Input Sources -> Edit -> +** and allow **Microphone** access on first trigger press.
+- **iOS 18+ (`A15..A19`, Keyboard Extension + CoreML ANE + Dynamic Island)**: Follow [`docs/INSTALL_IOS.md`](docs/INSTALL_IOS.md) for single-setting `VOXFLOW_APP_GROUP` signing, **Allow Full Access** (`ipc.shm` `mmap` sandbox access with `0` network requests), and first-tap Dynamic Island arming.
+
 ## Hardware Acceleration Matrix
 
 VoxFlow probes host silicon silently at startup in `0.072 ms` (`voxflow-hw`) and selects one of 7 hardware tiers (`S1`, `S2`, `A`, `B`, `C`, `D`, `E`) without prompting the user.
@@ -66,7 +81,9 @@ voxflow/
 │   ├── tokens/             # Cross-platform design tokens compiler (CSS, GTK, Apple, Win32)
 │   └── simulator/          # Self-contained 4-platform interactive Voice IME workbench (index.html)
 ├── eval/vf_eval_25.json    # 25-case bilingual Typeless/Voxt evaluation fixture
-├── docs/BENCHMARKS.md      # Full 7-gate benchmark report on 4-core Intel Xeon 8581C AVX-512
+├── docs/
+│   ├── BENCHMARKS.md       # Full 7-gate benchmark report on 4-core Intel Xeon 8581C AVX-512
+│   └── INSTALL_IOS.md      # iOS 18+ single-setting App Group signing, Allow Full Access, & Dynamic Island guide
 └── scripts/                # fetch-models.sh, bench-vm.sh, cross-build-windows.sh, export_coreml_ane.py
 ```
 
