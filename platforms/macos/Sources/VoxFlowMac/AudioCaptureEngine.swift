@@ -376,6 +376,7 @@ public final class AudioCaptureEngine {
         let timer = Self.makeCaptureWatchdogTimer(
             queue: processingQueue,
             frameTracker: frameTracker,
+            watchdogSeconds: Self.callbackWatchdogSeconds,
             engine: self
         )
         cleanup.setWatchdogTimer(timer)
@@ -385,17 +386,18 @@ public final class AudioCaptureEngine {
     nonisolated private static func makeCaptureWatchdogTimer(
         queue: DispatchQueue,
         frameTracker: AtomicTimestampBox,
+        watchdogSeconds: TimeInterval,
         engine: AudioCaptureEngine
     ) -> DispatchSourceTimer {
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(
-            deadline: .now() + callbackWatchdogSeconds,
+            deadline: .now() + watchdogSeconds,
             repeating: 0.4
         )
         timer.setEventHandler { [weak engine] in
             let elapsedNanos = DispatchTime.now().uptimeNanoseconds &- frameTracker.read()
             let elapsedSeconds = Double(elapsedNanos) / 1_000_000_000.0
-            guard elapsedSeconds > callbackWatchdogSeconds else { return }
+            guard elapsedSeconds > watchdogSeconds else { return }
             DispatchQueue.main.async { [weak engine] in
                 MainActor.assumeIsolated {
                     guard let engine, engine.isStreamCapturing else { return }
