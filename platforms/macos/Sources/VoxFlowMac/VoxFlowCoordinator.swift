@@ -273,7 +273,8 @@ public final class VoxFlowCoordinator {
         window.level = .floating
         window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak window] in
+        Task { @MainActor [weak window] in
+            try? await Task.sleep(for: .milliseconds(600))
             window?.level = .normal
         }
         return window

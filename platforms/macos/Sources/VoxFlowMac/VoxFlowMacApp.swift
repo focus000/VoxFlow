@@ -28,7 +28,7 @@ public final class VoxFlowAppDelegate: NSObject, NSApplicationDelegate {
         let requestedViaArg = CommandLine.arguments.contains("--open-welcome")
         let onboardingIncomplete = !UserDefaults.standard.bool(forKey: "com.voxflow.macos.welcomeCompleted")
         if requestedViaArg || onboardingIncomplete {
-            DispatchQueue.main.async {
+            Task { @MainActor in
                 _ = VoxFlowCoordinator.shared.openWelcomeWindow()
             }
         }
@@ -39,7 +39,7 @@ public final class VoxFlowAppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
-    nonisolated @objc private func handleDistributedOpenWelcome(_ notification: Notification) {
+    @objc nonisolated private func handleDistributedOpenWelcome(_ notification: Notification) {
         Task { @MainActor in
             _ = VoxFlowCoordinator.shared.openWelcomeWindow()
         }
