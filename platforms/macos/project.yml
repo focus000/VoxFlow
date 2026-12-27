@@ -60,15 +60,14 @@ targets:
     platform: macOS
     sources:
       - path: Sources/VoxFlowMac
-    info:
-      path: Resources/Info.plist
-    entitlements:
-      path: Resources/VoxFlow.entitlements
     settings:
       base:
         PRODUCT_NAME: VoxFlow
         EXECUTABLE_NAME: VoxFlowMac
         PRODUCT_BUNDLE_IDENTIFIER: com.voxflow.inputmethod.macos
+        INFOPLIST_FILE: Resources/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Resources/VoxFlow.entitlements
+        GENERATE_INFOPLIST_FILE: NO
         INSTALL_PATH: "$(HOME)/Library/Input Methods"
         SKIP_INSTALL: NO
         OTHER_LDFLAGS:

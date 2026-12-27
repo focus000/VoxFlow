@@ -1,5 +1,5 @@
 import CoreML
-import CoreVideo
+@preconcurrency import CoreVideo
 import Foundation
 import IOSurface
 
@@ -116,8 +116,7 @@ public final class IOSurfaceBC1SSlot {
 
         let attributes: [CFString: Any] = [
             kCVPixelBufferIOSurfacePropertiesKey: [:] as [CFString: Any],
-            kCVPixelBufferBytesPerRowAlignmentKey: BC1SShape.alignmentBytes,
-            kCVPixelBufferCPUCompatibilityKey: true
+            kCVPixelBufferBytesPerRowAlignmentKey: BC1SShape.alignmentBytes
         ]
 
         var createdBuffer: CVPixelBuffer?

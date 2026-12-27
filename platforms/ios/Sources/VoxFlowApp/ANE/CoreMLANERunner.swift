@@ -9,7 +9,7 @@ import CoreML
 #endif
 
 #if canImport(CoreVideo)
-import CoreVideo
+@preconcurrency import CoreVideo
 #endif
 
 /// Static sequence buckets preventing CoreML `aned` dynamic-shape rejection (`04-hardware-ncnn-ane-architecture.md` §3.1 #4).

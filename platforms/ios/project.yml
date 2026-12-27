@@ -34,6 +34,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.voxflow.ios.sharedipc
+        GENERATE_INFOPLIST_FILE: YES
         APPLICATION_EXTENSION_API_ONLY: YES
         DEFINES_MODULE: YES
         DYLIB_INSTALL_NAME_BASE: "@rpath"
@@ -44,10 +45,6 @@ targets:
     type: app-extension
     platform: iOS
     deploymentTarget: "18.0"
-    info:
-      path: Config/VoxFlowKeyboardExtension-Info.plist
-    entitlements:
-      path: Config/VoxFlowKeyboardExtension.entitlements
     sources:
       - path: Sources/VoxFlowKeyboardExtension
     dependencies:
@@ -56,6 +53,9 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.voxflow.ios.keyboard
+        INFOPLIST_FILE: Config/VoxFlowKeyboardExtension-Info.plist
+        CODE_SIGN_ENTITLEMENTS: Config/VoxFlowKeyboardExtension.entitlements
+        GENERATE_INFOPLIST_FILE: NO
         APPLICATION_EXTENSION_API_ONLY: YES
         SKIP_INSTALL: YES
         LD_RUNPATH_SEARCH_PATHS:
@@ -67,10 +67,6 @@ targets:
     type: app-extension
     platform: iOS
     deploymentTarget: "18.0"
-    info:
-      path: Config/VoxFlowLiveActivityWidget-Info.plist
-    entitlements:
-      path: Config/VoxFlowLiveActivityWidget.entitlements
     sources:
       - path: Sources/VoxFlowLiveActivityWidget
     dependencies:
@@ -79,6 +75,9 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.voxflow.ios.liveactivity
+        INFOPLIST_FILE: Config/VoxFlowLiveActivityWidget-Info.plist
+        CODE_SIGN_ENTITLEMENTS: Config/VoxFlowLiveActivityWidget.entitlements
+        GENERATE_INFOPLIST_FILE: NO
         APPLICATION_EXTENSION_API_ONLY: YES
         SKIP_INSTALL: YES
         LD_RUNPATH_SEARCH_PATHS:
@@ -90,10 +89,6 @@ targets:
     type: application
     platform: iOS
     deploymentTarget: "18.0"
-    info:
-      path: Config/VoxFlowApp-Info.plist
-    entitlements:
-      path: Config/VoxFlowApp.entitlements
     sources:
       - path: Sources/VoxFlowApp
     dependencies:
@@ -106,6 +101,9 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.voxflow.ios
+        INFOPLIST_FILE: Config/VoxFlowApp-Info.plist
+        CODE_SIGN_ENTITLEMENTS: Config/VoxFlowApp.entitlements
+        GENERATE_INFOPLIST_FILE: NO
         LD_RUNPATH_SEARCH_PATHS:
           - $(inherited)
           - "@executable_path/Frameworks"
@@ -121,4 +119,3 @@ schemes:
     build:
       targets:
         VoxFlowApp: all
-
