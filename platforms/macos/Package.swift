@@ -8,7 +8,7 @@ let universalLibPath = "\(packageDir)/build/universal"
 let cargoReleaseLibPath = "\(packageDir)/../../target/release"
 
 let package = Package(
-    name: "VoxFlowMac",
+    name: "VoxFlowMacPackage",
     platforms: [
         .macOS(.v15)
     ],

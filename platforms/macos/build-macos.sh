@@ -47,12 +47,17 @@ lipo -create \
 mv -f "${TMP_LIB}" "${UNIVERSAL_LIB_DIR}/libvoxflow_ffi.a"
 lipo -info "${UNIVERSAL_LIB_DIR}/libvoxflow_ffi.a"
 
-swift build --package-path "${SCRIPT_DIR}" -c release --arch arm64 --arch x86_64
+swift build --package-path "${SCRIPT_DIR}" -c release --triple arm64-apple-macosx15.0
+swift build --package-path "${SCRIPT_DIR}" -c release --triple x86_64-apple-macosx15.0
 
-SWIFT_BIN_PATH="$(swift build --package-path "${SCRIPT_DIR}" -c release --arch arm64 --arch x86_64 --show-bin-path)"
+ARM64_BIN_PATH="$(swift build --package-path "${SCRIPT_DIR}" -c release --triple arm64-apple-macosx15.0 --show-bin-path)"
+X86_64_BIN_PATH="$(swift build --package-path "${SCRIPT_DIR}" -c release --triple x86_64-apple-macosx15.0 --show-bin-path)"
 mkdir -p "${STAGING_APP}/Contents/MacOS" "${STAGING_APP}/Contents/Resources"
 
-cp -f "${SWIFT_BIN_PATH}/VoxFlowMac" "${STAGING_APP}/Contents/MacOS/VoxFlowMac"
+lipo -create \
+    "${ARM64_BIN_PATH}/VoxFlowMac" \
+    "${X86_64_BIN_PATH}/VoxFlowMac" \
+    -output "${STAGING_APP}/Contents/MacOS/VoxFlowMac"
 chmod 0755 "${STAGING_APP}/Contents/MacOS/VoxFlowMac"
 lipo -info "${STAGING_APP}/Contents/MacOS/VoxFlowMac"
 

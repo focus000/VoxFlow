@@ -5,10 +5,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 UNAME_S="$(uname -s)"
 
+DARWIN_LDFLAGS=()
+EXTRA_LINK_LIBS=(-lm)
 if [[ "${UNAME_S}" == "Darwin" ]]; then
     BUILD_OUT="${VOXFLOW_IOS_BUILD_DIR:-${SCRIPT_DIR}/build}"
+    DARWIN_LDFLAGS=(-framework CoreFoundation)
 else
     BUILD_OUT="${VOXFLOW_IOS_BUILD_DIR:-/tmp/voxflow-ios-build}"
+    EXTRA_LINK_LIBS=(-ldl -lm)
 fi
 mkdir -p "${BUILD_OUT}"
 
@@ -26,6 +30,7 @@ fi
 gcc -std=c11 -O3 -Wall -Wextra -Werror -pthread \
     "${SCRIPT_DIR}/Tests/verify_ios_shm_ipc.c" \
     "${SCRIPT_DIR}/Sources/VoxFlowSharedIPC/voxflow_ios_shm.c" \
+    ${DARWIN_LDFLAGS[@]+"${DARWIN_LDFLAGS[@]}"} \
     -lm -o "${BUILD_OUT}/verify_ios_shm_ipc"
 
 "${BUILD_OUT}/verify_ios_shm_ipc"
@@ -45,17 +50,19 @@ if [[ -n "${FFI_STATIC_LIB}" ]]; then
         "${SCRIPT_DIR}/Tests/verify_ios_shm_ipc.c" \
         "${SCRIPT_DIR}/Sources/VoxFlowSharedIPC/voxflow_ios_shm.c" \
         "${FFI_STATIC_LIB}" \
-        -ldl -lm -o "${BUILD_OUT}/verify_ios_shm_ipc_ffi"
+        ${DARWIN_LDFLAGS[@]+"${DARWIN_LDFLAGS[@]}"} \
+        "${EXTRA_LINK_LIBS[@]}" -o "${BUILD_OUT}/verify_ios_shm_ipc_ffi"
     "${BUILD_OUT}/verify_ios_shm_ipc_ffi"
 fi
 
 if command -v clang >/dev/null 2>&1; then
-    clang -std=c11 -O3 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -fmodules \
+    clang -std=c11 -O3 -Wall -Wextra -Werror -fmodules \
         -fmodule-map-file="${REPO_ROOT}/include/module.modulemap" \
         -fmodule-map-file="${SCRIPT_DIR}/Sources/VoxFlowSharedIPC/include/module.modulemap" \
         -pthread \
         "${SCRIPT_DIR}/Tests/verify_ios_shm_ipc.c" \
         "${SCRIPT_DIR}/Sources/VoxFlowSharedIPC/voxflow_ios_shm.c" \
+        ${DARWIN_LDFLAGS[@]+"${DARWIN_LDFLAGS[@]}"} \
         -lm -o "${BUILD_OUT}/verify_ios_shm_ipc_clang"
     "${BUILD_OUT}/verify_ios_shm_ipc_clang"
 fi
