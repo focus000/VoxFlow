@@ -65,6 +65,7 @@ jobs:
         run: |
           sh install.sh
           test -s "${HOME}/Library/Application Support/VoxFlow/models/sense-voice-int8/model.ncnn.bin"
+          killall VoxFlowMac 2>/dev/null || true
           rm -rf "${HOME}/Library/Application Support/VoxFlow/models"
           bash platforms/macos/install-macos.sh | tee /tmp/vf-install-macos.log
           grep -F "VoxFlow ${VOXFLOW_TAG} installed" /tmp/vf-install-macos.log
@@ -72,21 +73,27 @@ jobs:
 
       - name: Verify arm64 CoreML ANE bundle path in install.sh and install-macos.sh
         run: |
+          killall VoxFlowMac 2>/dev/null || true
           rm -rf "${HOME}/Library/Application Support/VoxFlow/models" "${HOME}/Library/Application Support/VoxFlow/CoreMLModels"
-          VOXFLOW_HOST_ARCH=arm64 sh < install.sh
+          VOXFLOW_HOST_ARCH=arm64 sh < install.sh | tee /tmp/vf-install-sh-arm64.log
+          grep -F "voxflow-models-coreml-ane-${VOXFLOW_TAG}.tar.gz" /tmp/vf-install-sh-arm64.log
+          ! grep -F "voxflow-models-ncnn" /tmp/vf-install-sh-arm64.log
           test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/SenseVoiceSmall_int8.mlmodelc/weights/weight.bin"
           test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/SenseVoicePreprocessor.mlmodelc/weights/weight.bin"
           test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/silero_vad.mlmodelc/weights/weight.bin"
           test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/vocab.json"
           test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/ATTRIBUTION.txt"
-          test ! -d "${HOME}/Library/Application Support/VoxFlow/models"
 
-          VOXFLOW_HOST_ARCH=arm64 sh install.sh
+          VOXFLOW_HOST_ARCH=arm64 sh install.sh | tee /tmp/vf-install-sh-arm64-idempotent.log
+          grep -F "CoreML ANE models already present" /tmp/vf-install-sh-arm64-idempotent.log
+          killall VoxFlowMac 2>/dev/null || true
           rm -rf "${HOME}/Library/Application Support/VoxFlow/CoreMLModels"
           VOXFLOW_HOST_ARCH=arm64 bash platforms/macos/install-macos.sh | tee /tmp/vf-install-macos-arm64.log
           grep -F "VoxFlow ${VOXFLOW_TAG} installed" /tmp/vf-install-macos-arm64.log
+          grep -F "voxflow-models-coreml-ane-${VOXFLOW_TAG}.tar.gz" /tmp/vf-install-macos-arm64.log
+          ! grep -F "voxflow-models-ncnn" /tmp/vf-install-macos-arm64.log
           test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/SenseVoiceSmall_int8.mlmodelc/weights/weight.bin"
-          test ! -d "${HOME}/Library/Application Support/VoxFlow/models"
+          killall VoxFlowMac 2>/dev/null || true
 
       - name: Install Rust stable toolchain for CoreML bundle & MLComputePlan verification
         uses: dtolnay/rust-toolchain@stable
