@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${VOXFLOW_VERSION:-v0.1.3}"
+VERSION="${VOXFLOW_VERSION:-}"
 REPO="${VOXFLOW_GITHUB_REPO:-focus000/VoxFlow}"
 MODE="system"
 
@@ -33,6 +33,19 @@ done
 if [[ "$(uname -s)" != "Darwin" ]]; then
     printf 'install-macos.sh requires macOS 15+. Current host: %s\n' "$(uname -s)" >&2
     exit 1
+fi
+
+if [[ -z "${VERSION}" ]]; then
+    LATEST_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" 2>/dev/null || true)"
+    VERSION="${LATEST_URL##*/tag/}"
+    if [[ "${VERSION}" == "${LATEST_URL}" || ! "${VERSION}" =~ ^v[0-9]+\.[0-9]+ || "${VERSION}" == */* ]]; then
+        VERSION="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null \
+            | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+    fi
+    if [[ ! "${VERSION}" =~ ^v[0-9]+\.[0-9]+ ]]; then
+        printf 'install-macos.sh: cannot resolve the latest release tag of %s; pass --version <vX.Y.Z>\n' "${REPO}" >&2
+        exit 1
+    fi
 fi
 
 if [[ "${VERSION}" != v* ]]; then

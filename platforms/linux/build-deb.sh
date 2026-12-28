@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-VERSION="${VOXFLOW_VERSION:-v0.1.3}"
+VERSION="${VOXFLOW_VERSION:-v$(sed -n 's/^version = "\(.*\)"/\1/p' "${REPO_ROOT}/Cargo.toml" | head -n 1)}"
 OUT_DIR="${VOXFLOW_LINUX_DIST_DIR:-/tmp/vf-ci-dist}"
 DAEMON_BIN="${REPO_ROOT}/target/release/voxflow-linux-daemon"
 FCITX5_SO="${SCRIPT_DIR}/fcitx5-voxflow/build/libvoxflow-fcitx5.so"

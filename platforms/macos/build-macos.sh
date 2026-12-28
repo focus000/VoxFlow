@@ -9,7 +9,7 @@ APP_OUT="${BUILD_DIR}/VoxFlow.app"
 LAUNCHER_DIR="${BUILD_DIR}/Applications"
 LAUNCHER_OUT="${LAUNCHER_DIR}/VoxFlow.app"
 INSTALL_IMK=0
-BUNDLE_VERSION="${VOXFLOW_VERSION:-0.1.3}"
+BUNDLE_VERSION="${VOXFLOW_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' "${REPO_ROOT}/Cargo.toml" | head -n 1)}"
 BUNDLE_VERSION="${BUNDLE_VERSION#v}"
 
 for arg in "$@"; do

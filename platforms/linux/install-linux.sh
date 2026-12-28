@@ -18,11 +18,8 @@ SKIP_BUILD=0
 FORCE_BUILD=0
 SKIP_SYSTEMD=0
 SKIP_MODELS=0
-
-MODELS_RELEASE_URL_DEFAULT="https://github.com/focus000/VoxFlow/releases/download/v0.1.3/voxflow-models-ncnn-v0.1.3.tar.gz"
-MODELS_RELEASE_SHA256_DEFAULT="bd45272cebbfd095fe483ed91300b69b535f60e7e722da42972acd3882dc4fe5"
-MODELS_RELEASE_URL="${VOXFLOW_MODELS_URL:-${MODELS_RELEASE_URL_DEFAULT}}"
-MODELS_RELEASE_SHA256="${VOXFLOW_MODELS_SHA256:-${MODELS_RELEASE_SHA256_DEFAULT}}"
+REPO="${VOXFLOW_GITHUB_REPO:-focus000/VoxFlow}"
+VERSION="${VOXFLOW_VERSION:-}"
 
 REQUIRED_MODEL_HASHES=(
     "63f6ae6da5fd9a7667bd0ae545bdea9ede7ac8d64862cea4c7358283da31ae69:silero-vad/silero.ncnn.param"
@@ -74,8 +71,12 @@ while [[ $# -gt 0 ]]; do
             SKIP_MODELS=1
             shift
             ;;
+        --version)
+            VERSION="$2"
+            shift 2
+            ;;
         --help|-h)
-            printf 'Usage: %s [--user | --system | --prefix <dir>] [--skip-build | --build] [--skip-systemd] [--skip-models]\n' "$0"
+            printf 'Usage: %s [--user | --system | --prefix <dir>] [--skip-build | --build] [--skip-systemd] [--skip-models] [--version <vX.Y.Z>]\n' "$0"
             exit 0
             ;;
         *)
@@ -84,6 +85,39 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+resolve_latest_tag() {
+    local url tag
+    url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" 2>/dev/null || true)"
+    tag="${url##*/tag/}"
+    if [[ "${tag}" == "${url}" || ! "${tag}" =~ ^v[0-9]+\.[0-9]+ || "${tag}" == */* ]]; then
+        tag="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null \
+            | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+    fi
+    if [[ ! "${tag}" =~ ^v[0-9]+\.[0-9]+ ]]; then
+        printf 'install-linux.sh: cannot resolve the latest release tag of %s; pass --version <vX.Y.Z>\n' "${REPO}" >&2
+        exit 1
+    fi
+    printf '%s\n' "${tag}"
+}
+
+if [[ -z "${VERSION}" && -f "${SCRIPT_DIR}/VERSION" ]]; then
+    VERSION="$(tr -d '[:space:]' < "${SCRIPT_DIR}/VERSION")"
+fi
+if [[ -z "${VERSION}" && "${IN_SOURCE_REPO}" -eq 1 ]]; then
+    VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "${REPO_ROOT}/Cargo.toml" | head -n 1)"
+fi
+if [[ -z "${VERSION}" ]]; then
+    VERSION="$(resolve_latest_tag)"
+fi
+if [[ "${VERSION}" != v* ]]; then
+    VERSION="v${VERSION}"
+fi
+
+MODELS_BUNDLE_NAME="voxflow-models-ncnn-${VERSION}.tar.gz"
+MODELS_RELEASE_URL_DEFAULT="https://github.com/${REPO}/releases/download/${VERSION}/${MODELS_BUNDLE_NAME}"
+MODELS_RELEASE_URL="${VOXFLOW_MODELS_URL:-${MODELS_RELEASE_URL_DEFAULT}}"
+MODELS_RELEASE_SHA256="${VOXFLOW_MODELS_SHA256:-}"
 
 install_atomic() {
     local src="$1"
@@ -209,7 +243,7 @@ install_atomic "${FCITX_ADDON_CONF}" "${PREFIX}/share/fcitx5/addon/voxflow.conf"
 install_atomic "${FCITX_IM_CONF}" "${PREFIX}/share/fcitx5/inputmethod/voxflow.conf" 0644
 
 TMP_XML="$(mktemp)"
-sed "s|@IBUS_LIBEXECDIR@|${PREFIX}/libexec|g; s|@PROJECT_VERSION@|0.1.3|g" \
+sed "s|@IBUS_LIBEXECDIR@|${PREFIX}/libexec|g; s|@PROJECT_VERSION@|${VERSION#v}|g" \
     "${IBUS_XML_IN}" > "${TMP_XML}"
 install_atomic "${TMP_XML}" "${PREFIX}/share/ibus/component/voxflow.xml" 0644
 rm -f "${TMP_XML}"
@@ -220,14 +254,25 @@ else
     MODELS_DST="${PREFIX}/share/voxflow/models"
 fi
 
+release_models_sha256() {
+    if [[ -n "${MODELS_RELEASE_SHA256}" || "${MODELS_RELEASE_URL}" != "${MODELS_RELEASE_URL_DEFAULT}" ]]; then
+        printf '%s\n' "${MODELS_RELEASE_SHA256}"
+        return 0
+    fi
+    curl -fsSL --retry 2 --connect-timeout 15 \
+        "https://github.com/${REPO}/releases/download/${VERSION}/SHA256SUMS.txt" 2>/dev/null \
+        | awk -v f="${MODELS_BUNDLE_NAME}" '$2 == f || $2 == ("*" f) {print $1; exit}' || true
+}
+
 unpack_release_models_tarball() {
     local tarball="$1"
     local stage_dir="$2"
-    if [[ -n "${MODELS_RELEASE_SHA256}" && "${MODELS_RELEASE_URL}" == "${MODELS_RELEASE_URL_DEFAULT}" ]]; then
+    local expected_sha="${3:-}"
+    if [[ -n "${expected_sha}" ]]; then
         local got_sha
         got_sha="$(sha256_of_file "${tarball}")"
-        if [[ "${got_sha}" != "${MODELS_RELEASE_SHA256}" ]]; then
-            printf 'install-linux.sh: release models archive SHA-256 mismatch (expected %s, got %s)\n' "${MODELS_RELEASE_SHA256}" "${got_sha}" >&2
+        if [[ "${got_sha}" != "${expected_sha}" ]]; then
+            printf 'install-linux.sh: release models archive SHA-256 mismatch (expected %s, got %s)\n' "${expected_sha}" "${got_sha}" >&2
             return 1
         fi
     fi
@@ -301,15 +346,17 @@ install_models_zero_config() {
         rm -rf "${stage_dir}"
         cp -R "${SCRIPT_DIR}/models" "${stage_dir}"
         verify_models_dir_sha256 "${stage_dir}"
-    elif [[ -f "${SCRIPT_DIR}/voxflow-models-ncnn-v0.1.3.tar.gz" ]]; then
-        unpack_release_models_tarball "${SCRIPT_DIR}/voxflow-models-ncnn-v0.1.3.tar.gz" "${stage_dir}"
-    elif [[ -f "${SCRIPT_DIR}/../voxflow-models-ncnn-v0.1.3.tar.gz" ]]; then
-        unpack_release_models_tarball "${SCRIPT_DIR}/../voxflow-models-ncnn-v0.1.3.tar.gz" "${stage_dir}"
+    elif [[ -f "${SCRIPT_DIR}/${MODELS_BUNDLE_NAME}" ]]; then
+        unpack_release_models_tarball "${SCRIPT_DIR}/${MODELS_BUNDLE_NAME}" "${stage_dir}"
+    elif [[ -f "${SCRIPT_DIR}/../${MODELS_BUNDLE_NAME}" ]]; then
+        unpack_release_models_tarball "${SCRIPT_DIR}/../${MODELS_BUNDLE_NAME}" "${stage_dir}"
     else
         local dl_tar="${stage_dir}.tar.gz"
-        printf 'Downloading VoxFlow quantized ncnn model bundle to %s...\n' "${MODELS_DST}"
+        local expected_sha
+        expected_sha="$(release_models_sha256)"
+        printf 'Downloading VoxFlow %s quantized ncnn model bundle to %s...\n' "${VERSION}" "${MODELS_DST}"
         if curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 -o "${dl_tar}" "${MODELS_RELEASE_URL}" \
-            && unpack_release_models_tarball "${dl_tar}" "${stage_dir}"; then
+            && unpack_release_models_tarball "${dl_tar}" "${stage_dir}" "${expected_sha}"; then
             rm -f "${dl_tar}"
         else
             rm -f "${dl_tar}"
@@ -340,11 +387,11 @@ if [[ "${MODE}" == "user" ]]; then
 fi
 
 if command -v fcitx5-remote >/dev/null 2>&1; then
-    fcitx5-remote -r >/dev/null 2>&1 || true
+    (fcitx5-remote -r || true) >/dev/null 2>&1
 fi
 if command -v ibus >/dev/null 2>&1; then
     ibus write-cache >/dev/null 2>&1 || true
     ibus restart >/dev/null 2>&1 || true
 fi
 
-printf 'VoxFlow Linux suite installed into %s (models: %s)\n' "${PREFIX}" "${MODELS_DST}"
+printf 'VoxFlow %s Linux suite installed into %s (models: %s)\n' "${VERSION}" "${PREFIX}" "${MODELS_DST}"

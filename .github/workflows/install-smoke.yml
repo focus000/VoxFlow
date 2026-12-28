@@ -1,0 +1,153 @@
+name: Install Smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release tag to install (empty installs the latest release)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: macOS 15 install.sh (.pkg)
+    runs-on: macos-15
+    env:
+      VOXFLOW_VERSION: ${{ inputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Lint install.sh
+        run: |
+          sh -n install.sh
+          if command -v shellcheck >/dev/null 2>&1; then shellcheck -s sh install.sh; fi
+
+      - name: Resolve release tag
+        run: |
+          TAG="$(sh install.sh --print-tag)"
+          printf 'Resolved tag: %s\n' "${TAG}"
+          echo "VOXFLOW_TAG=${TAG}" >> "${GITHUB_ENV}"
+
+      - name: Install from stdin like curl | sh
+        run: sh < install.sh
+
+      - name: Assert installed bundles
+        run: |
+          test -d "/Library/Input Methods/VoxFlow.app"
+          test -d "/Applications/VoxFlow.app"
+          test -x "/Library/Input Methods/VoxFlow.app/Contents/MacOS/VoxFlowMac"
+          test -x "/Applications/VoxFlow.app/Contents/MacOS/VoxFlowLauncher"
+          INSTALLED="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "/Library/Input Methods/VoxFlow.app/Contents/Info.plist")"
+          printf 'Installed CFBundleShortVersionString: %s\n' "${INSTALLED}"
+          test "${INSTALLED}" = "${VOXFLOW_TAG#v}"
+          pkgutil --pkg-info com.voxflow.inputmethod.macos.pkg
+
+      - name: Rerun upgrades in place
+        run: |
+          sh install.sh
+          test -d "/Library/Input Methods/VoxFlow.app"
+          test -d "/Applications/VoxFlow.app"
+
+  linux:
+    name: Ubuntu 24.04 install.sh (.deb and tarball)
+    runs-on: ubuntu-24.04
+    env:
+      VOXFLOW_VERSION: ${{ inputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Lint install.sh
+        run: |
+          sh -n install.sh
+          shellcheck -s sh install.sh
+
+      - name: Resolve release tag and check VOXFLOW_VERSION override
+        run: |
+          TAG="$(sh install.sh --print-tag)"
+          printf 'Resolved tag: %s\n' "${TAG}"
+          echo "VOXFLOW_TAG=${TAG}" >> "${GITHUB_ENV}"
+          test "$(VOXFLOW_VERSION=0.1.2 sh install.sh --print-tag)" = "v0.1.2"
+          test "$(curl -fsSL https://raw.githubusercontent.com/focus000/VoxFlow/main/install.sh | sh -s -- --print-tag)" != ""
+
+      - name: Install .deb from stdin like curl | sh
+        run: sh < install.sh
+
+      - name: Assert .deb install
+        run: |
+          dpkg -s voxflow | grep -x "Version: ${VOXFLOW_TAG#v}"
+          /usr/bin/voxflow-linux-daemon --status | tee /tmp/vf-status.txt
+          grep -F "VoxFlow Linux Daemon ${VOXFLOW_TAG}" /tmp/vf-status.txt
+          test -s "${HOME}/.local/share/voxflow/models/sense-voice-int8/model.ncnn.bin"
+          test -s "${HOME}/.local/share/voxflow/models/streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.bin"
+
+      - name: Rerun .deb install in place
+        run: sh install.sh
+
+      - name: Install tarball into a fresh HOME
+        run: |
+          export HOME="${RUNNER_TEMP}/vf-tar-home"
+          mkdir -p "${HOME}"
+          VOXFLOW_INSTALL_METHOD=tarball sh install.sh
+          "${HOME}/.local/bin/voxflow-linux-daemon" --status | tee /tmp/vf-tar-status.txt
+          grep -F "VoxFlow Linux Daemon ${VOXFLOW_TAG}" /tmp/vf-tar-status.txt
+          test -x "${HOME}/.local/libexec/ibus-engine-voxflow"
+          test -f "${HOME}/.local/lib/fcitx5/libvoxflow-fcitx5.so"
+          VOXFLOW_INSTALL_METHOD=tarball sh install.sh
+
+      - name: Assert temp directories are cleaned
+        run: |
+          if ls -d /tmp/voxflow-install.* 2>/dev/null; then exit 1; fi
+
+  windows:
+    name: Windows install.ps1 (zip)
+    runs-on: windows-latest
+    env:
+      VOXFLOW_VERSION: ${{ inputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Parse install.ps1
+        shell: pwsh
+        run: |
+          foreach ($path in @("install.ps1", "platforms/windows/installer/install-windows.ps1")) {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $path), [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) { $errors | Format-List; throw "$path has parse errors" }
+            Write-Host "$path parse OK"
+          }
+
+      - name: Install through irm | iex in Windows PowerShell 5.1
+        shell: powershell
+        run: Get-Content -Raw install.ps1 | Invoke-Expression
+
+      - name: Assert installed files
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:LOCALAPPDATA "VoxFlow"
+          foreach ($rel in @(
+            "bin\voxflow-windows.exe",
+            "bin\voxflow_tsf.dll",
+            "models\silero-vad\silero.ncnn.bin",
+            "models\sense-voice-int8\model.ncnn.bin",
+            "models\streaming-zipformer-small\encoder_jit_trace-pnnx.ncnn.bin"
+          )) {
+            $p = Join-Path $root $rel
+            if (-not (Test-Path $p)) { throw "missing $p" }
+            Write-Host ("{0} {1} bytes" -f $p, (Get-Item $p).Length)
+          }
+
+      - name: Rerun through irm | iex in PowerShell 7
+        shell: pwsh
+        run: Get-Content -Raw install.ps1 | Invoke-Expression
+
+      - name: Stop VoxFlow daemon
+        if: always()
+        shell: pwsh
+        run: Get-Process -Name "voxflow-windows" -ErrorAction SilentlyContinue | Stop-Process -Force

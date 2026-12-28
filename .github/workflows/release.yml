@@ -7,9 +7,8 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release version tag (for example v0.1.3)'
-        required: false
-        default: 'v0.1.3'
+        description: 'Release version tag (vX.Y.Z)'
+        required: true
       overwrite_assets:
         description: 'Overwrite existing assets on GitHub Release'
         required: false
@@ -68,7 +67,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             VERSION="${GITHUB_REF_NAME}"
           else
-            VERSION="${{ inputs.tag || 'v0.1.3' }}"
+            VERSION="${{ inputs.tag }}"
           fi
           CLEAN_VERSION="${VERSION#v}"
           OUT_DIR="/tmp/vf-ci-dist"
@@ -88,6 +87,7 @@ jobs:
           cp platforms/linux/ibus-voxflow/voxflow.xml.in "${STAGE_DIR}/"
           cp platforms/linux/systemd/voxflow.service "${STAGE_DIR}/"
           cp platforms/linux/install-linux.sh "${STAGE_DIR}/"
+          printf '%s\n' "${VERSION}" > "${STAGE_DIR}/VERSION"
           chmod 0755 "${STAGE_DIR}/voxflow-linux-daemon" "${STAGE_DIR}/libvoxflow-fcitx5.so" \
             "${STAGE_DIR}/ibus-engine-voxflow" "${STAGE_DIR}/install-linux.sh"
           cp README.md "${STAGE_DIR}/"
@@ -172,7 +172,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             VERSION="${GITHUB_REF_NAME}"
           else
-            VERSION="${{ inputs.tag || 'v0.1.3' }}"
+            VERSION="${{ inputs.tag }}"
           fi
           OUT_DIR="/tmp/vf-ci-win-dist"
           STAGE_NAME="voxflow-${VERSION}-windows-x86_64"
@@ -183,6 +183,7 @@ jobs:
           cp platforms/windows/dist/voxflow-windows.exe "${STAGE_DIR}/"
           cp platforms/windows/dist/voxflow_tsf.dll "${STAGE_DIR}/"
           cp platforms/windows/installer/install-windows.ps1 "${STAGE_DIR}/"
+          printf '%s\n' "${VERSION}" > "${STAGE_DIR}/VERSION"
           cp README.md "${STAGE_DIR}/"
           printf 'VoxFlow (%s)\nDual-licensed under MIT OR Apache-2.0.\n' "${VERSION}" > "${STAGE_DIR}/LICENSE"
 
@@ -274,7 +275,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             VERSION="${GITHUB_REF_NAME}"
           else
-            VERSION="${{ inputs.tag || 'v0.1.3' }}"
+            VERSION="${{ inputs.tag }}"
           fi
           chmod +x platforms/macos/build-macos.sh platforms/macos/package-macos.sh
           VOXFLOW_VERSION="${VERSION}" ./platforms/macos/build-macos.sh
@@ -304,7 +305,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             VERSION="${GITHUB_REF_NAME}"
           else
-            VERSION="${{ inputs.tag || 'v0.1.3' }}"
+            VERSION="${{ inputs.tag }}"
           fi
           OUT_DIR="/tmp/vf-ci-macos-dist"
           rm -rf "${OUT_DIR}"
@@ -375,7 +376,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             VERSION="${GITHUB_REF_NAME}"
           else
-            VERSION="${{ inputs.tag || 'v0.1.3' }}"
+            VERSION="${{ inputs.tag }}"
           fi
           rm -rf /tmp/vf-ios-dd /tmp/vf-ci-ios-dist /tmp/vf-ios-ipa-stage
           mkdir -p /tmp/vf-ci-ios-dist /tmp/vf-ios-ipa-stage/Payload
@@ -442,6 +443,7 @@ jobs:
         run: |
           mkdir -p /tmp/vf-publish
           find /tmp/vf-publish-raw -type f -exec cp {} /tmp/vf-publish/ \;
+          cp install.sh install.ps1 /tmp/vf-publish/
           (
             cd /tmp/vf-publish
             LC_ALL=C sha256sum \
@@ -452,7 +454,9 @@ jobs:
               voxflow-*-linux-x86_64.tar.gz \
               voxflow-*-windows-x86_64.zip \
               voxflow-models-ncnn-*.tar.gz \
-              voxflow-*-workbench-simulator.html > SHA256SUMS.txt
+              voxflow-*-workbench-simulator.html \
+              install.sh \
+              install.ps1 > SHA256SUMS.txt
             sha256sum -c SHA256SUMS.txt
             ls -lh
           )
@@ -477,21 +481,23 @@ jobs:
           {
             printf '## VoxFlow %s\n\n' "${TAG}"
             printf '100%% local, zero-configuration voice input method for macOS 15+ (`InputMethodKit` + CoreML ANE), iOS 18+ (`UIInputViewController` Keyboard Extension + `256 KB` POSIX `mmap` `SeqLock` + Dynamic Island), Linux (`Fcitx5` / `IBus`), and Windows 10/11 (`TSF` COM IME + Win32 Acrylic Daemon).\n\n'
+            printf '### Install the Latest Release\n\n'
+            printf -- '- macOS 15+ and Linux x86_64:\n    ```sh\n    curl -fsSL https://raw.githubusercontent.com/%s/main/install.sh | sh\n    ```\n' "${GITHUB_REPOSITORY}"
+            printf -- '- Windows 10 / 11 x86_64 (PowerShell):\n    ```powershell\n    irm https://raw.githubusercontent.com/%s/main/install.ps1 | iex\n    ```\n' "${GITHUB_REPOSITORY}"
+            printf -- '- Pin this release with `VOXFLOW_VERSION=%s` (sh) or `$env:VOXFLOW_VERSION=%s` (PowerShell).\n\n' "${TAG}" "'${TAG}'"
             printf '### Direct Native Installers\n\n'
             printf -- '- **macOS 15+ Universal (`arm64` + `x86_64`)**:\n'
             printf -- '  - One-click `.pkg` installer (installs `/Applications/VoxFlow.app` in Launchpad, installs `/Library/Input Methods/VoxFlow.app`, auto-registers in macOS Input Sources, and opens the Welcome window automatically with built-in On-Device Apple ANE speech recognition + Rust `FastPolishEngine`): [`VoxFlow-%s-macos-universal.pkg`](%s/VoxFlow-%s-macos-universal.pkg)\n' "${TAG}" "${BASE_DL}" "${TAG}"
             printf -- '  - Disk image (`.dmg` with `VoxFlow-Installer.pkg` + `README.txt`): [`VoxFlow-%s-macos-universal.dmg`](%s/VoxFlow-%s-macos-universal.dmg)\n' "${TAG}" "${BASE_DL}" "${TAG}"
-            printf -- '  - Zero-quarantine one-line install:\n    ```bash\n    curl -fsSL https://raw.githubusercontent.com/%s/%s/platforms/macos/install-macos.sh | bash\n    ```\n' "${GITHUB_REPOSITORY}" "${TAG}"
             printf -- '- **iOS 18+ (`arm64`, `A15..A19`, SideStore / AltStore / Feather / Sideloadly)**:\n'
             printf -- '  - Direct `.ipa` bundle (keep App Extensions enabled during sideloading): [`VoxFlow-%s-ios-arm64.ipa`](%s/VoxFlow-%s-ios-arm64.ipa)\n' "${TAG}" "${BASE_DL}" "${TAG}"
             printf -- '  - Setup guide: [`docs/INSTALL_IOS.md`](https://github.com/%s/blob/%s/docs/INSTALL_IOS.md)\n' "${GITHUB_REPOSITORY}" "${TAG}"
             printf -- '- **Linux (`x86_64`, Ubuntu / Debian `.deb` & Standalone Tarball)**:\n'
             printf -- '  - Debian package: [`voxflow_%s_amd64.deb`](%s/voxflow_%s_amd64.deb)\n' "${CLEAN_VER}" "${BASE_DL}" "${CLEAN_VER}"
             printf -- '  - Portable tarball: [`voxflow-%s-linux-x86_64.tar.gz`](%s/voxflow-%s-linux-x86_64.tar.gz)\n' "${TAG}" "${BASE_DL}" "${TAG}"
-            printf -- '  - User-prefix install:\n    ```bash\n    curl -fsSL %s/voxflow-%s-linux-x86_64.tar.gz | tar -xz -C /tmp && /tmp/voxflow-%s-linux-x86_64/install-linux.sh --user\n    ```\n' "${BASE_DL}" "${TAG}" "${TAG}"
             printf -- '- **Windows 10 / 11 (`x86_64`, `TSF` IME + Win32 Daemon)**:\n'
             printf -- '  - Portable installer archive: [`voxflow-%s-windows-x86_64.zip`](%s/voxflow-%s-windows-x86_64.zip)\n' "${TAG}" "${BASE_DL}" "${TAG}"
-            printf -- '  - PowerShell one-liner:\n    ```powershell\n    powershell -NoProfile -ExecutionPolicy Bypass -Command "$z=\\"$env:TEMP\\vf.zip\\"; $d=\\"$env:TEMP\\vf\\"; curl.exe -fsSLo $z %s/voxflow-%s-windows-x86_64.zip; Expand-Archive -Force $z $d; & \\"$d\\voxflow-%s-windows-x86_64\\install-windows.ps1\\""\n    ```\n\n' "${BASE_DL}" "${TAG}" "${TAG}"
+            printf '\n'
             printf '### SHA-256 Checksums (`SHA256SUMS.txt`)\n\n```text\n'
             cat /tmp/vf-publish/SHA256SUMS.txt
             printf '```\n'

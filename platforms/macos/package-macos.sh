@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_BUNDLE="${SCRIPT_DIR}/build/VoxFlow.app"
 LAUNCHER_BUNDLE="${SCRIPT_DIR}/build/Applications/VoxFlow.app"
-VERSION="${VOXFLOW_VERSION:-v0.1.3}"
+VERSION="${VOXFLOW_VERSION:-v$(sed -n 's/^version = "\(.*\)"/\1/p' "${SCRIPT_DIR}/../../Cargo.toml" | head -n 1)}"
 OUT_DIR="${VOXFLOW_MACOS_DIST_DIR:-${SCRIPT_DIR}/dist}"
 
 while [[ $# -gt 0 ]]; do

@@ -2,7 +2,8 @@
 param(
     [switch]$Uninstall,
     [switch]$NoAutoStart,
-    [switch]$SkipModels
+    [switch]$SkipModels,
+    [string]$Version
 )
 
 $ErrorActionPreference = "Stop"
@@ -16,10 +17,50 @@ $DllTarget = Join-Path $BinDir "voxflow_tsf.dll"
 $StartupDir = [Environment]::GetFolderPath("Startup")
 $ShortcutPath = Join-Path $StartupDir "VoxFlow Voice Input.lnk"
 
-$ModelsReleaseUrlDefault = "https://github.com/focus000/VoxFlow/releases/download/v0.1.3/voxflow-models-ncnn-v0.1.3.tar.gz"
-$ModelsReleaseSha256Default = "bd45272cebbfd095fe483ed91300b69b535f60e7e722da42972acd3882dc4fe5"
+$Repo = if ($env:VOXFLOW_GITHUB_REPO) { $env:VOXFLOW_GITHUB_REPO } else { "focus000/VoxFlow" }
+
+function Resolve-LatestReleaseTag {
+    $tag = ""
+    $curlExe = Join-Path $env:SystemRoot "System32\curl.exe"
+    if (Test-Path $curlExe) {
+        $effective = & $curlExe -fsLI -o NUL -w "%{url_effective}" "https://github.com/$Repo/releases/latest"
+        if ($LASTEXITCODE -eq 0 -and "$effective" -match '/tag/([^/]+)$') {
+            $tag = $Matches[1]
+        }
+    }
+    if ($tag -notmatch '^v[0-9]+\.[0-9]+') {
+        try {
+            $release = Invoke-RestMethod -UseBasicParsing -Headers @{ "User-Agent" = "voxflow-install" } `
+                -Uri "https://api.github.com/repos/$Repo/releases/latest"
+            $tag = [string]$release.tag_name
+        } catch {
+            $tag = ""
+        }
+    }
+    if ($tag -notmatch '^v[0-9]+\.[0-9]+') {
+        throw "Cannot resolve the latest release tag of $Repo; pass -Version vX.Y.Z"
+    }
+    return $tag
+}
+
+if (-not $Version -and $env:VOXFLOW_VERSION) {
+    $Version = $env:VOXFLOW_VERSION
+}
+$VersionFile = Join-Path $SourceDir "VERSION"
+if (-not $Version -and (Test-Path $VersionFile)) {
+    $Version = (Get-Content -Raw $VersionFile).Trim()
+}
+if (-not $Version -and -not $Uninstall) {
+    $Version = Resolve-LatestReleaseTag
+}
+if ($Version -and -not $Version.StartsWith("v")) {
+    $Version = "v$Version"
+}
+
+$ModelsBundleName = "voxflow-models-ncnn-$Version.tar.gz"
+$ModelsReleaseUrlDefault = "https://github.com/$Repo/releases/download/$Version/$ModelsBundleName"
 $ModelsReleaseUrl = if ($env:VOXFLOW_MODELS_URL) { $env:VOXFLOW_MODELS_URL } else { $ModelsReleaseUrlDefault }
-$ModelsReleaseSha256 = if ($env:VOXFLOW_MODELS_SHA256) { $env:VOXFLOW_MODELS_SHA256 } else { $ModelsReleaseSha256Default }
+$ModelsReleaseSha256 = if ($env:VOXFLOW_MODELS_SHA256) { $env:VOXFLOW_MODELS_SHA256 } else { "" }
 
 $RequiredModelHashes = [ordered]@{
     "silero-vad/silero.ncnn.param"                                 = "63f6ae6da5fd9a7667bd0ae545bdea9ede7ac8d64862cea4c7358283da31ae69"
@@ -106,15 +147,37 @@ function Invoke-FileDownload {
     }
 }
 
+function Get-ReleaseModelsSha256 {
+    if ($ModelsReleaseSha256 -or ($ModelsReleaseUrl -ne $ModelsReleaseUrlDefault)) {
+        return $ModelsReleaseSha256
+    }
+    $sumsTmp = Join-Path ([IO.Path]::GetTempPath()) ("voxflow-sums-" + [Guid]::NewGuid().ToString("N") + ".txt")
+    try {
+        Invoke-FileDownload -Url "https://github.com/$Repo/releases/download/$Version/SHA256SUMS.txt" -Destination $sumsTmp
+        foreach ($line in Get-Content $sumsTmp) {
+            $parts = $line -split '\s+', 2
+            if ($parts.Count -eq 2 -and ($parts[1] -eq $ModelsBundleName -or $parts[1] -eq "*$ModelsBundleName")) {
+                return $parts[0]
+            }
+        }
+    } catch {
+        return ""
+    } finally {
+        if (Test-Path $sumsTmp) { Remove-Item -Force $sumsTmp }
+    }
+    return ""
+}
+
 function Expand-ReleaseModelsTarball {
     param(
         [string]$Tarball,
-        [string]$StageDir
+        [string]$StageDir,
+        [string]$ExpectedSha256 = ""
     )
-    if ($ModelsReleaseSha256 -and ($ModelsReleaseUrl -eq $ModelsReleaseUrlDefault)) {
+    if ($ExpectedSha256) {
         $gotSha = (Get-FileHash -Path $Tarball -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($gotSha -ne $ModelsReleaseSha256.ToLowerInvariant()) {
-            throw "Release model bundle SHA-256 mismatch (expected $ModelsReleaseSha256, got $gotSha)"
+        if ($gotSha -ne $ExpectedSha256.ToLowerInvariant()) {
+            throw "Release model bundle SHA-256 mismatch (expected $ExpectedSha256, got $gotSha)"
         }
     }
     $rawDir = "$StageDir.raw"
@@ -267,8 +330,8 @@ if (-not $SkipModels -and -not (Test-ModelsDirComplete -Root $ModelsDir)) {
     try {
         $localModelsAdj = Join-Path $SourceDir "models"
         $repoModels = Join-Path $SourceDir "..\..\..\models"
-        $localTarAdj = Join-Path $SourceDir "voxflow-models-ncnn-v0.1.3.tar.gz"
-        $localTarParent = Join-Path $SourceDir "..\voxflow-models-ncnn-v0.1.3.tar.gz"
+        $localTarAdj = Join-Path $SourceDir $ModelsBundleName
+        $localTarParent = Join-Path $SourceDir "..\$ModelsBundleName"
 
         if (Test-ModelsDirComplete -Root $localModelsAdj) {
             Copy-Item -Path $localModelsAdj -Destination $stageDir -Recurse -Force
@@ -285,10 +348,11 @@ if (-not $SkipModels -and -not (Test-ModelsDirComplete -Root $ModelsDir)) {
         } elseif (Test-Path $localTarParent) {
             Expand-ReleaseModelsTarball -Tarball $localTarParent -StageDir $stageDir
         } else {
-            Write-Host "Downloading VoxFlow quantized ncnn model bundle to $ModelsDir..."
+            Write-Host "Downloading VoxFlow $Version quantized ncnn model bundle to $ModelsDir..."
+            $expectedSha = Get-ReleaseModelsSha256
             try {
                 Invoke-FileDownload -Url $ModelsReleaseUrl -Destination $dlTar
-                Expand-ReleaseModelsTarball -Tarball $dlTar -StageDir $stageDir
+                Expand-ReleaseModelsTarball -Tarball $dlTar -StageDir $stageDir -ExpectedSha256 $expectedSha
             } catch {
                 if (Test-Path $dlTar) { Remove-Item -Force $dlTar }
                 Install-UpstreamModelsFallback -StageDir $stageDir
@@ -323,4 +387,4 @@ if (-not $NoAutoStart) {
 }
 
 Start-Process -FilePath $ExeTarget -WorkingDirectory $BinDir
-Write-Host "VoxFlow installed to $BinDir (models: $ModelsDir) and TSF IME registered. Hold Right Alt in any app to speak."
+Write-Host "VoxFlow $Version installed to $BinDir (models: $ModelsDir) and TSF IME registered. Hold Right Alt in any app to speak."
