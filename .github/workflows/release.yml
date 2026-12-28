@@ -348,6 +348,8 @@ jobs:
 
   ios-ipa:
     name: Build & Package iOS arm64 (.ipa)
+    needs:
+      - macos-universal
     runs-on: macos-latest
     steps:
       - name: Checkout repository

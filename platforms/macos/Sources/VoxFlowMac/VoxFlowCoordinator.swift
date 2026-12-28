@@ -200,8 +200,8 @@ public final class VoxFlowCoordinator {
     public static let shared = VoxFlowCoordinator()
     public static let openWelcomeNotificationName = Notification.Name("com.voxflow.macos.openWelcome")
 
-    private static let modelAutoFetchGuard = OSAllocatedUnfairLock(initialState: false)
-    private static let requiredModelRelativeFiles: [String] = [
+    nonisolated private static let modelAutoFetchGuard = OSAllocatedUnfairLock(initialState: false)
+    nonisolated private static let requiredModelRelativeFiles: [String] = [
         "silero-vad/silero.ncnn.param",
         "silero-vad/silero.ncnn.bin",
         "sense-voice-int8/model.ncnn.param",

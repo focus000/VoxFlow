@@ -724,6 +724,7 @@ struct MacTriggerShortcutTests {
 }
 
 @Suite("macOS Zero-Config Multilingual (Mandarin Chinese + English) Local ASR Proof")
+@MainActor
 struct MacMultilingualASRTests {
     private static func resolveModelsRoot() -> URL {
         if let envDir = ProcessInfo.processInfo.environment["VOXFLOW_MODELS_DIR"],
