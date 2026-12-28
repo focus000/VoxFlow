@@ -799,9 +799,11 @@ name = "voxflow-ffi"
 version = "0.1.4"
 dependencies = [
  "serde_json",
+ "voxflow-asr",
  "voxflow-core",
  "voxflow-ctx",
  "voxflow-dict",
+ "voxflow-hw",
  "voxflow-polish",
  "voxflow-types",
 ]

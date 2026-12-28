@@ -911,3 +911,161 @@ fn ffi_fast_polish_lexicon_snapping_and_safety_validator_fallback() {
         vf_session_destroy(handle2);
     }
 }
+
+#[cfg(not(target_os = "ios"))]
+#[test]
+fn ffi_multilingual_asr_transcribes_real_mandarin_and_english_wavs() {
+    use voxflow_asr::PcmWav;
+    use voxflow_ffi::{
+        vf_multilingual_asr_create, vf_multilingual_asr_destroy, vf_multilingual_asr_finalize,
+        vf_multilingual_asr_push_pcm, vf_multilingual_asr_reset,
+        vf_multilingual_asr_set_hotwords_json, vf_multilingual_asr_vad_prob,
+        VfMultilingualAsrHandle,
+    };
+    use voxflow_hw::{auto_profile, ModelBundlePaths};
+
+    let (_, profile) = auto_profile().expect("auto_profile");
+    let Ok(bundles) = ModelBundlePaths::auto_discover(&profile) else {
+        return;
+    };
+
+    let mut asr: *mut VfMultilingualAsrHandle = ptr::null_mut();
+    assert_eq!(
+        unsafe { vf_multilingual_asr_create(ptr::null(), &mut asr) },
+        VF_OK
+    );
+    assert!(!asr.is_null());
+
+    let hotwords = r#"[{"canonical":"VoxFlow","aliases":[],"boost_score":3.5,"observation_count":1}]"#;
+    assert_eq!(
+        unsafe {
+            vf_multilingual_asr_set_hotwords_json(
+                asr,
+                hotwords.as_ptr().cast::<c_char>(),
+                hotwords.len(),
+            )
+        },
+        VF_OK
+    );
+
+    let silence = [0.0_f32; 512];
+    let mut prob: f32 = 1.0;
+    assert_eq!(
+        unsafe {
+            vf_multilingual_asr_vad_prob(asr, silence.as_ptr(), silence.len(), 16_000, &mut prob)
+        },
+        VF_OK
+    );
+    assert!(prob < 0.15, "expected low silence VAD prob, got {prob}");
+
+    let zh_wav = PcmWav::read_from_path(&bundles.models_root.join("sense-voice-int8/test_wavs/zh.wav"))
+        .expect("read zh.wav");
+    assert_eq!(unsafe { vf_multilingual_asr_reset(asr) }, VF_OK);
+
+    let mut partial_buf = vec![0u8; 4096];
+    let mut saw_zh_partial = false;
+    for chunk in zh_wav.samples.chunks(1_600) {
+        let mut written = 0usize;
+        assert_eq!(
+            unsafe {
+                vf_multilingual_asr_push_pcm(
+                    asr,
+                    chunk.as_ptr(),
+                    chunk.len(),
+                    zh_wav.sample_rate.as_u32(),
+                    partial_buf.as_mut_ptr().cast::<c_char>(),
+                    partial_buf.len(),
+                    &mut written,
+                )
+            },
+            VF_OK
+        );
+        if written > 0 {
+            saw_zh_partial = true;
+        }
+    }
+    assert!(saw_zh_partial, "expected live Chinese partial from Zipformer");
+
+    let mut tiny_buf = [0u8; 4];
+    let mut needed = 0usize;
+    assert_eq!(
+        unsafe {
+            vf_multilingual_asr_finalize(
+                asr,
+                tiny_buf.as_mut_ptr().cast::<c_char>(),
+                tiny_buf.len(),
+                &mut needed,
+            )
+        },
+        VF_ERR_BUFFER_TOO_SMALL
+    );
+    assert!(needed > 4);
+
+    let mut final_buf = vec![0u8; needed + 2];
+    let mut written = 0usize;
+    assert_eq!(
+        unsafe {
+            vf_multilingual_asr_finalize(
+                asr,
+                final_buf.as_mut_ptr().cast::<c_char>(),
+                final_buf.len(),
+                &mut written,
+            )
+        },
+        VF_OK
+    );
+    let zh_text = std::str::from_utf8(&final_buf[..written]).expect("valid utf8");
+    println!("[FFI ZH] '{zh_text}'");
+    assert!(
+        zh_text.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+        "expected Chinese Hanzi in '{zh_text}'"
+    );
+
+    let obama_wav = PcmWav::read_from_path(&bundles.models_root.join("test-wavs/Obama.wav"))
+        .expect("read Obama.wav");
+    let obama_start = 36 * 16_000;
+    let obama_end = (obama_start + 7 * 16_000).min(obama_wav.samples.len());
+    let obama_slice = &obama_wav.samples[obama_start..obama_end];
+
+    assert_eq!(unsafe { vf_multilingual_asr_reset(asr) }, VF_OK);
+    for chunk in obama_slice.chunks(1_600) {
+        let mut w = 0usize;
+        assert_eq!(
+            unsafe {
+                vf_multilingual_asr_push_pcm(
+                    asr,
+                    chunk.as_ptr(),
+                    chunk.len(),
+                    16_000,
+                    partial_buf.as_mut_ptr().cast::<c_char>(),
+                    partial_buf.len(),
+                    &mut w,
+                )
+            },
+            VF_OK
+        );
+    }
+    let mut obama_buf = vec![0u8; 4096];
+    let mut obama_written = 0usize;
+    assert_eq!(
+        unsafe {
+            vf_multilingual_asr_finalize(
+                asr,
+                obama_buf.as_mut_ptr().cast::<c_char>(),
+                obama_buf.len(),
+                &mut obama_written,
+            )
+        },
+        VF_OK
+    );
+    let obama_text = std::str::from_utf8(&obama_buf[..obama_written]).expect("valid utf8");
+    println!("[FFI OBAMA @36s..43s] '{obama_text}'");
+    assert!(
+        obama_text.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 10,
+        "expected English words in Obama transcript, got '{obama_text}'"
+    );
+
+    unsafe {
+        vf_multilingual_asr_destroy(asr);
+    }
+}

@@ -1532,3 +1532,433 @@ pub unsafe extern "C" fn vf_session_pop_observation_json(
         Ok(())
     })
 }
+
+#[cfg(not(target_os = "ios"))]
+fn resample_ffi_pcm_to_16k(pcm: &[f32], src_hz: u32) -> Vec<f32> {
+    if pcm.is_empty() || src_hz == 0 {
+        return Vec::new();
+    }
+    if src_hz == 16_000 {
+        return pcm.to_vec();
+    }
+    let ratio = 16_000.0_f64 / f64::from(src_hz);
+    let out_len = ((pcm.len() as f64) * ratio).round().max(1.0) as usize;
+    let mut out = Vec::with_capacity(out_len);
+    for idx in 0..out_len {
+        let src_pos = (idx as f64) / ratio;
+        let lo = (src_pos as usize).min(pcm.len() - 1);
+        let hi = (lo + 1).min(pcm.len() - 1);
+        let frac = (src_pos - lo as f64) as f32;
+        out.push(pcm[lo] * (1.0 - frac) + pcm[hi] * frac);
+    }
+    out
+}
+
+fn write_ffi_utf8_output(
+    text: &str,
+    out_buf: *mut c_char,
+    out_cap: usize,
+    out_written: *mut usize,
+) -> Result<(), (i32, String)> {
+    if out_written.is_null() {
+        return Err((
+            VF_ERR_INVALID_VALUE,
+            "out_written pointer must not be NULL".to_owned(),
+        ));
+    }
+    let bytes = text.as_bytes();
+    let needed = bytes.len();
+    unsafe {
+        *out_written = needed;
+    }
+    if needed == 0 {
+        if !out_buf.is_null() && out_cap > 0 {
+            unsafe {
+                *out_buf = 0;
+            }
+        }
+        return Ok(());
+    }
+    if out_buf.is_null() || out_cap <= needed {
+        return Err((
+            VF_ERR_BUFFER_TOO_SMALL,
+            format!("buffer capacity {out_cap} too small for {needed} UTF-8 bytes (+ NUL)"),
+        ));
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf.cast::<u8>(), needed);
+        *out_buf.add(needed) = 0;
+    }
+    Ok(())
+}
+
+/// Opaque FFI handle owning a local multilingual `Silero VAD + Bilingual Zipformer + SenseVoiceSmall` engine.
+#[cfg(not(target_os = "ios"))]
+pub struct VfMultilingualAsrHandle {
+    frame_vad: voxflow_asr::NcnnSileroVad,
+    engine: voxflow_asr::NcnnSpeechEngine,
+    pending_overflow_partial: Option<String>,
+    pending_overflow_final: Option<String>,
+}
+
+/// Opaque FFI handle stub on iOS (`< 24 MB` keyboard extension target uses CoreML ANE directly).
+#[cfg(target_os = "ios")]
+pub struct VfMultilingualAsrHandle {
+    _private: [u8; 0],
+}
+
+#[cfg(not(target_os = "ios"))]
+unsafe fn mut_multilingual_handle<'a>(
+    handle: *mut VfMultilingualAsrHandle,
+) -> Result<&'a mut VfMultilingualAsrHandle, (i32, String)> {
+    if handle.is_null() {
+        return Err((
+            VF_ERR_INVALID_VALUE,
+            "VfMultilingualAsrHandle pointer is NULL".to_owned(),
+        ));
+    }
+    Ok(unsafe { &mut *handle })
+}
+
+/// Creates a zero-config multilingual ASR engine from `models_dir_utf8` (auto-discovers when `NULL` or empty).
+#[no_mangle]
+pub unsafe extern "C" fn vf_multilingual_asr_create(
+    models_dir_utf8: *const c_char,
+    out_handle: *mut *mut VfMultilingualAsrHandle,
+) -> i32 {
+    ffi_guard_status(|| {
+        if out_handle.is_null() {
+            return Err((
+                VF_ERR_INVALID_VALUE,
+                "out_handle pointer must not be NULL".to_owned(),
+            ));
+        }
+        unsafe {
+            *out_handle = ptr::null_mut();
+        }
+
+        #[cfg(target_os = "ios")]
+        {
+            let _ = models_dir_utf8;
+            Err((
+                VF_ERR_MODEL_LOAD,
+                "ncnn multilingual ASR engine is disabled on iOS".to_owned(),
+            ))
+        }
+
+        #[cfg(not(target_os = "ios"))]
+        {
+            let explicit_dir = unsafe { parse_opt_cstr(models_dir_utf8, "models_dir_utf8")? };
+            let (_, profile) = voxflow_hw::auto_profile().map_err(vox_err_tuple)?;
+            let paths = match explicit_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(dir_str) => {
+                    voxflow_hw::ModelBundlePaths::resolve(std::path::Path::new(dir_str), &profile)
+                }
+                None => voxflow_hw::ModelBundlePaths::auto_discover(&profile)
+                    .map_err(vox_err_tuple)?,
+            };
+
+            let frame_vad =
+                voxflow_asr::NcnnSileroVad::from_bundle(&profile, &paths).map_err(vox_err_tuple)?;
+            let engine =
+                voxflow_asr::NcnnSpeechEngine::from_bundle(profile, &paths).map_err(vox_err_tuple)?;
+            let boxed = Box::new(VfMultilingualAsrHandle {
+                frame_vad,
+                engine,
+                pending_overflow_partial: None,
+                pending_overflow_final: None,
+            });
+            unsafe {
+                *out_handle = Box::into_raw(boxed);
+            }
+            Ok(())
+        }
+    })
+}
+
+/// Destroys `handle` and releases loaded `ncnn` model weights (`NULL`-safe).
+#[no_mangle]
+pub unsafe extern "C" fn vf_multilingual_asr_destroy(handle: *mut VfMultilingualAsrHandle) {
+    ffi_guard_value((), || {
+        if !handle.is_null() {
+            unsafe {
+                drop(Box::from_raw(handle));
+            }
+        }
+    });
+}
+
+/// Evaluates Stage-0 Silero VAD speech probability in `[0.0, 1.0]` for a mono PCM Float32 frame.
+#[no_mangle]
+pub unsafe extern "C" fn vf_multilingual_asr_vad_prob(
+    handle: *mut VfMultilingualAsrHandle,
+    pcm_f32: *const f32,
+    sample_count: usize,
+    sample_rate_hz: u32,
+    out_speech_prob: *mut f32,
+) -> i32 {
+    ffi_guard_status(|| {
+        if out_speech_prob.is_null() {
+            return Err((
+                VF_ERR_INVALID_VALUE,
+                "out_speech_prob pointer must not be NULL".to_owned(),
+            ));
+        }
+
+        #[cfg(target_os = "ios")]
+        {
+            let _ = (handle, pcm_f32, sample_count, sample_rate_hz);
+            Err((
+                VF_ERR_MODEL_LOAD,
+                "ncnn multilingual ASR engine is disabled on iOS".to_owned(),
+            ))
+        }
+
+        #[cfg(not(target_os = "ios"))]
+        {
+            let asr = unsafe { mut_multilingual_handle(handle)? };
+            let sr = SampleRateHz::try_new(sample_rate_hz).map_err(vox_err_tuple)?;
+            if sample_count == 0 {
+                unsafe {
+                    *out_speech_prob = 0.0;
+                }
+                return Ok(());
+            }
+            if pcm_f32.is_null() {
+                return Err((
+                    VF_ERR_INVALID_VALUE,
+                    "pcm_f32 pointer is NULL with non-zero sample_count".to_owned(),
+                ));
+            }
+            let raw = unsafe { slice::from_raw_parts(pcm_f32, sample_count) };
+            let pcm_16k = if sr == SampleRateHz::PCM_16KHZ {
+                None
+            } else {
+                Some(resample_ffi_pcm_to_16k(raw, sr.as_u32()))
+            };
+            let samples = pcm_16k.as_deref().unwrap_or(raw);
+
+            let mut max_prob = 0.0_f32;
+            let mut offset = 0usize;
+            while offset + 512 <= samples.len() {
+                let dec = asr
+                    .frame_vad
+                    .process_frame(&samples[offset..offset + 512])
+                    .map_err(vox_err_tuple)?;
+                if dec.speech_probability > max_prob {
+                    max_prob = dec.speech_probability;
+                }
+                offset += 512;
+            }
+            if offset == 0 && !samples.is_empty() {
+                let mut padded = [0.0_f32; 512];
+                padded[..samples.len()].copy_from_slice(samples);
+                let dec = asr
+                    .frame_vad
+                    .process_frame(&padded)
+                    .map_err(vox_err_tuple)?;
+                max_prob = dec.speech_probability;
+            }
+            unsafe {
+                *out_speech_prob = max_prob.clamp(0.0, 1.0);
+            }
+            Ok(())
+        }
+    })
+}
+
+/// Resets streaming Zipformer encoder/decoder state, Silero VAD state, and utterance PCM buffers.
+#[no_mangle]
+pub unsafe extern "C" fn vf_multilingual_asr_reset(handle: *mut VfMultilingualAsrHandle) -> i32 {
+    ffi_guard_status(|| {
+        #[cfg(target_os = "ios")]
+        {
+            let _ = handle;
+            Err((
+                VF_ERR_MODEL_LOAD,
+                "ncnn multilingual ASR engine is disabled on iOS".to_owned(),
+            ))
+        }
+
+        #[cfg(not(target_os = "ios"))]
+        {
+            let asr = unsafe { mut_multilingual_handle(handle)? };
+            asr.pending_overflow_partial = None;
+            asr.pending_overflow_final = None;
+            asr.frame_vad.reset();
+            asr.engine.reset_stream().map_err(vox_err_tuple)?;
+            Ok(())
+        }
+    })
+}
+
+/// Pushes mono PCM Float32 audio into Bilingual Streaming Zipformer + VAD and writes partial UTF-8 text.
+#[no_mangle]
+pub unsafe extern "C" fn vf_multilingual_asr_push_pcm(
+    handle: *mut VfMultilingualAsrHandle,
+    pcm_f32: *const f32,
+    sample_count: usize,
+    sample_rate_hz: u32,
+    out_partial_utf8: *mut c_char,
+    out_cap: usize,
+    out_written: *mut usize,
+) -> i32 {
+    ffi_guard_status(|| {
+        if out_written.is_null() {
+            return Err((
+                VF_ERR_INVALID_VALUE,
+                "out_written pointer must not be NULL".to_owned(),
+            ));
+        }
+
+        #[cfg(target_os = "ios")]
+        {
+            let _ = (
+                handle,
+                pcm_f32,
+                sample_count,
+                sample_rate_hz,
+                out_partial_utf8,
+                out_cap,
+            );
+            Err((
+                VF_ERR_MODEL_LOAD,
+                "ncnn multilingual ASR engine is disabled on iOS".to_owned(),
+            ))
+        }
+
+        #[cfg(not(target_os = "ios"))]
+        {
+            let asr = unsafe { mut_multilingual_handle(handle)? };
+            if sample_count == 0 {
+                if let Some(pending) = asr.pending_overflow_partial.take() {
+                    if let Err(err) =
+                        write_ffi_utf8_output(&pending, out_partial_utf8, out_cap, out_written)
+                    {
+                        asr.pending_overflow_partial = Some(pending);
+                        return Err(err);
+                    }
+                    return Ok(());
+                }
+                return write_ffi_utf8_output("", out_partial_utf8, out_cap, out_written);
+            }
+            if pcm_f32.is_null() {
+                return Err((
+                    VF_ERR_INVALID_VALUE,
+                    "pcm_f32 pointer is NULL with non-zero sample_count".to_owned(),
+                ));
+            }
+            let sr = SampleRateHz::try_new(sample_rate_hz).map_err(vox_err_tuple)?;
+            let samples = unsafe { slice::from_raw_parts(pcm_f32, sample_count) };
+            let maybe_tx = asr
+                .engine
+                .push_audio(samples, sr)
+                .map_err(vox_err_tuple)?;
+            let partial = maybe_tx.map(|t| t.text).unwrap_or_default();
+            asr.pending_overflow_partial = None;
+            if let Err(err) = write_ffi_utf8_output(&partial, out_partial_utf8, out_cap, out_written)
+            {
+                if err.0 == VF_ERR_BUFFER_TOO_SMALL {
+                    asr.pending_overflow_partial = Some(partial);
+                }
+                return Err(err);
+            }
+            Ok(())
+        }
+    })
+}
+
+/// Finalizes the sealed utterance with SenseVoiceSmall (`VF_LANG_AUTO` `zh/en/ja/ko/yue`) and writes UTF-8 transcript bytes.
+#[no_mangle]
+pub unsafe extern "C" fn vf_multilingual_asr_finalize(
+    handle: *mut VfMultilingualAsrHandle,
+    out_final_utf8: *mut c_char,
+    out_cap: usize,
+    out_written: *mut usize,
+) -> i32 {
+    ffi_guard_status(|| {
+        if out_written.is_null() {
+            return Err((
+                VF_ERR_INVALID_VALUE,
+                "out_written pointer must not be NULL".to_owned(),
+            ));
+        }
+
+        #[cfg(target_os = "ios")]
+        {
+            let _ = (handle, out_final_utf8, out_cap);
+            Err((
+                VF_ERR_MODEL_LOAD,
+                "ncnn multilingual ASR engine is disabled on iOS".to_owned(),
+            ))
+        }
+
+        #[cfg(not(target_os = "ios"))]
+        {
+            let asr = unsafe { mut_multilingual_handle(handle)? };
+            let final_text = if let Some(cached) = asr.pending_overflow_final.take() {
+                cached
+            } else {
+                let tx = asr.engine.finish_utterance().map_err(vox_err_tuple)?;
+                asr.frame_vad.reset();
+                asr.pending_overflow_partial = None;
+                tx.text
+            };
+
+            if let Err(err) =
+                write_ffi_utf8_output(&final_text, out_final_utf8, out_cap, out_written)
+            {
+                if err.0 == VF_ERR_BUFFER_TOO_SMALL {
+                    asr.pending_overflow_final = Some(final_text);
+                }
+                return Err(err);
+            }
+            Ok(())
+        }
+    })
+}
+
+/// Configures user lexicon hotwords (UTF-8 JSON array of [`LexiconEntry`]) on the streaming decoder.
+#[no_mangle]
+pub unsafe extern "C" fn vf_multilingual_asr_set_hotwords_json(
+    handle: *mut VfMultilingualAsrHandle,
+    lexicon_json_utf8: *const c_char,
+    json_len: usize,
+) -> i32 {
+    ffi_guard_status(|| {
+        #[cfg(target_os = "ios")]
+        {
+            let _ = (handle, lexicon_json_utf8, json_len);
+            Err((
+                VF_ERR_MODEL_LOAD,
+                "ncnn multilingual ASR engine is disabled on iOS".to_owned(),
+            ))
+        }
+
+        #[cfg(not(target_os = "ios"))]
+        {
+            let asr = unsafe { mut_multilingual_handle(handle)? };
+            let json_str =
+                unsafe { parse_utf8_slice(lexicon_json_utf8, json_len, "lexicon_json")? };
+            let raw_entries: Vec<LexiconEntry> = if json_str.trim().is_empty() {
+                Vec::new()
+            } else {
+                serde_json::from_str(json_str).map_err(|err| {
+                    (
+                        VF_ERR_INVALID_VALUE,
+                        format!("invalid LexiconEntry JSON array: {err}"),
+                    )
+                })?
+            };
+            let enriched = UserLexicon::from_entries(raw_entries);
+            asr.engine
+                .set_hotwords(enriched.entries())
+                .map_err(vox_err_tuple)?;
+            Ok(())
+        }
+    })
+}

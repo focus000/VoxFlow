@@ -89,11 +89,39 @@ struct VoxMenuBarDropdownView: View {
     var body: some View {
         let isCapturing = (coordinator.hudSnapshot.state == .capturing)
 
-        Button(isCapturing ? "Stop Dictation (Esc)" : "Start Hands-Free Dictation (Fn × 2)") {
+        Button(isCapturing ? "Stop Dictation (Esc)" : coordinator.triggerShortcut.menuStartHandsFreeTitle) {
             coordinator.toggleHandsFreeFromMenu()
         }
 
         Divider()
+
+        Menu("Trigger Shortcut (\(coordinator.triggerShortcut.shortLabel))") {
+            ForEach(MacTriggerShortcut.presets, id: \.self) { preset in
+                Button {
+                    coordinator.triggerShortcut = preset
+                } label: {
+                    if coordinator.triggerShortcut == preset {
+                        Text("✓ \(preset.menuTitle)")
+                    } else {
+                        Text(preset.menuTitle)
+                    }
+                }
+            }
+
+            if case .customKey = coordinator.triggerShortcut {
+                Button {
+                    coordinator.isRecordingShortcut = false
+                } label: {
+                    Text("✓ \(coordinator.triggerShortcut.menuTitle)")
+                }
+            }
+
+            Divider()
+
+            Button("Record Custom Key…") {
+                _ = coordinator.openWelcomeWindowForShortcutRecording()
+            }
+        }
 
         Menu("Capsule Position") {
             ForEach(CapsulePlacementMode.allCases, id: \.self) { mode in
@@ -136,7 +164,7 @@ struct VoxMenuBarDropdownView: View {
     }
 }
 
-/// 15-second zero-config welcome card with one-click Microphone + On-Device Speech permission grant and inline live speech sandbox.
+/// 15-second zero-config welcome card with one-click trigger key switcher, Microphone + On-Device Speech permission grant, and inline live speech sandbox.
 public struct ZeroConfigWelcomeCardView: View {
     let coordinator: VoxFlowCoordinator
 
@@ -158,11 +186,31 @@ public struct ZeroConfigWelcomeCardView: View {
         )
     }
 
+    private var customButtonTitle: String {
+        if coordinator.isRecordingShortcut {
+            return "Press Key…"
+        }
+        if case .customKey(_, _, let label) = coordinator.triggerShortcut {
+            return label
+        }
+        return "Record Key…"
+    }
+
+    private var isCustomSelectedOrRecording: Bool {
+        if coordinator.isRecordingShortcut {
+            return true
+        }
+        if case .customKey = coordinator.triggerShortcut {
+            return true
+        }
+        return false
+    }
+
     public var body: some View {
         @Bindable var bindableCoordinator = coordinator
         let p = palette
 
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 10) {
                 Circle()
                     .fill(p.signalRec.swiftUIColor)
@@ -172,7 +220,7 @@ public struct ZeroConfigWelcomeCardView: View {
                     .tracking(AppleDesignTokens.titleTrackingPt)
                     .foregroundStyle(p.inkPrimary.swiftUIColor)
                 Spacer()
-                Text("100% Local ANE")
+                Text("100% Local")
                     .font(.system(size: AppleDesignTokens.microFontSizePt, weight: .medium))
                     .tracking(AppleDesignTokens.microTrackingPt)
                     .foregroundStyle(p.signalOk.swiftUIColor)
@@ -183,10 +231,84 @@ public struct ZeroConfigWelcomeCardView: View {
                     )
             }
 
-            Text("Hold Fn to speak, tap Fn to latch hands-on, or double-tap Fn for continuous paragraphs. Audio stays on your Mac.")
+            Text(coordinator.triggerShortcut.welcomeBodyCopy)
                 .font(.system(size: AppleDesignTokens.bodyFontSizePt))
                 .foregroundStyle(p.inkSecondary.swiftUIColor)
                 .fixedSize(horizontal: false, vertical: true)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text("Trigger Key")
+                        .font(.system(size: AppleDesignTokens.microFontSizePt, weight: .semibold))
+                        .tracking(AppleDesignTokens.microTrackingPt)
+                        .foregroundStyle(p.inkSecondary.swiftUIColor)
+                    if coordinator.isRecordingShortcut {
+                        Spacer()
+                        Text("Press F1-F20 or ⌘/⌥/⌃ + Key (Esc cancels)")
+                            .font(.system(size: AppleDesignTokens.microFontSizePt, weight: .medium))
+                            .foregroundStyle(p.signalRec.swiftUIColor)
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    ForEach(MacTriggerShortcut.presets, id: \.self) { preset in
+                        let selected = !coordinator.isRecordingShortcut && coordinator.triggerShortcut == preset
+                        Button {
+                            coordinator.triggerShortcut = preset
+                        } label: {
+                            Text(preset.shortLabel)
+                                .font(.system(size: AppleDesignTokens.microFontSizePt, weight: selected ? .semibold : .medium))
+                                .foregroundStyle(selected ? p.inkPrimary.swiftUIColor : p.inkSecondary.swiftUIColor)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .fill(selected ? p.signalOkSoft.swiftUIColor : p.surfaceCard.swiftUIColor)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .strokeBorder(
+                                            selected ? p.signalOk.swiftUIColor : p.borderHairline.swiftUIColor,
+                                            lineWidth: 1
+                                        )
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Button {
+                        coordinator.isRecordingShortcut.toggle()
+                    } label: {
+                        Text(customButtonTitle)
+                            .font(.system(size: AppleDesignTokens.microFontSizePt, weight: isCustomSelectedOrRecording ? .semibold : .medium))
+                            .foregroundStyle(
+                                coordinator.isRecordingShortcut
+                                    ? p.signalRec.swiftUIColor
+                                    : (isCustomSelectedOrRecording ? p.inkPrimary.swiftUIColor : p.inkSecondary.swiftUIColor)
+                            )
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(
+                                        coordinator.isRecordingShortcut
+                                            ? p.signalRecSoft.swiftUIColor
+                                            : (isCustomSelectedOrRecording ? p.signalOkSoft.swiftUIColor : p.surfaceCard.swiftUIColor)
+                                    )
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .strokeBorder(
+                                        coordinator.isRecordingShortcut
+                                            ? p.signalRec.swiftUIColor
+                                            : (isCustomSelectedOrRecording ? p.signalOk.swiftUIColor : p.borderHairline.swiftUIColor),
+                                        lineWidth: 1
+                                    )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
 
             HStack(spacing: 10) {
                 Button(permissionsGranted ? "Microphone & Speech Ready" : "Allow Microphone & On-Device Speech") {
@@ -200,7 +322,7 @@ public struct ZeroConfigWelcomeCardView: View {
                 .tint(permissionsGranted ? p.signalOk.swiftUIColor : p.signalRec.swiftUIColor)
 
                 if !coordinator.axInjector.isAccessibilityTrusted {
-                    Button("Enable Global Fn Shortcut") {
+                    Button(coordinator.triggerShortcut.enableAccessibilityButtonTitle) {
                         coordinator.axInjector.requestAccessibilityPrompt()
                     }
                     .buttonStyle(.bordered)
@@ -208,12 +330,12 @@ public struct ZeroConfigWelcomeCardView: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("Try right here. Hold Fn and say \"Send it tomorrow at 3, wait no, 4 pm\".")
+                Text(coordinator.triggerShortcut.welcomeTryPromptCopy)
                     .font(.system(size: AppleDesignTokens.microFontSizePt, weight: .medium))
                     .tracking(AppleDesignTokens.microTrackingPt)
                     .foregroundStyle(p.inkSecondary.swiftUIColor)
 
-                TextField("Hold Fn and speak…", text: $bindableCoordinator.welcomeSandboxText)
+                TextField(coordinator.triggerShortcut.welcomePlaceholderCopy, text: $bindableCoordinator.welcomeSandboxText)
                     .textFieldStyle(.plain)
                     .font(.system(size: AppleDesignTokens.bodyFontSizePt))
                     .padding(10)
@@ -242,7 +364,7 @@ public struct ZeroConfigWelcomeCardView: View {
             }
         }
         .padding(24)
-        .frame(width: 460)
+        .frame(width: 480)
         .background(p.surfaceCompanion.swiftUIColor)
         .onAppear {
             permissionsGranted = coordinator.audioEngine.isMicrophoneAuthorized

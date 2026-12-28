@@ -35,12 +35,15 @@ jobs:
       - name: Install from stdin like curl | sh
         run: sh < install.sh
 
-      - name: Assert installed bundles
+      - name: Assert installed bundles and multilingual speech models
         run: |
           test -d "/Library/Input Methods/VoxFlow.app"
           test -d "/Applications/VoxFlow.app"
           test -x "/Library/Input Methods/VoxFlow.app/Contents/MacOS/VoxFlowMac"
           test -x "/Applications/VoxFlow.app/Contents/MacOS/VoxFlowLauncher"
+          test -s "${HOME}/Library/Application Support/VoxFlow/models/sense-voice-int8/model.ncnn.bin"
+          test -s "${HOME}/Library/Application Support/VoxFlow/models/silero-vad/silero.ncnn.bin"
+          test -s "${HOME}/Library/Application Support/VoxFlow/models/streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.bin"
           INSTALLED="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "/Library/Input Methods/VoxFlow.app/Contents/Info.plist")"
           printf 'Installed CFBundleShortVersionString: %s\n' "${INSTALLED}"
           test "${INSTALLED}" = "${VOXFLOW_TAG#v}"
@@ -51,11 +54,14 @@ jobs:
           sh install.sh
           test -d "/Library/Input Methods/VoxFlow.app"
           test -d "/Applications/VoxFlow.app"
+          test -s "${HOME}/Library/Application Support/VoxFlow/models/sense-voice-int8/model.ncnn.bin"
 
       - name: Run repository install-macos.sh with latest tag resolution
         run: |
+          rm -rf "${HOME}/Library/Application Support/VoxFlow/models"
           bash platforms/macos/install-macos.sh | tee /tmp/vf-install-macos.log
           grep -F "VoxFlow ${VOXFLOW_TAG} installed" /tmp/vf-install-macos.log
+          test -s "${HOME}/Library/Application Support/VoxFlow/models/sense-voice-int8/model.ncnn.bin"
 
   linux:
     name: Ubuntu 24.04 install.sh (.deb and tarball)

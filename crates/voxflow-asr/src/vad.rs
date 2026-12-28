@@ -25,6 +25,11 @@ impl NcnnSileroVad {
     /// Loads Silero VAD using the zero-config model bundle directory for `profile`.
     pub fn from_profile(profile: &RuntimeProfile) -> VoxResult<Self> {
         let paths = ModelBundlePaths::auto_discover(profile)?;
+        Self::from_bundle(profile, &paths)
+    }
+
+    /// Loads Silero VAD from pre-resolved [`ModelBundlePaths`].
+    pub fn from_bundle(profile: &RuntimeProfile, paths: &ModelBundlePaths) -> VoxResult<Self> {
         let mut opt = ExecOptions::for_streaming(profile);
         opt.num_threads = 1;
         Self::from_paths(&paths.silero_vad_param, &paths.silero_vad_bin, opt)

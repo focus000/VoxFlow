@@ -31,7 +31,8 @@ let package = Package(
             name: "CoreMLANEBridge",
             path: "Sources/CoreMLANEBridge",
             swiftSettings: [
-                .swiftLanguageMode(.v6)
+                .swiftLanguageMode(.v6),
+                .unsafeFlags(["-I", ffiIncludePath])
             ],
             linkerSettings: [
                 .linkedFramework("CoreML"),
@@ -39,7 +40,14 @@ let package = Package(
                 .linkedFramework("IOSurface"),
                 .linkedFramework("Accelerate"),
                 .linkedFramework("AVFoundation"),
-                .linkedFramework("Speech")
+                .linkedFramework("Speech"),
+                .linkedFramework("Carbon"),
+                .unsafeFlags([
+                    "-L", universalLibPath,
+                    "-L", cargoReleaseLibPath,
+                    "-lvoxflow_ffi"
+                ]),
+                .linkedLibrary("c++")
             ]
         ),
         .target(
@@ -55,7 +63,8 @@ let package = Package(
                     "-L", universalLibPath,
                     "-L", cargoReleaseLibPath,
                     "-lvoxflow_ffi"
-                ])
+                ]),
+                .linkedLibrary("c++")
             ]
         ),
         .executableTarget(

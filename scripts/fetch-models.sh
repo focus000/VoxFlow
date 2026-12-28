@@ -14,6 +14,14 @@ mkdir -p \
   "${MODELS_DIR}/streaming-zipformer-small" \
   "${MODELS_DIR}/test-wavs"
 
+file_size_bytes() {
+  if stat -c%s "$1" >/dev/null 2>&1; then
+    stat -c%s "$1"
+  else
+    stat -f%z "$1"
+  fi
+}
+
 fetch_file() {
   local url="$1"
   local dest="$2"
@@ -21,7 +29,7 @@ fetch_file() {
 
   if [[ -f "${dest}" ]]; then
     local existing_size
-    existing_size="$(stat -c%s "${dest}")"
+    existing_size="$(file_size_bytes "${dest}")"
     if (( existing_size >= min_bytes )); then
       echo "[ok] cached ${dest} (${existing_size} bytes)"
       return 0
@@ -33,7 +41,7 @@ fetch_file() {
   echo "[fetch] ${url} -> ${dest}"
   curl -fL --retry 4 --retry-delay 2 --connect-timeout 20 -o "${tmp}" "${url}"
   local downloaded_size
-  downloaded_size="$(stat -c%s "${tmp}")"
+  downloaded_size="$(file_size_bytes "${tmp}")"
   if (( downloaded_size < min_bytes )); then
     rm -f "${tmp}"
     echo "[error] ${dest} too small (${downloaded_size} < ${min_bytes} bytes)" >&2
@@ -126,10 +134,13 @@ clone_shallow_idempotent() {
   fi
 }
 
-NCNN_SDK_URL="https://github.com/Tencent/ncnn/releases/download/20261020/ncnn-20261020-ubuntu-2404.zip"
-NCNN_SDK_ZIP="${CACHE_DIR}/ncnn-20261020-ubuntu-2404.zip"
-fetch_file "${NCNN_SDK_URL}" "${NCNN_SDK_ZIP}" 50000000
-extract_archive_flat "${NCNN_SDK_ZIP}" "${THIRD_PARTY_DIR}/ncnn-ubuntu-2404" "lib/libncnn.a"
+HOST_OS="$(uname -s)"
+if [[ "${HOST_OS}" != "Darwin" ]]; then
+  NCNN_SDK_URL="https://github.com/Tencent/ncnn/releases/download/20261020/ncnn-20261020-ubuntu-2404.zip"
+  NCNN_SDK_ZIP="${CACHE_DIR}/ncnn-20261020-ubuntu-2404.zip"
+  fetch_file "${NCNN_SDK_URL}" "${NCNN_SDK_ZIP}" 50000000
+  extract_archive_flat "${NCNN_SDK_ZIP}" "${THIRD_PARTY_DIR}/ncnn-ubuntu-2404" "lib/libncnn.a"
+fi
 
 clone_shallow_idempotent \
   "https://github.com/Tencent/ncnn.git" \
@@ -137,7 +148,7 @@ clone_shallow_idempotent \
   "CMakeLists.txt" \
   "20261020"
 
-if [[ -f "${THIRD_PARTY_DIR}/ncnn-src/.gitmodules" && ! -f "${THIRD_PARTY_DIR}/ncnn-src/glslang/CMakeLists.txt" ]]; then
+if [[ "${HOST_OS}" != "Darwin" && -f "${THIRD_PARTY_DIR}/ncnn-src/.gitmodules" && ! -f "${THIRD_PARTY_DIR}/ncnn-src/glslang/CMakeLists.txt" ]]; then
   echo "[submodule] initializing glslang in third_party/ncnn-src for Vulkan shader compilation"
   git -C "${THIRD_PARTY_DIR}/ncnn-src" submodule update --init --depth 1 glslang
 fi

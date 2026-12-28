@@ -270,6 +270,9 @@ jobs:
             echo "VOXFLOW_CODESIGN_IDENTITY=-" >> "${GITHUB_ENV}"
           fi
 
+      - name: Fetch C++ third-party sources and multilingual speech models
+        run: ./scripts/fetch-models.sh
+
       - name: Build universal VoxFlow.app and run macOS Swift & C99 FFI test suites
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
@@ -284,7 +287,7 @@ jobs:
             -I include \
             platforms/macos/Tests/verify_macos_ffi_bridge.c \
             platforms/macos/build/universal/libvoxflow_ffi.a \
-            -lm -lpthread -o /tmp/verify_macos_ffi_bridge
+            -lc++ -lm -lpthread -o /tmp/verify_macos_ffi_bridge
           /tmp/verify_macos_ffi_bridge
 
           swift test --package-path platforms/macos
@@ -487,7 +490,7 @@ jobs:
             printf -- '- Pin this release with `VOXFLOW_VERSION=%s` (sh) or `$env:VOXFLOW_VERSION=%s` (PowerShell).\n\n' "${TAG}" "'${TAG}'"
             printf '### Direct Native Installers\n\n'
             printf -- '- **macOS 15+ Universal (`arm64` + `x86_64`)**:\n'
-            printf -- '  - One-click `.pkg` installer (installs `/Applications/VoxFlow.app` in Launchpad, installs `/Library/Input Methods/VoxFlow.app`, auto-registers in macOS Input Sources, and opens the Welcome window automatically with built-in On-Device Apple ANE speech recognition + Rust `FastPolishEngine`): [`VoxFlow-%s-macos-universal.pkg`](%s/VoxFlow-%s-macos-universal.pkg)\n' "${TAG}" "${BASE_DL}" "${TAG}"
+            printf -- '  - One-click `.pkg` installer (installs `/Applications/VoxFlow.app` in Launchpad, installs `/Library/Input Methods/VoxFlow.app`, auto-registers in macOS Input Sources, supports conflict-free `Fn (Hold)` and 1-click `F5` / custom trigger shortcuts, and runs 100%% local multilingual Chinese + English `SenseVoiceSmall + Bilingual Zipformer` ASR + Rust `FastPolishEngine`): [`VoxFlow-%s-macos-universal.pkg`](%s/VoxFlow-%s-macos-universal.pkg)\n' "${TAG}" "${BASE_DL}" "${TAG}"
             printf -- '  - Disk image (`.dmg` with `VoxFlow-Installer.pkg` + `README.txt`): [`VoxFlow-%s-macos-universal.dmg`](%s/VoxFlow-%s-macos-universal.dmg)\n' "${TAG}" "${BASE_DL}" "${TAG}"
             printf -- '- **iOS 18+ (`arm64`, `A15..A19`, SideStore / AltStore / Feather / Sideloadly)**:\n'
             printf -- '  - Direct `.ipa` bundle (keep App Extensions enabled during sideloading): [`VoxFlow-%s-ios-arm64.ipa`](%s/VoxFlow-%s-ios-arm64.ipa)\n' "${TAG}" "${BASE_DL}" "${TAG}"

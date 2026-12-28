@@ -56,9 +56,13 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(voxflow_ncnn_bridge PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
 endif()
 
-find_package(OpenMP QUIET)
-if(OpenMP_CXX_FOUND)
-    target_link_libraries(voxflow_ncnn_bridge PRIVATE OpenMP::OpenMP_CXX)
+if(NOT APPLE)
+    find_package(OpenMP QUIET)
+    if(OpenMP_CXX_FOUND)
+        target_link_libraries(voxflow_ncnn_bridge PRIVATE OpenMP::OpenMP_CXX)
+    endif()
+else()
+    target_compile_options(voxflow_ncnn_bridge PRIVATE -Wno-unknown-pragmas)
 endif()
 
 set_target_properties(voxflow_ncnn_bridge PROPERTIES

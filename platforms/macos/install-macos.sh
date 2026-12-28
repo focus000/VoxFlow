@@ -52,32 +52,112 @@ if [[ "${VERSION}" != v* ]]; then
     VERSION="v${VERSION}"
 fi
 
+MODEL_FILES=(
+    "silero-vad/silero.ncnn.param"
+    "silero-vad/silero.ncnn.bin"
+    "sense-voice-int8/model.ncnn.param"
+    "sense-voice-int8/model.ncnn.bin"
+    "sense-voice-int8/tokens.txt"
+    "streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.param"
+    "streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.bin"
+    "streaming-zipformer-small/decoder_jit_trace-pnnx.ncnn.param"
+    "streaming-zipformer-small/decoder_jit_trace-pnnx.ncnn.bin"
+    "streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.param"
+    "streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.bin"
+    "streaming-zipformer-small/tokens.txt"
+)
+
+models_complete() {
+    local dir="$1"
+    [[ -d "${dir}" ]] || return 1
+    for rel in "${MODEL_FILES[@]}"; do
+        [[ -s "${dir}/${rel}" ]] || return 1
+    done
+    return 0
+}
+
 BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 PKG_NAME="VoxFlow-${VERSION}-macos-universal.pkg"
+MODELS_NAME="voxflow-models-ncnn-${VERSION}.tar.gz"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/vf-install-mac.XXXXXX")"
 trap 'rm -rf "${WORK_DIR}"' EXIT
 
 PKG_PATH="${WORK_DIR}/${PKG_NAME}"
+MODELS_TAR_PATH="${WORK_DIR}/${MODELS_NAME}"
 SUMS_PATH="${WORK_DIR}/SHA256SUMS.txt"
+
+HAVE_SUMS=0
+if curl -fsSL --retry 2 --connect-timeout 15 -o "${SUMS_PATH}" "${BASE_URL}/SHA256SUMS.txt"; then
+    HAVE_SUMS=1
+fi
+
+verify_asset_sha256() {
+    local asset_name="$1"
+    local asset_path="$2"
+    if [[ "${HAVE_SUMS}" -eq 1 ]]; then
+        local expected_sha
+        expected_sha="$(awk -v f="${asset_name}" '$2 == f || $2 == ("*" f) {print $1; exit}' "${SUMS_PATH}")"
+        if [[ -n "${expected_sha}" ]]; then
+            local actual_sha
+            actual_sha="$(shasum -a 256 "${asset_path}" | awk '{print $1}')"
+            if [[ "${actual_sha}" != "${expected_sha}" ]]; then
+                printf 'install-macos.sh: SHA-256 mismatch for %s (expected %s, got %s)\n' "${asset_name}" "${expected_sha}" "${actual_sha}" >&2
+                exit 1
+            fi
+        fi
+    fi
+}
 
 printf 'Downloading %s from GitHub Release %s...\n' "${PKG_NAME}" "${VERSION}"
 curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 \
     -o "${PKG_PATH}" "${BASE_URL}/${PKG_NAME}"
+verify_asset_sha256 "${PKG_NAME}" "${PKG_PATH}"
 
-if curl -fsSL --retry 2 --connect-timeout 15 -o "${SUMS_PATH}" "${BASE_URL}/SHA256SUMS.txt"; then
-    EXPECTED_SHA="$(awk -v f="${PKG_NAME}" '$2 == f || $2 == ("*" f) {print $1; exit}' "${SUMS_PATH}")"
-    if [[ -n "${EXPECTED_SHA}" ]]; then
-        ACTUAL_SHA="$(shasum -a 256 "${PKG_PATH}" | awk '{print $1}')"
-        if [[ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]]; then
-            printf 'install-macos.sh: SHA-256 mismatch for %s (expected %s, got %s)\n' "${PKG_NAME}" "${EXPECTED_SHA}" "${ACTUAL_SHA}" >&2
-            exit 1
-        fi
+if [[ "$(id -u)" -eq 0 ]]; then
+    MODELS_DST="/Library/Application Support/VoxFlow/models"
+else
+    MODELS_DST="${HOME}/Library/Application Support/VoxFlow/models"
+fi
+
+if models_complete "${MODELS_DST}"; then
+    printf 'Multilingual speech models already installed at %s\n' "${MODELS_DST}"
+else
+    printf 'Downloading %s from GitHub Release %s...\n' "${MODELS_NAME}" "${VERSION}"
+    curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 \
+        -o "${MODELS_TAR_PATH}" "${BASE_URL}/${MODELS_NAME}"
+    verify_asset_sha256 "${MODELS_NAME}" "${MODELS_TAR_PATH}"
+
+    mkdir -p "$(dirname "${MODELS_DST}")"
+    STAGE_MODELS="${MODELS_DST}.tmp.$$"
+    rm -rf "${STAGE_MODELS}"
+    mkdir -p "${STAGE_MODELS}"
+    tar -xzf "${MODELS_TAR_PATH}" -C "${STAGE_MODELS}"
+    rm -f "${MODELS_TAR_PATH}"
+    if [[ -d "${STAGE_MODELS}/models/silero-vad" ]]; then
+        mv "${STAGE_MODELS}/models" "${STAGE_MODELS}.inner"
+        rm -rf "${STAGE_MODELS}"
+        mv "${STAGE_MODELS}.inner" "${STAGE_MODELS}"
     fi
+    if ! models_complete "${STAGE_MODELS}"; then
+        rm -rf "${STAGE_MODELS}"
+        printf 'install-macos.sh: %s is missing required model files\n' "${MODELS_NAME}" >&2
+        exit 1
+    fi
+    rm -rf "${MODELS_DST}"
+    mv "${STAGE_MODELS}" "${MODELS_DST}"
+    if [[ "$(id -u)" -eq 0 ]]; then
+        chmod -R a+rX "/Library/Application Support/VoxFlow"
+    fi
+    printf 'Multilingual speech models installed at %s\n' "${MODELS_DST}"
 fi
 
 if [[ "${MODE}" == "system" ]]; then
     printf 'Installing VoxFlow into /Applications/VoxFlow.app and /Library/Input Methods/VoxFlow.app...\n'
-    sudo /usr/sbin/installer -pkg "${PKG_PATH}" -target /
+    if [[ "$(id -u)" -eq 0 ]]; then
+        /usr/sbin/installer -pkg "${PKG_PATH}" -target /
+    else
+        sudo /usr/sbin/installer -pkg "${PKG_PATH}" -target /
+    fi
     TARGET_APP="/Library/Input Methods/VoxFlow.app"
 else
     EXPAND_DIR="${WORK_DIR}/expanded"

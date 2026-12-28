@@ -363,6 +363,56 @@ int32_t vf_session_pop_observation_json(
     size_t *out_written
 );
 
+/** Opaque handle owning a local multilingual `Silero VAD + Bilingual Zipformer + SenseVoiceSmall` engine. */
+typedef struct VfMultilingualAsrHandle VfMultilingualAsrHandle;
+
+/** Creates a zero-config multilingual ASR engine from `models_dir_utf8` (auto-discovers when `NULL` or empty). */
+int32_t vf_multilingual_asr_create(
+    const char *models_dir_utf8,
+    VfMultilingualAsrHandle **out_handle
+);
+
+/** Destroys `handle` and releases loaded `ncnn` model weights (`NULL`-safe). */
+void vf_multilingual_asr_destroy(VfMultilingualAsrHandle *handle);
+
+/** Evaluates Stage-0 Silero VAD speech probability in `[0.0, 1.0]` for a mono PCM Float32 frame. */
+int32_t vf_multilingual_asr_vad_prob(
+    VfMultilingualAsrHandle *handle,
+    const float *pcm_f32,
+    size_t sample_count,
+    uint32_t sample_rate_hz,
+    float *out_speech_prob
+);
+
+/** Resets streaming Zipformer encoder/decoder state, Silero VAD state, and utterance PCM buffers. */
+int32_t vf_multilingual_asr_reset(VfMultilingualAsrHandle *handle);
+
+/** Pushes mono PCM Float32 audio into Bilingual Streaming Zipformer + VAD and writes partial UTF-8 text. */
+int32_t vf_multilingual_asr_push_pcm(
+    VfMultilingualAsrHandle *handle,
+    const float *pcm_f32,
+    size_t sample_count,
+    uint32_t sample_rate_hz,
+    char *out_partial_utf8,
+    size_t out_cap,
+    size_t *out_written
+);
+
+/** Finalizes the sealed utterance with SenseVoiceSmall (`VF_LANG_AUTO` `zh/en/ja/ko/yue`) and writes UTF-8 transcript bytes. */
+int32_t vf_multilingual_asr_finalize(
+    VfMultilingualAsrHandle *handle,
+    char *out_final_utf8,
+    size_t out_cap,
+    size_t *out_written
+);
+
+/** Configures user lexicon hotwords (UTF-8 JSON array of `LexiconEntry`) on the streaming decoder. */
+int32_t vf_multilingual_asr_set_hotwords_json(
+    VfMultilingualAsrHandle *handle,
+    const char *lexicon_json_utf8,
+    size_t json_len
+);
+
 #ifdef __cplusplus
 }
 #endif

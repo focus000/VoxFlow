@@ -34,6 +34,10 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.voxflow.macos.CoreMLANEBridge
         DEFINES_MODULE: YES
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lvoxflow_ffi"
+          - "-lc++"
     dependencies:
       - sdk: CoreML.framework
       - sdk: CoreVideo.framework
@@ -41,6 +45,7 @@ targets:
       - sdk: Accelerate.framework
       - sdk: AVFoundation.framework
       - sdk: Speech.framework
+      - sdk: Carbon.framework
 
   RustCoreBridge:
     type: framework
@@ -54,6 +59,7 @@ targets:
         OTHER_LDFLAGS:
           - "$(inherited)"
           - "-lvoxflow_ffi"
+          - "-lc++"
     dependencies:
       - target: CoreMLANEBridge
 
@@ -75,6 +81,7 @@ targets:
         OTHER_LDFLAGS:
           - "$(inherited)"
           - "-lvoxflow_ffi"
+          - "-lc++"
     dependencies:
       - target: CoreMLANEBridge
       - target: RustCoreBridge

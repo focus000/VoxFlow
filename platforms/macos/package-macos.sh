@@ -196,7 +196,7 @@ VoxFlow ${VERSION} (macOS 15+ Universal arm64 + x86_64)
 1-Click Launchpad + Input Method Install:
   1. Double-click VoxFlow-Installer.pkg (or right-click -> Open on unnotarized builds).
   2. The installer places VoxFlow in /Applications/VoxFlow.app (visible in Launchpad and Spotlight), installs the InputMethodKit engine in /Library/Input Methods/VoxFlow.app, registers VoxFlow in macOS Input Sources, and opens the Welcome to VoxFlow window automatically.
-  3. Click "Allow Microphone & On-Device Speech" in the Welcome window, then hold Fn in any text field to speak.
+  3. Click "Allow Microphone & On-Device Speech" in the Welcome window, pick F5 or Fn (Hold) as your trigger key, and speak Chinese or English in any text field.
 EOF
 
 rm -f "${DMG_OUT}"

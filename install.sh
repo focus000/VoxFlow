@@ -124,14 +124,16 @@ models_complete() {
     return 0
 }
 
-install_models() {
-    models_dst="${XDG_DATA_HOME:-${HOME}/.local/share}/voxflow/models"
+install_models_to() {
+    models_dst="$1"
     if models_complete "${models_dst}"; then
         say "models already present in ${models_dst}"
         return 0
     fi
     bundle="voxflow-models-ncnn-${TAG}.tar.gz"
     fetch_release_asset "${bundle}"
+    models_parent="$(dirname "${models_dst}")"
+    mkdir -p "${models_parent}"
     stage="${models_dst}.tmp.$$"
     rm -rf "${stage}"
     mkdir -p "${stage}"
@@ -148,6 +150,21 @@ install_models() {
     say "models installed in ${models_dst}"
 }
 
+install_models() {
+    install_models_to "${XDG_DATA_HOME:-${HOME}/.local/share}/voxflow/models"
+}
+
+install_macos_models() {
+    if [ "$(id -u)" -eq 0 ]; then
+        mac_models_dst="/Library/Application Support/VoxFlow/models"
+        install_models_to "${mac_models_dst}"
+        chmod -R a+rX "/Library/Application Support/VoxFlow"
+    else
+        mac_models_dst="${HOME}/Library/Application Support/VoxFlow/models"
+        install_models_to "${mac_models_dst}"
+    fi
+}
+
 enable_user_service() {
     command -v systemctl >/dev/null 2>&1 || return 0
     systemctl --user show-environment >/dev/null 2>&1 || return 0
@@ -159,6 +176,7 @@ enable_user_service() {
 install_macos() {
     pkg="VoxFlow-${TAG}-macos-universal.pkg"
     fetch_release_asset "${pkg}"
+    install_macos_models
     say "running installer(8), sudo may ask for your password"
     as_root /usr/sbin/installer -pkg "${WORK}/${pkg}" -target /
     say "VoxFlow ${TAG} installed in /Applications/VoxFlow.app and /Library/Input Methods/VoxFlow.app"

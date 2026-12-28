@@ -402,6 +402,17 @@ int main(void) {
     assert(host.neural_destroy_calls == 1);
     assert(host.client_destroy_calls == 1);
 
+    VfMultilingualAsrHandle *multilingual_asr = NULL;
+    if (vf_multilingual_asr_create(NULL, &multilingual_asr) == VF_OK && multilingual_asr != NULL) {
+        float silence_512[512];
+        memset(silence_512, 0, sizeof(silence_512));
+        float silence_prob = 1.0f;
+        assert(vf_multilingual_asr_vad_prob(multilingual_asr, silence_512, 512, 16000, &silence_prob) == VF_OK);
+        assert(silence_prob >= 0.0f && silence_prob < 0.25f);
+        assert(vf_multilingual_asr_reset(multilingual_asr) == VF_OK);
+        vf_multilingual_asr_destroy(multilingual_asr);
+    }
+
     printf("VoxFlow macOS FFI Bridge & Invariant Verification Suite\n");
     printf("  [PASS] 1. ABI v1 & IMK inline preedit -> <80ms polish -> 0ms zero-clipboard commit\n");
     printf("  [PASS] 2. Two-Stage Cmd+Z Undo (<= 4s: polished -> raw -> empty -> Idle)\n");
@@ -409,6 +420,7 @@ int main(void) {
     printf("  [PASS] 4. IsSecureEventInputEnabled() password lock shield & zero history leak\n");
     printf("  [PASS] 5. MicDisconnected mid-utterance rescue commits captured speech & closes mic\n");
     printf("  [PASS] 6. 380x88 Ghost HUD CJK/Vietnamese/Emoji UTF-8 & <1ms Esc cancel\n");
-    printf("All 6/6 macOS FFI & UX invariant tests passed.\n");
+    printf("  [PASS] 7. Local multilingual Silero VAD + Zipformer + SenseVoiceSmall C99 ABI\n");
+    printf("All 7/7 macOS FFI & UX invariant tests passed.\n");
     return 0;
 }

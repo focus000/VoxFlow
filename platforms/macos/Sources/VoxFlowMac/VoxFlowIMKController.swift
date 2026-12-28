@@ -43,60 +43,16 @@ public final class VoxFlowIMKController: IMKInputController, @unchecked Sendable
     }
 
     public override func recognizedEvents(_ sender: Any!) -> Int {
-        let mask: NSEvent.EventTypeMask = [.keyDown, .flagsChanged]
+        let mask: NSEvent.EventTypeMask = [.keyDown, .keyUp, .flagsChanged]
         return Int(mask.rawValue)
     }
 
     public override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
         guard let event else { return false }
-        let eventType = event.type
-        let keyCode = Int(event.keyCode)
-        let modifierFlags = event.modifierFlags
         return MainActor.assumeIsolated {
-            handleMainActor(
-                eventType: eventType,
-                keyCode: keyCode,
-                modifierFlags: modifierFlags
-            )
+            VoxFlowCoordinator.shared.registerActiveIMKController(self)
+            return VoxFlowCoordinator.shared.globalTrigger.processNSEvent(event)
         }
-    }
-
-    @MainActor
-    private func handleMainActor(
-        eventType: NSEvent.EventType,
-        keyCode: Int,
-        modifierFlags: NSEvent.ModifierFlags
-    ) -> Bool {
-        VoxFlowCoordinator.shared.registerActiveIMKController(self)
-
-        if eventType == .flagsChanged {
-            if keyCode == kVK_Function || keyCode == 179 {
-                let pressed = modifierFlags.contains(.function)
-                VoxFlowCoordinator.shared.globalTrigger.handlePhysicalTriggerEdge(pressed: pressed)
-                return false
-            }
-            if keyCode == kVK_RightOption {
-                let pressed = modifierFlags.contains(.option)
-                VoxFlowCoordinator.shared.globalTrigger.handlePhysicalTriggerEdge(pressed: pressed)
-                return false
-            }
-            return false
-        }
-
-        guard eventType == .keyDown else { return false }
-        let flags = modifierFlags.intersection(.deviceIndependentFlagsMask)
-        let now = MonotonicMillis.now()
-
-        if keyCode == kVK_Escape {
-            return VoxFlowCoordinator.shared.handleEscapeKey(at: now)
-        }
-        if keyCode == kVK_Return || keyCode == kVK_ANSI_KeypadEnter {
-            return VoxFlowCoordinator.shared.handleEnterKey(at: now)
-        }
-        if keyCode == kVK_ANSI_Z && flags == .command {
-            return VoxFlowCoordinator.shared.handleUndoShortcut(at: now)
-        }
-        return false
     }
 
     /// Streams intermediate ASR ghost tokens inline at the editor caret with a `1px` dotted translucent underline (`opacity: 0.72`).

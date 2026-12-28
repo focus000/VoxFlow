@@ -16,6 +16,7 @@ public protocol VoxClientCallbackSink: AnyObject, Sendable {
 /// Thread-safe Swift 6.3 wrapper around `VfSessionHandle` (`include/voxflow.h`) bridging `CoreMLANERunner` and host IME/HUD callbacks.
 public final class VoxCoreSession: @unchecked Sendable {
     private let lock = NSRecursiveLock()
+    private let aneRunner: CoreMLANERunner?
     private var rawHandle: OpaquePointer?
 
     /// Verifies that the linked `libvoxflow_ffi` C99 ABI matches `VF_ABI_VERSION` (`1`).
@@ -35,6 +36,7 @@ public final class VoxCoreSession: @unchecked Sendable {
                 detail: "ABI mismatch: expected \(expectedABI), got \(actualABI)"
             )
         }
+        self.aneRunner = aneRunner
 
         var createdHandle: OpaquePointer?
 
@@ -97,6 +99,7 @@ public final class VoxCoreSession: @unchecked Sendable {
             }
             try Self.checkStatus(rc)
         }
+        aneRunner?.setHotwordsJSON(String(decoding: data, as: UTF8.self))
     }
 
     /// Starts session capture at `t = 0 ms` with the active editor & caret context snapshot.

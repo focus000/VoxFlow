@@ -1,5 +1,6 @@
 import AppKit
 import CoreMLANEBridge
+import CryptoKit
 import Foundation
 import Observation
 import RustCoreBridge
@@ -199,6 +200,22 @@ public final class VoxFlowCoordinator {
     public static let shared = VoxFlowCoordinator()
     public static let openWelcomeNotificationName = Notification.Name("com.voxflow.macos.openWelcome")
 
+    private static let modelAutoFetchGuard = OSAllocatedUnfairLock(initialState: false)
+    private static let requiredModelRelativeFiles: [String] = [
+        "silero-vad/silero.ncnn.param",
+        "silero-vad/silero.ncnn.bin",
+        "sense-voice-int8/model.ncnn.param",
+        "sense-voice-int8/model.ncnn.bin",
+        "sense-voice-int8/tokens.txt",
+        "streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.param",
+        "streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.bin",
+        "streaming-zipformer-small/decoder_jit_trace-pnnx.ncnn.param",
+        "streaming-zipformer-small/decoder_jit_trace-pnnx.ncnn.bin",
+        "streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.param",
+        "streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.bin",
+        "streaming-zipformer-small/tokens.txt"
+    ]
+
     public let aneRunner: CoreMLANERunner
     public let audioEngine: AudioCaptureEngine
     public let axInjector: AXContextInjector
@@ -206,12 +223,27 @@ public final class VoxFlowCoordinator {
     public let lexiconStore: UserLexiconStore
     public let capsuleStore: VoxCapsuleRenderStore
     public let capsuleWindowController: VoxCapsuleWindowController
+    public let userDefaults: UserDefaults
 
     public private(set) var hudSnapshot: HudCapsuleSnapshot = .idle
     public var placementMode: CapsulePlacementMode = .bottomCenter24pt {
         didSet {
             capsuleWindowController.placementMode = placementMode
             capsuleWindowController.apply(snapshot: hudSnapshot, caretScreenRect: activeCaretScreenRect)
+        }
+    }
+    public var triggerShortcut: MacTriggerShortcut {
+        didSet {
+            guard triggerShortcut != oldValue else { return }
+            isRecordingShortcut = false
+            globalTrigger.shortcut = triggerShortcut
+            triggerShortcut.save(to: userDefaults)
+        }
+    }
+    public var isRecordingShortcut: Bool = false {
+        didSet {
+            guard isRecordingShortcut != oldValue else { return }
+            globalTrigger.isRecordingCustomShortcut = isRecordingShortcut
         }
     }
     public var showWelcomeCard: Bool
@@ -250,23 +282,29 @@ public final class VoxFlowCoordinator {
         self.init(
             aneRunner: CoreMLANERunner(),
             enableHardwareAudioCapture: true,
-            customLexiconURL: nil
+            customLexiconURL: nil,
+            userDefaults: .standard
         )
     }
 
     public init(
         aneRunner: CoreMLANERunner,
         enableHardwareAudioCapture: Bool = true,
-        customLexiconURL: URL? = nil
+        customLexiconURL: URL? = nil,
+        userDefaults: UserDefaults = .standard,
+        environment: [String: String] = ProcessInfo.processInfo.environment
     ) {
+        let initialShortcut = MacTriggerShortcut.load(from: userDefaults, environment: environment)
         self.aneRunner = aneRunner
         self.audioEngine = AudioCaptureEngine(enableHardwareCapture: enableHardwareAudioCapture)
         self.axInjector = AXContextInjector()
-        self.globalTrigger = GlobalFnTrigger()
+        self.globalTrigger = GlobalFnTrigger(shortcut: initialShortcut)
         self.lexiconStore = UserLexiconStore(customFileURL: customLexiconURL)
         self.capsuleStore = VoxCapsuleRenderStore()
         self.capsuleWindowController = VoxCapsuleWindowController(store: capsuleStore)
-        self.showWelcomeCard = !UserDefaults.standard.bool(forKey: "com.voxflow.macos.welcomeCompleted")
+        self.userDefaults = userDefaults
+        self.triggerShortcut = initialShortcut
+        self.showWelcomeCard = !userDefaults.bool(forKey: "com.voxflow.macos.welcomeCompleted")
 
         let bridge = MainActorCallbackBridge(coordinator: self)
         self.callbackBridge = bridge
@@ -308,8 +346,15 @@ public final class VoxFlowCoordinator {
     public func bootstrapAsync() {
         globalTrigger.start()
         let runner = self.aneRunner
+        let log = self.logger
         Task {
             await runner.warmupModels()
+        }
+        let disableFetch = ProcessInfo.processInfo.environment["VOXFLOW_DISABLE_AUTO_MODEL_FETCH"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        if disableFetch.isEmpty || disableFetch == "0" || disableFetch == "false" {
+            Self.launchAutoModelFetchIfNeeded(runner: runner, logger: log)
         }
     }
 
@@ -328,6 +373,14 @@ public final class VoxFlowCoordinator {
         }
     }
 
+    /// Opens the Welcome window directly in one-click custom trigger shortcut recording mode.
+    @discardableResult
+    public func openWelcomeWindowForShortcutRecording() -> NSWindow {
+        let window = openWelcomeWindow()
+        isRecordingShortcut = true
+        return window
+    }
+
     /// Presents and activates the AppKit `NSWindow` hosting `ZeroConfigWelcomeCardView`.
     @discardableResult
     public func openWelcomeWindow() -> NSWindow {
@@ -341,8 +394,8 @@ public final class VoxFlowCoordinator {
             let contentRect = NSRect(
                 x: 0,
                 y: 0,
-                width: max(460, fitting.width),
-                height: max(310, fitting.height)
+                width: max(480, fitting.width),
+                height: max(360, fitting.height)
             )
             let created = NSWindow(
                 contentRect: contentRect,
@@ -377,13 +430,14 @@ public final class VoxFlowCoordinator {
 
     /// Closes the Welcome / Test Pad window cleanly without terminating the Menu Bar IME engine.
     public func closeWelcomeWindow() {
+        isRecordingShortcut = false
         showWelcomeCard = false
         welcomeWindow?.orderOut(nil)
     }
 
     public func completeWelcomeOnboarding() {
         showWelcomeCard = false
-        UserDefaults.standard.set(true, forKey: "com.voxflow.macos.welcomeCompleted")
+        userDefaults.set(true, forKey: "com.voxflow.macos.welcomeCompleted")
     }
 
     public func registerActiveIMKController(_ controller: VoxFlowIMKController) {
@@ -704,6 +758,215 @@ public final class VoxFlowCoordinator {
         globalTrigger.onUndoShortcutPressed = { [weak self] now in
             self?.handleUndoShortcut(at: now) ?? false
         }
+
+        globalTrigger.onCustomShortcutRecorded = { [weak self] recorded in
+            guard let self else { return }
+            self.isRecordingShortcut = false
+            if let recorded {
+                self.triggerShortcut = recorded
+            }
+        }
+    }
+
+    nonisolated private static func isModelDirectoryComplete(_ dir: URL) -> Bool {
+        let fm = FileManager.default
+        for rel in requiredModelRelativeFiles {
+            let fileURL = dir.appendingPathComponent(rel, isDirectory: false)
+            guard let attrs = try? fm.attributesOfItem(atPath: fileURL.path),
+                  let size = attrs[.size] as? NSNumber,
+                  size.int64Value > 0
+            else {
+                return false
+            }
+        }
+        return true
+    }
+
+    nonisolated private static func hasInstalledMultilingualModels() -> Bool {
+        var candidates: [URL] = []
+        if let envPath = ProcessInfo.processInfo.environment["VOXFLOW_MODELS_DIR"], !envPath.isEmpty {
+            candidates.append(URL(fileURLWithPath: envPath, isDirectory: true))
+        }
+        if let userAppSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            candidates.append(
+                userAppSupport
+                    .appendingPathComponent("VoxFlow", isDirectory: true)
+                    .appendingPathComponent("models", isDirectory: true)
+            )
+        }
+        candidates.append(URL(fileURLWithPath: "/Library/Application Support/VoxFlow/models", isDirectory: true))
+        if let bundled = Bundle.main.resourceURL?.appendingPathComponent("models", isDirectory: true) {
+            candidates.append(bundled)
+        }
+        candidates.append(
+            URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+                .appendingPathComponent("models", isDirectory: true)
+        )
+        return candidates.contains(where: isModelDirectoryComplete)
+    }
+
+    nonisolated private static func launchAutoModelFetchIfNeeded(
+        runner: CoreMLANERunner,
+        logger: Logger
+    ) {
+        guard !hasInstalledMultilingualModels() else { return }
+        let acquired = modelAutoFetchGuard.withLock { inFlight -> Bool in
+            guard !inFlight else { return false }
+            inFlight = true
+            return true
+        }
+        guard acquired else { return }
+
+        let bundleVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? ""
+        let repo = ProcessInfo.processInfo.environment["VOXFLOW_REPO"] ?? "focus000/VoxFlow"
+
+        Task.detached(priority: .utility) {
+            defer {
+                modelAutoFetchGuard.withLock { $0 = false }
+            }
+            guard !hasInstalledMultilingualModels() else { return }
+            guard let userSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+                return
+            }
+            let targetDir = userSupport
+                .appendingPathComponent("VoxFlow", isDirectory: true)
+                .appendingPathComponent("models", isDirectory: true)
+
+            var candidateTags: [String] = []
+            let cleanBundleVer = bundleVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanBundleVer.isEmpty {
+                candidateTags.append(cleanBundleVer.hasPrefix("v") ? cleanBundleVer : "v\(cleanBundleVer)")
+            }
+            if let latestTag = await resolveLatestReleaseTag(repo: repo),
+               !candidateTags.contains(latestTag)
+            {
+                candidateTags.append(latestTag)
+            }
+
+            for tag in candidateTags {
+                if await downloadAndInstallModelsArchive(repo: repo, tag: tag, targetDir: targetDir, logger: logger) {
+                    await runner.warmupModels()
+                    return
+                }
+            }
+        }
+    }
+
+    nonisolated private static func resolveLatestReleaseTag(repo: String) async -> String? {
+        guard let apiURL = URL(string: "https://api.github.com/repos/\(repo)/releases/latest") else {
+            return nil
+        }
+        var req = URLRequest(url: apiURL)
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.timeoutInterval = 20
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              http.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let tag = json["tag_name"] as? String,
+              tag.hasPrefix("v")
+        else {
+            return nil
+        }
+        return tag
+    }
+
+    nonisolated private static func downloadAndInstallModelsArchive(
+        repo: String,
+        tag: String,
+        targetDir: URL,
+        logger: Logger
+    ) async -> Bool {
+        let assetName = "voxflow-models-ncnn-\(tag).tar.gz"
+        guard let assetURL = URL(string: "https://github.com/\(repo)/releases/download/\(tag)/\(assetName)") else {
+            return false
+        }
+        let fm = FileManager.default
+        let tempWork = fm.temporaryDirectory.appendingPathComponent("vf-models-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? fm.removeItem(at: tempWork)
+        }
+
+        do {
+            try fm.createDirectory(at: tempWork, withIntermediateDirectories: true)
+            let (downloadedTmp, response) = try await URLSession.shared.download(from: assetURL)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                return false
+            }
+            let archivePath = tempWork.appendingPathComponent(assetName, isDirectory: false)
+            try fm.moveItem(at: downloadedTmp, to: archivePath)
+
+            if let sumsURL = URL(string: "https://github.com/\(repo)/releases/download/\(tag)/SHA256SUMS.txt"),
+               let (sumsData, sumsResp) = try? await URLSession.shared.data(from: sumsURL),
+               (sumsResp as? HTTPURLResponse)?.statusCode == 200,
+               let sumsText = String(data: sumsData, encoding: .utf8),
+               let expectedHex = parseExpectedSHA256(sumsText: sumsText, assetName: assetName)
+            {
+                let actualHex = try computeFileSHA256Hex(url: archivePath)
+                guard actualHex.caseInsensitiveCompare(expectedHex) == .orderedSame else {
+                    logger.error("Model bundle SHA-256 mismatch for \(assetName, privacy: .public)")
+                    return false
+                }
+            }
+
+            let unpackDir = tempWork.appendingPathComponent("unpacked", isDirectory: true)
+            try fm.createDirectory(at: unpackDir, withIntermediateDirectories: true)
+
+            let tarProc = Process()
+            tarProc.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+            tarProc.arguments = ["-xzf", archivePath.path, "-C", unpackDir.path]
+            try tarProc.run()
+            tarProc.waitUntilExit()
+            guard tarProc.terminationStatus == 0 else {
+                return false
+            }
+
+            let nestedModels = unpackDir.appendingPathComponent("models", isDirectory: true)
+            let resolvedStage = isModelDirectoryComplete(nestedModels) ? nestedModels : unpackDir
+            guard isModelDirectoryComplete(resolvedStage) else {
+                return false
+            }
+
+            let parentDir = targetDir.deletingLastPathComponent()
+            try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+            let atomicStage = parentDir.appendingPathComponent(".models.tmp.\(UUID().uuidString)", isDirectory: true)
+            try fm.moveItem(at: resolvedStage, to: atomicStage)
+            if fm.fileExists(atPath: targetDir.path) {
+                _ = try fm.replaceItemAt(targetDir, withItemAt: atomicStage)
+            } else {
+                try fm.moveItem(at: atomicStage, to: targetDir)
+            }
+            logger.info("Installed local multilingual speech models into \(targetDir.path, privacy: .public)")
+            return true
+        } catch {
+            logger.error("Background model fetch failed for \(tag, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return false
+        }
+    }
+
+    nonisolated private static func parseExpectedSHA256(sumsText: String, assetName: String) -> String? {
+        for rawLine in sumsText.split(whereSeparator: \.isNewline) {
+            let parts = rawLine.split(whereSeparator: \.isWhitespace)
+            guard parts.count >= 2 else { continue }
+            let fileToken = parts[1].hasPrefix("*") ? String(parts[1].dropFirst()) : String(parts[1])
+            if fileToken == assetName {
+                return String(parts[0])
+            }
+        }
+        return nil
+    }
+
+    nonisolated private static func computeFileSHA256Hex(url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer {
+            try? handle.close()
+        }
+        var hasher = SHA256()
+        while let chunk = try handle.read(upToCount: 1024 * 1024), !chunk.isEmpty {
+            hasher.update(data: chunk)
+        }
+        let digest = hasher.finalize()
+        return digest.map { String(format: "%02x", $0) }.joined()
     }
 
     nonisolated private static func makePCMFrameCallback(

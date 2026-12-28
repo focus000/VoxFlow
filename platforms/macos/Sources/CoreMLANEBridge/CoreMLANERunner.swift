@@ -1,9 +1,11 @@
 @preconcurrency import AVFoundation
 import Accelerate
+@preconcurrency import Carbon.HIToolbox
 import CoreML
 import Dispatch
 import Foundation
 @preconcurrency import Speech
+import VoxFlowFFI
 import os
 
 private final class OnDeviceSpeechHypothesisBox: @unchecked Sendable {
@@ -125,10 +127,11 @@ public struct SpeechTranscriberOverride: Sendable {
     }
 }
 
-/// CoreML Apple Neural Engine inference runner enforcing all 7 ANE rules on a dedicated serial DMA queue with built-in On-Device `SFSpeechRecognizer` fallback.
+/// CoreML Apple Neural Engine inference runner enforcing all 7 ANE rules on a dedicated serial DMA queue with built-in local multilingual `SenseVoiceSmall + Bilingual Zipformer + Silero VAD` and On-Device `SFSpeechRecognizer` fallback.
 public final class CoreMLANERunner: @unchecked Sendable {
     public let hardwareProfile: ANEHardwareProfile
     public let modelDirectory: URL
+    public let ncnnModelsDirectory: URL?
 
     private static let pcm16kMonoFormat = AVAudioFormat(
         commonFormat: .pcmFormatFloat32,
@@ -151,6 +154,8 @@ public final class CoreMLANERunner: @unchecked Sendable {
     private var finalASRModels: [FinalASRWindowBucket: MLModel] = [:]
     private var editTaggerModels: [PolishTokenBucket: MLModel] = [:]
     private var polishSLMModels: [PolishTokenBucket: MLModel] = [:]
+    private var multilingualASRHandle: OpaquePointer?
+    private var cachedHotwordsJSON: String = ""
     private var fallbackSpeechRecognizer: SFSpeechRecognizer?
     private var activeSpeechSession: ActiveOnDeviceSpeechSession?
 
@@ -195,9 +200,11 @@ public final class CoreMLANERunner: @unchecked Sendable {
     public init(
         hardwareProfile: ANEHardwareProfile = .probeCurrentHost(),
         modelDirectory: URL? = nil,
+        ncnnModelsDirectory: URL? = nil,
         speechOverride: SpeechTranscriberOverride? = nil
     ) {
         self.hardwareProfile = hardwareProfile
+        self.ncnnModelsDirectory = ncnnModelsDirectory
         self.speechOverride = speechOverride
         let cbQueue = OperationQueue()
         cbQueue.name = "com.voxflow.ane.speech.callbacks"
@@ -230,10 +237,30 @@ public final class CoreMLANERunner: @unchecked Sendable {
 
     deinit {
         activeSpeechSession?.cancel()
+        if let handle = multilingualASRHandle {
+            vf_multilingual_asr_destroy(handle)
+        }
         memoryPressureSource?.cancel()
     }
 
-    /// Warms up CoreML ANE `.mlmodelc` bundles or resolves the built-in On-Device ANE `SFSpeechRecognizer` off the main actor.
+    /// True when the local multilingual `SenseVoiceSmall + Bilingual Zipformer + Silero VAD` engine is loaded.
+    public var isMultilingualASRActive: Bool {
+        aneSerialQueue.sync {
+            ensureMultilingualASRLocked() != nil
+        }
+    }
+
+    /// Forwards serialized `UserLexiconEntry` JSON hotwords to the local multilingual streaming decoder.
+    public func setHotwordsJSON(_ json: String) {
+        aneSerialQueue.sync {
+            cachedHotwordsJSON = json
+            if let handle = multilingualASRHandle {
+                applyHotwordsLocked(handle: handle, json: json)
+            }
+        }
+    }
+
+    /// Warms up CoreML ANE `.mlmodelc` bundles, local multilingual `SenseVoiceSmall + Zipformer`, or On-Device `SFSpeechRecognizer` off the main actor.
     public func warmupModels() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             aneSerialQueue.async { [weak self] in
@@ -243,7 +270,9 @@ public final class CoreMLANERunner: @unchecked Sendable {
                 }
                 self.loadModelsLocked()
                 if self.streamingASRModels.isEmpty && self.finalASRModels.isEmpty {
-                    _ = self.resolveOnDeviceRecognizerLocked()
+                    if self.ensureMultilingualASRLocked() == nil {
+                        _ = self.resolveOnDeviceRecognizerLocked()
+                    }
                 }
                 continuation.resume()
             }
@@ -274,11 +303,26 @@ public final class CoreMLANERunner: @unchecked Sendable {
             {
                 return min(1.0, max(0.0, prob))
             }
+            if speechOverride == nil,
+               let handle = multilingualASRHandle ?? ensureMultilingualASRLocked()
+            {
+                var prob: Float = 0.0
+                let rc = vf_multilingual_asr_vad_prob(
+                    handle,
+                    pcm.baseAddress,
+                    pcm.count,
+                    sampleRateHz,
+                    &prob
+                )
+                if rc == Int32(VF_OK.rawValue) {
+                    return min(1.0, max(0.0, prob))
+                }
+            }
             return computeSpectralEnergyVADLocked(pcm: pcm, sampleRateHz: sampleRateHz)
         }
     }
 
-    /// Resets streaming Parakeet-EOU `MLState`, active `SFSpeechAudioBufferRecognitionRequest`, and utterance PCM accumulator (`VfStreamResetFn`).
+    /// Resets streaming state, active `SFSpeechAudioBufferRecognitionRequest`, and utterance PCM accumulator (`VfStreamResetFn`).
     public func resetStream() {
         aneSerialQueue.sync {
             activeSpeechSession?.cancel()
@@ -287,6 +331,11 @@ public final class CoreMLANERunner: @unchecked Sendable {
             pendingStreamingPCM.removeAll(keepingCapacity: true)
             latestPartialText = ""
             speechOverride?.onReset()
+            if speechOverride == nil && !hasCustomCoreMLASRLocked(),
+               let handle = ensureMultilingualASRLocked()
+            {
+                _ = vf_multilingual_asr_reset(handle)
+            }
             if #available(macOS 15.0, *), let store = stateStoreBox as? StatefulANESnapshotStore,
                let model = streamingASRModels[.ms160]
             {
@@ -295,7 +344,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
         }
     }
 
-    /// Path A Streaming ASR callback (`VfStreamPushPcmFn`): dispatches static CoreML ANE buckets or built-in On-Device ANE `SFSpeechRecognizer`.
+    /// Path A Streaming ASR callback (`VfStreamPushPcmFn`): dispatches static CoreML ANE buckets, local multilingual `Bilingual Zipformer`, or On-Device `SFSpeechRecognizer`.
     public func pushStreamingPCM(pcm: UnsafeBufferPointer<Float>, sampleRateHz: UInt32) -> String {
         guard !pcm.isEmpty else { return "" }
         return aneSerialQueue.sync {
@@ -308,6 +357,17 @@ public final class CoreMLANERunner: @unchecked Sendable {
                 return latestPartialText
             }
             if !hasCustomCoreMLASRLocked() {
+                if let handle = ensureMultilingualASRLocked() {
+                    let partial = pushToMultilingualASRLocked(
+                        handle: handle,
+                        pcm: pcm,
+                        sampleRateHz: sampleRateHz
+                    )
+                    if !partial.isEmpty {
+                        latestPartialText = partial
+                    }
+                    return latestPartialText
+                }
                 return pushToOnDeviceSpeechFrameworkLocked(samples16k: normalized)
             }
 
@@ -338,7 +398,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
         }
     }
 
-    /// Path B Final Utterance ASR callback (`VfFinalTranscribeFn`): runs SenseVoiceSmall `{5s, 15s}` bucket or seals On-Device ANE `SFSpeechRecognizer`.
+    /// Path B Final Utterance ASR callback (`VfFinalTranscribeFn`): runs CoreML `{5s, 15s}` bucket, local multilingual `SenseVoiceSmall` (`VF_LANG_AUTO`), or On-Device `SFSpeechRecognizer`.
     public func transcribeFinalUtterance() -> String {
         aneSerialQueue.sync {
             defer {
@@ -351,11 +411,22 @@ public final class CoreMLANERunner: @unchecked Sendable {
                 latestPartialText = resolved
                 return resolved
             }
+            if !hasCustomCoreMLASRLocked(),
+               let handle = multilingualASRHandle ?? ensureMultilingualASRLocked()
+            {
+                accumulatedSegmentPCM.removeAll(keepingCapacity: true)
+                let recognized = finalizeMultilingualASRLocked(handle: handle)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolved = recognized.isEmpty ? latestPartialText : recognized
+                latestPartialText = resolved
+                logger.debug("Local multilingual SenseVoiceSmall utterance completed (transcript=\(resolved, privacy: .private))")
+                return resolved
+            }
             if let session = activeSpeechSession {
                 activeSpeechSession = nil
                 accumulatedSegmentPCM.removeAll(keepingCapacity: true)
                 session.request.endAudio()
-                session.hypothesisBox.waitForCompletion(timeoutMillis: 75)
+                session.hypothesisBox.waitForCompletion(timeoutMillis: 250)
                 let recognized = session.hypothesisBox.currentText().trimmingCharacters(in: .whitespacesAndNewlines)
                 session.task.cancel()
                 let resolved = recognized.isEmpty ? latestPartialText : recognized
@@ -446,6 +517,230 @@ public final class CoreMLANERunner: @unchecked Sendable {
         }
     }
 
+    /// Normalizes user preferred languages and enabled macOS keyboard input sources into prioritized `SFSpeechRecognizer` locale identifiers.
+    public static func prioritizedSpeechLocaleIdentifiers(
+        preferredLanguages: [String],
+        inputSourceLanguages: [String],
+        supportedLocaleIdentifiers: Set<String>
+    ) -> [String] {
+        let normalizedSupportedMap: [String: String] = Dictionary(
+            uniqueKeysWithValues: supportedLocaleIdentifiers.map { raw in
+                (raw.replacingOccurrences(of: "_", with: "-").lowercased(), raw)
+            }
+        )
+
+        func matchSupported(_ tag: String) -> String? {
+            let canonical = normalizeSpeechBCP47Tag(tag)
+            let lower = canonical.lowercased()
+            if let exact = normalizedSupportedMap[lower] {
+                return exact
+            }
+            let langPrefix = lower.split(separator: "-").first.map(String.init) ?? lower
+            if langPrefix == "zh" {
+                return normalizedSupportedMap["zh-cn"]
+                    ?? normalizedSupportedMap["zh-tw"]
+                    ?? normalizedSupportedMap["zh-hk"]
+            }
+            if langPrefix == "en" {
+                return normalizedSupportedMap["en-us"]
+                    ?? normalizedSupportedMap["en-gb"]
+            }
+            return normalizedSupportedMap
+                .first { $0.key == langPrefix || $0.key.hasPrefix(langPrefix + "-") }?
+                .value
+        }
+
+        var ordered: [String] = []
+        func appendUnique(_ rawTag: String) {
+            let resolved = supportedLocaleIdentifiers.isEmpty
+                ? normalizeSpeechBCP47Tag(rawTag)
+                : (matchSupported(rawTag) ?? "")
+            guard !resolved.isEmpty, !ordered.contains(resolved) else { return }
+            ordered.append(resolved)
+        }
+
+        for srcLang in inputSourceLanguages {
+            let norm = normalizeSpeechBCP47Tag(srcLang).lowercased()
+            if norm.hasPrefix("zh-") || norm.hasPrefix("yue") {
+                appendUnique(srcLang)
+            }
+        }
+        for pref in preferredLanguages {
+            appendUnique(pref)
+        }
+        for srcLang in inputSourceLanguages {
+            appendUnique(srcLang)
+        }
+        for fallback in ["zh-CN", "en-US", "zh-TW", "zh-HK"] {
+            appendUnique(fallback)
+        }
+        return ordered
+    }
+
+    private static func normalizeSpeechBCP47Tag(_ raw: String) -> String {
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "_", with: "-")
+        let lower = cleaned.lowercased()
+        if lower.hasPrefix("zh-hans") || lower.hasPrefix("zh-cn") || lower.hasPrefix("zh-sg") || lower.hasPrefix("wuu") {
+            return "zh-CN"
+        }
+        if lower.hasPrefix("zh-hant-hk") || lower.hasPrefix("zh-hant-mo")
+            || lower.hasPrefix("zh-hk") || lower.hasPrefix("zh-mo") || lower.hasPrefix("yue")
+        {
+            return "zh-HK"
+        }
+        if lower.hasPrefix("zh-hant") || lower.hasPrefix("zh-tw") {
+            return "zh-TW"
+        }
+        if lower == "zh" {
+            return "zh-CN"
+        }
+        if lower == "en" {
+            return "en-US"
+        }
+        return cleaned
+    }
+
+    private static func queryEnabledKeyboardInputSourceLanguages() -> [String] {
+        let filter: [String: Any] = [
+            kTISPropertyInputSourceCategory as String: kTISCategoryKeyboardInputSource as String,
+            kTISPropertyInputSourceIsEnabled as String: true
+        ]
+        guard let unmanagedList = TISCreateInputSourceList(filter as CFDictionary, false) else {
+            return []
+        }
+        let cfList = unmanagedList.takeRetainedValue()
+        let count = CFArrayGetCount(cfList)
+        guard count > 0 else { return [] }
+
+        var collected: [String] = []
+        for idx in 0..<count {
+            guard let itemPtr = CFArrayGetValueAtIndex(cfList, idx) else { continue }
+            let source = unsafeBitCast(itemPtr, to: TISInputSource.self)
+            var sourceID = ""
+            if let idPtr = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) {
+                sourceID = Unmanaged<CFString>.fromOpaque(idPtr).takeUnretainedValue() as String
+            }
+            if sourceID == "com.voxflow.inputmethod.macos" {
+                continue
+            }
+            let lowerID = sourceID.lowercased()
+            if lowerID.contains("scim") || lowerID.contains("pinyin") || lowerID.contains("shuangpin")
+                || lowerID.contains("wubi") || lowerID.contains("rime") || lowerID.contains("sogou")
+            {
+                collected.append("zh-Hans")
+            } else if lowerID.contains("cantonese") || lowerID.contains("jyutping") {
+                collected.append("zh-Hant-HK")
+            } else if lowerID.contains("tcim") || lowerID.contains("zhuyin") || lowerID.contains("cangjie") {
+                collected.append("zh-Hant")
+            }
+            if let langPtr = TISGetInputSourceProperty(source, kTISPropertyInputSourceLanguages),
+               let langs = Unmanaged<CFArray>.fromOpaque(langPtr).takeUnretainedValue() as? [String]
+            {
+                for lang in langs where lang != "mul" && !lang.isEmpty {
+                    collected.append(lang)
+                }
+            }
+        }
+        return collected
+    }
+
+    private func ensureMultilingualASRLocked() -> OpaquePointer? {
+        guard speechOverride == nil, !hasCustomCoreMLASRLocked() else {
+            return nil
+        }
+        if let existing = multilingualASRHandle {
+            return existing
+        }
+        var created: OpaquePointer?
+        let status: Int32
+        if let explicitPath = ncnnModelsDirectory?.path, !explicitPath.isEmpty {
+            status = explicitPath.withCString { cPath in
+                vf_multilingual_asr_create(cPath, &created)
+            }
+        } else {
+            status = vf_multilingual_asr_create(nil, &created)
+        }
+        guard status == Int32(VF_OK.rawValue), let handle = created else {
+            vf_clear_last_error()
+            return nil
+        }
+        multilingualASRHandle = handle
+        if !cachedHotwordsJSON.isEmpty {
+            applyHotwordsLocked(handle: handle, json: cachedHotwordsJSON)
+        }
+        logger.info("Initialized local multilingual SenseVoiceSmall + Bilingual Zipformer + Silero VAD engine")
+        return handle
+    }
+
+    private func applyHotwordsLocked(handle: OpaquePointer, json: String) {
+        let utf8 = Array(json.utf8)
+        _ = utf8.withUnsafeBufferPointer { buf -> Int32 in
+            guard let base = buf.baseAddress else {
+                return vf_multilingual_asr_set_hotwords_json(handle, nil, 0)
+            }
+            return base.withMemoryRebound(to: CChar.self, capacity: buf.count) { ptr in
+                vf_multilingual_asr_set_hotwords_json(handle, ptr, buf.count)
+            }
+        }
+        vf_clear_last_error()
+    }
+
+    private func pushToMultilingualASRLocked(
+        handle: OpaquePointer,
+        pcm: UnsafeBufferPointer<Float>,
+        sampleRateHz: UInt32
+    ) -> String {
+        guard let base = pcm.baseAddress, !pcm.isEmpty else { return "" }
+        var capacity = 2048
+        var written: Int = 0
+        var buffer = [CChar](repeating: 0, count: capacity)
+        var rc = vf_multilingual_asr_push_pcm(
+            handle,
+            base,
+            pcm.count,
+            sampleRateHz,
+            &buffer,
+            capacity,
+            &written
+        )
+        if rc == Int32(VF_ERR_BUFFER_TOO_SMALL.rawValue) && written > 0 {
+            capacity = written + 2
+            buffer = [CChar](repeating: 0, count: capacity)
+            written = 0
+            rc = vf_multilingual_asr_push_pcm(handle, nil, 0, sampleRateHz, &buffer, capacity, &written)
+        }
+        guard rc == Int32(VF_OK.rawValue), written > 0 else {
+            if rc != Int32(VF_OK.rawValue) {
+                vf_clear_last_error()
+            }
+            return ""
+        }
+        let bytes = buffer.prefix(min(written, buffer.count)).map { UInt8(bitPattern: $0) }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    private func finalizeMultilingualASRLocked(handle: OpaquePointer) -> String {
+        var capacity = 4096
+        var written: Int = 0
+        var buffer = [CChar](repeating: 0, count: capacity)
+        var rc = vf_multilingual_asr_finalize(handle, &buffer, capacity, &written)
+        if rc == Int32(VF_ERR_BUFFER_TOO_SMALL.rawValue) && written > 0 {
+            capacity = written + 2
+            buffer = [CChar](repeating: 0, count: capacity)
+            written = 0
+            rc = vf_multilingual_asr_finalize(handle, &buffer, capacity, &written)
+        }
+        guard rc == Int32(VF_OK.rawValue), written > 0 else {
+            if rc != Int32(VF_OK.rawValue) {
+                vf_clear_last_error()
+            }
+            return ""
+        }
+        let bytes = buffer.prefix(min(written, buffer.count)).map { UInt8(bitPattern: $0) }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
     private func hasCustomCoreMLASRLocked() -> Bool {
         if !streamingASRModels.isEmpty || !finalASRModels.isEmpty {
             return true
@@ -459,16 +754,19 @@ public final class CoreMLANERunner: @unchecked Sendable {
         if let existing = fallbackSpeechRecognizer, existing.isAvailable {
             return existing
         }
-        var candidates: [Locale] = [Locale.current]
-        for lang in Locale.preferredLanguages.prefix(4) {
-            candidates.append(Locale(identifier: lang))
-        }
-        candidates.append(Locale(identifier: "en-US"))
-        candidates.append(Locale(identifier: "zh-CN"))
-        candidates.append(Locale(identifier: "zh-TW"))
+        let supportedIDs = Set(SFSpeechRecognizer.supportedLocales().map(\.identifier))
+        var preferred = Array(Locale.preferredLanguages.prefix(6))
+        preferred.append(Locale.current.identifier)
+        let inputSourceLangs = Self.queryEnabledKeyboardInputSourceLanguages()
 
-        for locale in candidates {
-            if let recognizer = SFSpeechRecognizer(locale: locale),
+        let orderedIdentifiers = Self.prioritizedSpeechLocaleIdentifiers(
+            preferredLanguages: preferred,
+            inputSourceLanguages: inputSourceLangs,
+            supportedLocaleIdentifiers: supportedIDs
+        )
+
+        for identifier in orderedIdentifiers {
+            if let recognizer = SFSpeechRecognizer(locale: Locale(identifier: identifier)),
                recognizer.supportsOnDeviceRecognition
             {
                 recognizer.queue = speechCallbackQueue
@@ -477,13 +775,15 @@ public final class CoreMLANERunner: @unchecked Sendable {
                 return recognizer
             }
         }
-        if let recognizer = SFSpeechRecognizer(locale: Locale.current)
-            ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
-        {
-            recognizer.queue = speechCallbackQueue
-            recognizer.defaultTaskHint = .dictation
-            fallbackSpeechRecognizer = recognizer
-            return recognizer
+        for identifier in orderedIdentifiers {
+            if let recognizer = SFSpeechRecognizer(locale: Locale(identifier: identifier)),
+               recognizer.isAvailable
+            {
+                recognizer.queue = speechCallbackQueue
+                recognizer.defaultTaskHint = .dictation
+                fallbackSpeechRecognizer = recognizer
+                return recognizer
+            }
         }
         return nil
     }
@@ -506,7 +806,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
 
             let request = SFSpeechAudioBufferRecognitionRequest()
             request.shouldReportPartialResults = true
-            request.requiresOnDeviceRecognition = true
+            request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
             request.taskHint = .dictation
 
             let box = OnDeviceSpeechHypothesisBox()
@@ -571,6 +871,10 @@ public final class CoreMLANERunner: @unchecked Sendable {
         editTaggerModels.removeAll()
         polishSLMModels.removeAll()
         pingPongPools.removeAll()
+        if let handle = multilingualASRHandle {
+            vf_multilingual_asr_destroy(handle)
+            multilingualASRHandle = nil
+        }
         if #available(macOS 15.0, *), let store = stateStoreBox as? StatefulANESnapshotStore {
             store.streamingState = nil
             store.frozenPromptStates.removeAll()

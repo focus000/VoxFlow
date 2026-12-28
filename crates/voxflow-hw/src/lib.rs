@@ -61,7 +61,11 @@ pub fn classify_apple_silicon_chip(chip_brand: &str, supports_mlstate_kv_cache: 
 
     let estimated_tops = if upper.contains("M4") || upper.contains("M5") || upper.contains("A17") || upper.contains("A18") || upper.contains("A19") {
         38
-    } else if upper.contains("M3") {
+    } else if upper.contains("M3")
+        || upper.contains("APPLE SILICON")
+        || upper.contains("APPLE VIRTUAL")
+        || upper.contains("VIRTUALMAC")
+    {
         18
     } else if upper.contains("M2") || is_a16 || upper.contains("A15") {
         16
@@ -127,9 +131,15 @@ pub fn probe_hardware() -> VoxResult<HardwareCapabilities> {
     let os = current_platform_os();
     let arch = current_cpu_arch();
 
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[cfg(not(target_os = "ios"))]
     {
         let probed = voxflow_ncnn_sys::probe_ncnn_hardware()?;
+        let apple_ane = if os == PlatformOs::MacOs && arch == CpuArch::Aarch64 {
+            classify_apple_silicon_chip(&probed.cpu_brand, true)
+                .or_else(|| classify_apple_silicon_chip("Apple Silicon", true))
+        } else {
+            None
+        };
         Ok(HardwareCapabilities {
             os,
             arch,
@@ -140,23 +150,19 @@ pub fn probe_hardware() -> VoxResult<HardwareCapabilities> {
             available_ram_mb: probed.available_ram_mb,
             simd: probed.simd,
             vulkan_devices: probed.vulkan_devices,
-            apple_ane: None,
+            apple_ane,
         })
     }
 
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(target_os = "ios")]
     {
         let logical = std::thread::available_parallelism()
             .map(|n| n.get() as u32)
             .unwrap_or(4);
         let chip = if arch == CpuArch::Aarch64 {
-            if os == PlatformOs::MacOs {
-                "Apple M2"
-            } else {
-                "Apple A17 Pro"
-            }
+            "Apple A17 Pro"
         } else {
-            "Intel x86_64 Mac"
+            "Intel x86_64 iOS Sim"
         };
         let apple_ane = if arch == CpuArch::Aarch64 {
             classify_apple_silicon_chip(chip, true)
@@ -203,8 +209,8 @@ pub fn select_runtime_profile_with_options(
                 return RuntimeProfile {
                     tier: HardwareTier::S1AppleMacAne,
                     backend: ComputeBackend::CoreMlAne,
-                    streaming_threads: 2,
-                    batch_threads: 2,
+                    streaming_threads: p_cores.clamp(2, 4),
+                    batch_threads: p_cores.clamp(4, 8),
                     use_fp16_packed: true,
                     use_fp16_storage: true,
                     use_fp16_arithmetic: false,
@@ -477,6 +483,7 @@ pub struct ModelDiscoveryInputs<'a> {
     pub local_app_data: Option<&'a Path>,
     pub xdg_data_home: Option<&'a Path>,
     pub home_dir: Option<&'a Path>,
+    pub system_app_support: Option<&'a Path>,
 }
 
 /// Resolves the zero-config model bundle directory across standalone archives, Linux XDG, Windows `LOCALAPPDATA`, and macOS Application Support.
@@ -492,11 +499,22 @@ pub fn discover_models_dir_from(inputs: ModelDiscoveryInputs<'_>) -> VoxResult<P
         }
     }
 
-    let mut candidates = Vec::with_capacity(10);
+    let mut candidates = Vec::with_capacity(14);
 
-    if let Some(cwd) = inputs.current_dir {
-        if !cwd.as_os_str().is_empty() {
-            candidates.push(cwd.join("models"));
+    if let Some(home) = inputs.home_dir {
+        if !home.as_os_str().is_empty() {
+            candidates.push(
+                home.join("Library")
+                    .join("Application Support")
+                    .join("VoxFlow")
+                    .join("models"),
+            );
+        }
+    }
+
+    if let Some(sys_support) = inputs.system_app_support {
+        if !sys_support.as_os_str().is_empty() {
+            candidates.push(sys_support.join("VoxFlow").join("models"));
         }
     }
 
@@ -506,6 +524,13 @@ pub fn discover_models_dir_from(inputs: ModelDiscoveryInputs<'_>) -> VoxResult<P
                 candidates.push(exe_dir.join("models"));
                 candidates.push(exe_dir.join("..").join("models"));
                 candidates.push(exe_dir.join("..").join("Resources").join("models"));
+                candidates.push(
+                    exe_dir
+                        .join("..")
+                        .join("..")
+                        .join("Resources")
+                        .join("models"),
+                );
                 candidates.push(exe_dir.join("..").join("share").join("voxflow").join("models"));
             }
         }
@@ -527,17 +552,17 @@ pub fn discover_models_dir_from(inputs: ModelDiscoveryInputs<'_>) -> VoxResult<P
         if !home.as_os_str().is_empty() {
             candidates.push(home.join(".local").join("share").join("voxflow").join("models"));
             candidates.push(
-                home.join("Library")
-                    .join("Application Support")
-                    .join("VoxFlow")
-                    .join("models"),
-            );
-            candidates.push(
                 home.join("AppData")
                     .join("Local")
                     .join("VoxFlow")
                     .join("models"),
             );
+        }
+    }
+
+    if let Some(cwd) = inputs.current_dir {
+        if !cwd.as_os_str().is_empty() {
+            candidates.push(cwd.join("models"));
         }
     }
 
@@ -580,6 +605,7 @@ pub fn discover_models_dir_with_inputs(
         local_app_data: None,
         xdg_data_home: None,
         home_dir,
+        system_app_support: None,
     })
 }
 
@@ -591,6 +617,11 @@ pub fn discover_models_dir() -> VoxResult<PathBuf> {
     let local_app_data = non_empty_env_path("LOCALAPPDATA");
     let xdg_data_home = non_empty_env_path("XDG_DATA_HOME");
     let home = non_empty_env_path("HOME").or_else(|| non_empty_env_path("USERPROFILE"));
+    let sys_support = if cfg!(target_os = "macos") {
+        Some(Path::new("/Library/Application Support"))
+    } else {
+        None
+    };
 
     discover_models_dir_from(ModelDiscoveryInputs {
         env_models_dir: env_dir.as_deref(),
@@ -599,6 +630,7 @@ pub fn discover_models_dir() -> VoxResult<PathBuf> {
         local_app_data: local_app_data.as_deref(),
         xdg_data_home: xdg_data_home.as_deref(),
         home_dir: home.as_deref(),
+        system_app_support: sys_support,
     })
 }
 
@@ -851,12 +883,9 @@ mod tests {
         touch_valid_models(&standalone_models);
 
         let resolved_exe_models = discover_models_dir_from(ModelDiscoveryInputs {
-            env_models_dir: None,
             current_dir: Some(&manifest_only_cwd),
             current_exe: Some(&standalone_exe),
-            local_app_data: None,
-            xdg_data_home: None,
-            home_dir: None,
+            ..ModelDiscoveryInputs::default()
         })
         .expect("must skip manifest-only cwd and discover <exe_dir>/models");
         assert_eq!(resolved_exe_models, standalone_models);
@@ -865,12 +894,10 @@ mod tests {
         let win_models = win_local_app_data.join("VoxFlow").join("models");
         touch_valid_models(&win_models);
         let resolved_win = discover_models_dir_from(ModelDiscoveryInputs {
-            env_models_dir: None,
             current_dir: Some(&manifest_only_cwd),
             current_exe: Some(&sandbox.join("elsewhere/voxflow-windows.exe")),
             local_app_data: Some(&win_local_app_data),
-            xdg_data_home: None,
-            home_dir: None,
+            ..ModelDiscoveryInputs::default()
         })
         .expect("must discover %LOCALAPPDATA%\\VoxFlow\\models");
         assert_eq!(resolved_win, win_models);
@@ -879,12 +906,8 @@ mod tests {
         let xdg_models = xdg_root.join("voxflow").join("models");
         touch_valid_models(&xdg_models);
         let resolved_xdg = discover_models_dir_from(ModelDiscoveryInputs {
-            env_models_dir: None,
-            current_dir: None,
-            current_exe: None,
-            local_app_data: None,
             xdg_data_home: Some(&xdg_root),
-            home_dir: None,
+            ..ModelDiscoveryInputs::default()
         })
         .expect("must discover $XDG_DATA_HOME/voxflow/models");
         assert_eq!(resolved_xdg, xdg_models);
@@ -897,15 +920,21 @@ mod tests {
             .join("models");
         touch_valid_models(&mac_models);
         let resolved_mac = discover_models_dir_from(ModelDiscoveryInputs {
-            env_models_dir: None,
-            current_dir: None,
-            current_exe: None,
-            local_app_data: None,
-            xdg_data_home: None,
             home_dir: Some(&mac_home),
+            ..ModelDiscoveryInputs::default()
         })
         .expect("must discover ~/Library/Application Support/VoxFlow/models");
         assert_eq!(resolved_mac, mac_models);
+
+        let mac_sys = sandbox.join("mac-system-support");
+        let mac_sys_models = mac_sys.join("VoxFlow").join("models");
+        touch_valid_models(&mac_sys_models);
+        let resolved_mac_sys = discover_models_dir_from(ModelDiscoveryInputs {
+            system_app_support: Some(&mac_sys),
+            ..ModelDiscoveryInputs::default()
+        })
+        .expect("must discover /Library/Application Support/VoxFlow/models");
+        assert_eq!(resolved_mac_sys, mac_sys_models);
 
         let _ = fs::remove_dir_all(&sandbox);
     }

@@ -10,9 +10,10 @@ EXTRA_LINK_LIBS=(-lm)
 if [[ "${UNAME_S}" == "Darwin" ]]; then
     BUILD_OUT="${VOXFLOW_IOS_BUILD_DIR:-${SCRIPT_DIR}/build}"
     DARWIN_LDFLAGS=(-framework CoreFoundation)
+    EXTRA_LINK_LIBS=(-lc++ -lm)
 else
     BUILD_OUT="${VOXFLOW_IOS_BUILD_DIR:-/tmp/voxflow-ios-build}"
-    EXTRA_LINK_LIBS=(-ldl -lm)
+    EXTRA_LINK_LIBS=(-lstdc++ -lgomp -ldl -lm)
 fi
 mkdir -p "${BUILD_OUT}"
 

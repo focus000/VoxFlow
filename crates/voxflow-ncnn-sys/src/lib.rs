@@ -226,7 +226,7 @@ pub mod ffi {
         pub boost_score: f32,
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[cfg(not(target_os = "ios"))]
     extern "C" {
         pub fn vf_ncnn_last_error() -> *const c_char;
         pub fn vf_ncnn_clear_error();
@@ -293,7 +293,7 @@ pub mod ffi {
 
 /// Returns the most recent thread-local error message emitted by `voxflow_ncnn_bridge`.
 pub fn last_bridge_error() -> String {
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[cfg(not(target_os = "ios"))]
     unsafe {
         let ptr = ffi::vf_ncnn_last_error();
         if ptr.is_null() {
@@ -301,7 +301,7 @@ pub fn last_bridge_error() -> String {
         }
         CStr::from_ptr(ptr).to_string_lossy().into_owned()
     }
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(target_os = "ios")]
     {
         "ncnn bridge disabled on Apple targets (use CoreML ANE vtable)".to_owned()
     }
@@ -338,7 +338,7 @@ pub struct ProbedNcnnHardware {
 
 /// Probes host CPU topology, SIMD ISA flags, RAM, and Vulkan GPUs via `voxflow_ncnn_bridge`.
 pub fn probe_ncnn_hardware() -> VoxResult<ProbedNcnnHardware> {
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[cfg(not(target_os = "ios"))]
     {
         let mut raw = ffi::VfNcnnHwInfo::default();
         let rc = unsafe { ffi::vf_ncnn_probe_hardware(&mut raw) };
@@ -397,7 +397,7 @@ pub fn probe_ncnn_hardware() -> VoxResult<ProbedNcnnHardware> {
             vulkan_devices,
         })
     }
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(target_os = "ios")]
     {
         Err(VoxError::HardwareProbe {
             detail: last_bridge_error(),
@@ -555,7 +555,7 @@ impl SafeSileroVad {
         let c_param = path_to_cstring(param_path, "vad_param_path")?;
         let c_bin = path_to_cstring(bin_path, "vad_bin_path")?;
 
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(target_os = "ios"))]
         {
             let cfg = ffi::VfVadConfig {
                 param_path: c_param.as_ptr(),
@@ -576,7 +576,7 @@ impl SafeSileroVad {
             })?;
             Ok(Self { ptr })
         }
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(target_os = "ios")]
         {
             let _ = (c_param, c_bin, opt);
             Err(VoxError::ModelLoad {
@@ -588,7 +588,7 @@ impl SafeSileroVad {
 
     /// Resets the internal LSTM `h` and `c` state tensors to zero.
     pub fn reset(&mut self) -> VoxResult<()> {
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(target_os = "ios"))]
         {
             let rc = unsafe { ffi::vf_vad_reset(self.ptr.as_ptr()) };
             if rc != VF_NCNN_STATUS_OK {
@@ -599,7 +599,7 @@ impl SafeSileroVad {
             }
             Ok(())
         }
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(target_os = "ios")]
         {
             Ok(())
         }
@@ -613,7 +613,7 @@ impl SafeSileroVad {
                 reason: format!("Silero VAD requires 512 samples, got {}", pcm_512.len()),
             });
         }
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(target_os = "ios"))]
         {
             let mut prob = 0.0_f32;
             let rc = unsafe {
@@ -632,7 +632,7 @@ impl SafeSileroVad {
             }
             Ok(prob)
         }
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(target_os = "ios")]
         {
             Err(VoxError::Inference {
                 stage: "silero_vad_frame",
@@ -644,7 +644,7 @@ impl SafeSileroVad {
 
 impl Drop for SafeSileroVad {
     fn drop(&mut self) {
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(target_os = "ios"))]
         unsafe {
             ffi::vf_vad_destroy(self.ptr.as_ptr());
         }
@@ -670,7 +670,7 @@ impl SafeSenseVoice {
         let c_bin = path_to_cstring(bin_path, "sensevoice_bin_path")?;
         let c_tokens = path_to_cstring(tokens_path, "sensevoice_tokens_path")?;
 
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(target_os = "ios"))]
         {
             let cfg = ffi::VfSenseVoiceConfig {
                 param_path: c_param.as_ptr(),
@@ -692,7 +692,7 @@ impl SafeSenseVoice {
             })?;
             Ok(Self { ptr })
         }
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(target_os = "ios")]
         {
             let _ = (c_param, c_bin, c_tokens, opt);
             Err(VoxError::ModelLoad {
@@ -710,7 +710,7 @@ impl SafeSenseVoice {
         language_id: i32,
         use_itn: bool,
     ) -> VoxResult<DecodedTranscript> {
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(target_os = "ios"))]
         {
             let mut view = ffi::VfTranscriptView::default();
             let pcm_ptr = if pcm.is_empty() {
@@ -737,7 +737,7 @@ impl SafeSenseVoice {
             }
             Ok(unsafe { copy_transcript_view(&view) })
         }
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(target_os = "ios")]
         {
             let _ = (pcm, sample_rate_hz, language_id, use_itn);
             Err(VoxError::Inference {
@@ -750,7 +750,7 @@ impl SafeSenseVoice {
 
 impl Drop for SafeSenseVoice {
     fn drop(&mut self) {
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(target_os = "ios"))]
         unsafe {
             ffi::vf_sensevoice_destroy(self.ptr.as_ptr());
         }
@@ -786,7 +786,7 @@ impl SafeZipformer {
         let c_jb = path_to_cstring(joiner_bin, "zipformer_joiner_bin")?;
         let c_tok = path_to_cstring(tokens_path, "zipformer_tokens")?;
 
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(target_os = "ios"))]
         {
             let cfg = ffi::VfZipformerConfig {
                 encoder_param_path: c_ep.as_ptr(),
@@ -813,7 +813,7 @@ impl SafeZipformer {
             })?;
             Ok(Self { ptr })
         }
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(target_os = "ios")]
         {
             let _ = (c_ep, c_eb, c_dp, c_db, c_jp, c_jb, c_tok, num_active_paths, opt);
             Err(VoxError::ModelLoad {
@@ -825,7 +825,7 @@ impl SafeZipformer {
 
     /// Resets streaming feature buffers and recurrent Zipformer encoder/decoder state.
     pub fn reset(&mut self) -> VoxResult<()> {
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(target_os = "ios"))]
         {
             let rc = unsafe { ffi::vf_zipformer_reset(self.ptr.as_ptr()) };
             if rc != VF_NCNN_STATUS_OK {
@@ -836,7 +836,7 @@ impl SafeZipformer {
             }
             Ok(())
         }
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(target_os = "ios")]
         {
             Ok(())
         }
@@ -844,7 +844,7 @@ impl SafeZipformer {
 
     /// Configures Aho-Corasick hotword phrases and boost scores for modified beam search.
     pub fn set_hotwords(&mut self, hotwords: &[(String, f32)]) -> VoxResult<()> {
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(target_os = "ios"))]
         {
             let raw_entries: Vec<ffi::VfHotwordEntryC> = hotwords
                 .iter()
@@ -870,7 +870,7 @@ impl SafeZipformer {
             }
             Ok(())
         }
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(target_os = "ios")]
         {
             let _ = hotwords;
             Ok(())
@@ -883,7 +883,7 @@ impl SafeZipformer {
         pcm: &[f32],
         sample_rate_hz: u32,
     ) -> VoxResult<(bool, DecodedTranscript)> {
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(target_os = "ios"))]
         {
             let mut updated = 0_u8;
             let mut view = ffi::VfTranscriptView::default();
@@ -910,7 +910,7 @@ impl SafeZipformer {
             }
             Ok((updated != 0, unsafe { copy_transcript_view(&view) }))
         }
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(target_os = "ios")]
         {
             let _ = (pcm, sample_rate_hz);
             Err(VoxError::Inference {
@@ -922,7 +922,7 @@ impl SafeZipformer {
 
     /// Flushes tail padding through the live Zipformer stream and resets for the next utterance.
     pub fn finish(&mut self) -> VoxResult<DecodedTranscript> {
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(target_os = "ios"))]
         {
             let mut view = ffi::VfTranscriptView::default();
             let rc = unsafe { ffi::vf_zipformer_finish(self.ptr.as_ptr(), &mut view) };
@@ -934,7 +934,7 @@ impl SafeZipformer {
             }
             Ok(unsafe { copy_transcript_view(&view) })
         }
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(target_os = "ios")]
         {
             Err(VoxError::Inference {
                 stage: "zipformer_finish",
@@ -950,7 +950,7 @@ impl SafeZipformer {
         sample_rate_hz: u32,
         apply_hotwords: bool,
     ) -> VoxResult<DecodedTranscript> {
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(target_os = "ios"))]
         {
             let mut view = ffi::VfTranscriptView::default();
             let pcm_ptr = if pcm.is_empty() {
@@ -976,7 +976,7 @@ impl SafeZipformer {
             }
             Ok(unsafe { copy_transcript_view(&view) })
         }
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(target_os = "ios")]
         {
             let _ = (pcm, sample_rate_hz, apply_hotwords);
             Err(VoxError::Inference {
@@ -989,7 +989,7 @@ impl SafeZipformer {
 
 impl Drop for SafeZipformer {
     fn drop(&mut self) {
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(target_os = "ios"))]
         unsafe {
             ffi::vf_zipformer_destroy(self.ptr.as_ptr());
         }

@@ -16,6 +16,9 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
+#include <sys/types.h>
 #endif
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
@@ -98,7 +101,25 @@ std::string probe_cpu_brand() {
         return brand;
     }
 #endif
-#if defined(__linux__)
+#if defined(__APPLE__)
+    char brand_buf[128];
+    size_t brand_len = sizeof(brand_buf) - 1;
+    std::memset(brand_buf, 0, sizeof(brand_buf));
+    if (sysctlbyname("machdep.cpu.brand_string", brand_buf, &brand_len, nullptr, 0) == 0 && brand_len > 0) {
+        std::string val = trim_ascii(std::string(brand_buf));
+        if (!val.empty()) {
+            return val;
+        }
+    }
+    brand_len = sizeof(brand_buf) - 1;
+    std::memset(brand_buf, 0, sizeof(brand_buf));
+    if (sysctlbyname("hw.model", brand_buf, &brand_len, nullptr, 0) == 0 && brand_len > 0) {
+        std::string val = trim_ascii(std::string(brand_buf));
+        if (!val.empty()) {
+            return val;
+        }
+    }
+#elif defined(__linux__)
     std::ifstream cpuinfo("/proc/cpuinfo");
     std::string line;
     while (std::getline(cpuinfo, line)) {
@@ -126,6 +147,13 @@ void probe_system_ram_mb(uint64_t& total_mb, uint64_t& avail_mb) noexcept {
     if (GlobalMemoryStatusEx(&status) != 0) {
         total_mb = static_cast<uint64_t>(status.ullTotalPhys >> 20);
         avail_mb = static_cast<uint64_t>(status.ullAvailPhys >> 20);
+    }
+#elif defined(__APPLE__)
+    uint64_t memsize_bytes = 0;
+    size_t memsize_len = sizeof(memsize_bytes);
+    if (sysctlbyname("hw.memsize", &memsize_bytes, &memsize_len, nullptr, 0) == 0 && memsize_bytes > 0) {
+        total_mb = memsize_bytes >> 20;
+        avail_mb = std::max<uint64_t>(total_mb / 2, 4096);
     }
 #elif defined(__linux__)
     try {
@@ -165,8 +193,8 @@ void probe_system_ram_mb(uint64_t& total_mb, uint64_t& avail_mb) noexcept {
     }
 #endif
     if (total_mb == 0) {
-        total_mb = 4096;
-        avail_mb = 2048;
+        total_mb = 8192;
+        avail_mb = 4096;
     }
 }
 
