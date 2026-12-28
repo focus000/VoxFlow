@@ -14,7 +14,7 @@ permissions:
 jobs:
   macos-arm64:
     name: macOS 15+ Apple Silicon arm64 (install.sh + CoreML ANE Proof)
-    runs-on: macos-15
+    runs-on: macos-latest
     env:
       VOXFLOW_VERSION: ${{ inputs.version }}
     steps:
