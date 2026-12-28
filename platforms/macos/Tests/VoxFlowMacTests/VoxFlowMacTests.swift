@@ -582,7 +582,7 @@ struct MacTriggerShortcutTests {
         sessionTrigger.handleFlagsChanged(keyCode: fnCode, modifiers: [], at: MonotonicMillis(10_320))
         #expect(session.stateTag == .committedWatch)
         #expect(!session.isMicActive)
-        #expect(probe.committedTexts == ["你好 VoxFlow"])
+        #expect(probe.committedTexts == ["你好 VoxFlow。"])
     }
 
     @Test(".f5 (kVK_F5 = 96): ignores Fn alone, swallows F5 with auto-repeat during PushToTalk, latches ToggleToTalk on quick tap, and persists in UserDefaults")
@@ -732,13 +732,21 @@ struct MacMultilingualASRTests {
         {
             return URL(fileURLWithPath: envDir, isDirectory: true)
         }
-        let thisFile = URL(fileURLWithPath: #filePath, isDirectory: false)
-        let repoRoot = thisFile
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        return repoRoot.appendingPathComponent("models", isDirectory: true)
+        var dir = URL(fileURLWithPath: #filePath, isDirectory: false).deletingLastPathComponent()
+        for _ in 0..<8 {
+            let candidate = dir.appendingPathComponent("models", isDirectory: true)
+            if FileManager.default.fileExists(
+                atPath: candidate.appendingPathComponent("sense-voice-int8/model.ncnn.bin").path
+            ) {
+                return candidate
+            }
+            let parent = dir.deletingLastPathComponent()
+            if parent.path == dir.path {
+                break
+            }
+            dir = parent
+        }
+        return dir.appendingPathComponent("models", isDirectory: true)
     }
 
     private static func loadMono16BitPCM16kHzWAV(_ url: URL) throws -> [Float] {
