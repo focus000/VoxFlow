@@ -1267,6 +1267,29 @@ struct MacCoreMLANESenseVoiceTests {
         #expect(fp16NaNScan == .nanOrInfiniteDetected)
     }
 
+    private static func runStreamingUtterance(
+        session: VoxCoreSession,
+        context: EditorContextSnapshot,
+        pcm: [Float],
+        clock: inout UInt64
+    ) throws -> Double {
+        clock += 2_000
+        try session.triggerDown(at: MonotonicMillis(clock), context: context)
+        var offset = 0
+        while offset < pcm.count {
+            let end = min(offset + 1_600, pcm.count)
+            let chunk = Array(pcm[offset..<end])
+            clock += 100
+            try chunk.withUnsafeBufferPointer { buf in
+                try session.pushAudio(samples: buf, sampleRate: .nominal16kHz, at: MonotonicMillis(clock))
+            }
+            offset = end
+        }
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        try session.triggerUp(at: MonotonicMillis(clock + 300))
+        return Double(DispatchTime.now().uptimeNanoseconds &- t0) / 1_000_000.0
+    }
+
     @Test("Real CoreML ANE loading, MLComputePlan .neuralEngine verification, short-clip preprocessor check, and Mandarin + English WAV transcription")
     func realCoreMLANELoadingComputePlanAndEndToEndWAVTranscription() async throws {
         let requireCoreML = ProcessInfo.processInfo.environment["VOXFLOW_REQUIRE_COREML_ANE"] == "1"
@@ -1293,9 +1316,10 @@ struct MacCoreMLANESenseVoiceTests {
         let tinyClip: [Float] = (0..<640).map { 0.15 * sinf(Float($0) * 0.21) }
         let paddedTinyWaveform = try CoreMLANERunner.makeScaledPreprocessorWaveform(samples16k: tinyClip)
         #expect(paddedTinyWaveform.shape == [1, 3_200])
-        let tinyOut = try preprocModel.prediction(
-            from: MLDictionaryFeatureProvider(dictionary: ["waveform": MLFeatureValue(multiArray: paddedTinyWaveform)])
+        let tinyInput = try MLDictionaryFeatureProvider(
+            dictionary: ["waveform": MLFeatureValue(multiArray: paddedTinyWaveform)]
         )
+        let tinyOut = try await preprocModel.prediction(from: tinyInput)
         let tinyFeatures = try #require(tinyOut.featureValue(for: "features")?.multiArrayValue)
         #expect(tinyFeatures.shape.count == 3)
         #expect(tinyFeatures.shape[1].intValue >= 1)
@@ -1384,25 +1408,13 @@ struct MacCoreMLANESenseVoiceTests {
             }
 
             var clock: UInt64 = 1_000
-            func runStreamingUtterance(_ pcm: [Float]) throws -> Double {
-                clock += 2_000
-                try session.triggerDown(at: MonotonicMillis(clock), context: ctx)
-                var offset = 0
-                while offset < pcm.count {
-                    let end = min(offset + 1_600, pcm.count)
-                    let chunk = Array(pcm[offset..<end])
-                    clock += 100
-                    try chunk.withUnsafeBufferPointer { buf in
-                        try session.pushAudio(samples: buf, sampleRate: .nominal16kHz, at: MonotonicMillis(clock))
-                    }
-                    offset = end
-                }
-                let t0 = DispatchTime.now().uptimeNanoseconds
-                try session.triggerUp(at: MonotonicMillis(clock + 300))
-                return Double(DispatchTime.now().uptimeNanoseconds &- t0) / 1_000_000.0
-            }
 
-            let zhStopToCommitMs = try runStreamingUtterance(zhSamples)
+            let zhStopToCommitMs = try Self.runStreamingUtterance(
+                session: session,
+                context: ctx,
+                pcm: zhSamples,
+                clock: &clock
+            )
             #expect(runner.isCoreMLANEActive)
             #expect(!probe.preeditTexts.isEmpty)
             #expect(probe.committedTexts.count == 1)
@@ -1410,13 +1422,23 @@ struct MacCoreMLANESenseVoiceTests {
             print("[COREML-ANE-E2E zh.wav] stop_to_commit=\(String(format: "%.2f", zhStopToCommitMs))ms preedits=\(probe.preeditTexts.count) committed='\(zhText)'")
             #expect(Self.containsChineseHanzi(zhText))
 
-            let leiStopToCommitMs = try runStreamingUtterance(leiSamples)
+            let leiStopToCommitMs = try Self.runStreamingUtterance(
+                session: session,
+                context: ctx,
+                pcm: leiSamples,
+                clock: &clock
+            )
             #expect(probe.committedTexts.count == 2)
             let leiText = probe.committedTexts[1]
             print("[COREML-ANE-E2E lei-jun-test.wav] stop_to_commit=\(String(format: "%.2f", leiStopToCommitMs))ms committed='\(leiText)'")
             #expect(Self.containsChineseHanzi(leiText))
 
-            let obamaStopToCommitMs = try runStreamingUtterance(obamaSamples)
+            let obamaStopToCommitMs = try Self.runStreamingUtterance(
+                session: session,
+                context: ctx,
+                pcm: obamaSamples,
+                clock: &clock
+            )
             #expect(probe.committedTexts.count == 3)
             let obamaText = probe.committedTexts[2]
             print("[COREML-ANE-E2E Obama.wav] stop_to_commit=\(String(format: "%.2f", obamaStopToCommitMs))ms committed='\(obamaText)'")
