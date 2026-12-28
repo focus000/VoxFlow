@@ -142,8 +142,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust stable toolchain with Windows GNU target
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust 1.100.1 toolchain with Windows GNU target
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: x86_64-pc-windows-gnu
 

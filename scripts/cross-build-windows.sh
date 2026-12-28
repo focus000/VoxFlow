@@ -116,6 +116,8 @@ audit_system_only_dlls() {
 audit_system_only_dlls "${STAGED_DLL}"
 audit_system_only_dlls "${STAGED_EXE}"
 
+python3 "${ROOT_DIR}/scripts/audit-pe-relocs.py" "${STAGED_DLL}" "${STAGED_EXE}"
+
 if (( "$(strings -a "${STAGED_DLL}" | grep -ci "vulkan-1.dll" || true)" > 0 )); then
   echo "FAIL: voxflow_tsf.dll must never embed Vulkan drivers or neural runtime" >&2
   exit 1
