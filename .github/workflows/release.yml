@@ -44,6 +44,9 @@ jobs:
       - name: Fetch quantized ncnn SDK and speech models
         run: ./scripts/fetch-models.sh
 
+      - name: Fetch CoreML Apple Neural Engine speech models
+        run: ./scripts/fetch-coreml-models.sh
+
       - name: Verify core crates, VF-EVAL-25, statechart invariants, CoreML ANE, and iOS IPC
         run: |
           RUSTFLAGS="-D warnings" cargo test --release \
@@ -62,7 +65,7 @@ jobs:
           cmake -S platforms/linux/ibus-voxflow -B platforms/linux/ibus-voxflow/build -DCMAKE_BUILD_TYPE=Release
           cmake --build platforms/linux/ibus-voxflow/build --parallel
 
-      - name: Package Linux .deb, .tar.gz, ncnn model bundle, and workbench simulator
+      - name: Package Linux .deb, .tar.gz, ncnn & CoreML ANE model bundles, and workbench simulator
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             VERSION="${GITHUB_REF_NAME}"
@@ -109,6 +112,11 @@ jobs:
             --sort=name --mtime='UTC 2026-01-01' --owner=0 --group=0 --numeric-owner \
             -cf - MANIFEST.json silero-vad streaming-zipformer-small sense-voice-int8 \
             | gzip -n -6 > "${OUT_DIR}/voxflow-models-ncnn-${VERSION}.tar.gz"
+
+          LC_ALL=C tar -C models/coreml-ane \
+            --sort=name --mtime='UTC 2026-01-01' --owner=0 --group=0 --numeric-owner \
+            -cf - ATTRIBUTION.txt vocab.json silero_vad.mlmodelc SenseVoicePreprocessor.mlmodelc SenseVoiceSmall_int8.mlmodelc \
+            | gzip -n -6 > "${OUT_DIR}/voxflow-models-coreml-ane-${VERSION}.tar.gz"
 
           cp ui/simulator/index.html "${OUT_DIR}/voxflow-${VERSION}-workbench-simulator.html"
 
@@ -457,6 +465,7 @@ jobs:
               voxflow-*-linux-x86_64.tar.gz \
               voxflow-*-windows-x86_64.zip \
               voxflow-models-ncnn-*.tar.gz \
+              voxflow-models-coreml-ane-*.tar.gz \
               voxflow-*-workbench-simulator.html \
               install.sh \
               install.ps1 > SHA256SUMS.txt
@@ -483,15 +492,16 @@ jobs:
           NOTES_FILE="/tmp/vf-release-notes.md"
           {
             printf '## VoxFlow %s\n\n' "${TAG}"
-            printf '100%% local, zero-configuration voice input method for macOS 15+ (`InputMethodKit` + CoreML ANE), iOS 18+ (`UIInputViewController` Keyboard Extension + `256 KB` POSIX `mmap` `SeqLock` + Dynamic Island), Linux (`Fcitx5` / `IBus`), and Windows 10/11 (`TSF` COM IME + Win32 Acrylic Daemon).\n\n'
+            printf '100%% local, zero-configuration voice input method for macOS 15+ (`InputMethodKit` + CoreML Apple Neural Engine), iOS 18+ (`UIInputViewController` Keyboard Extension + `256 KB` POSIX `mmap` `SeqLock` + Dynamic Island), Linux (`Fcitx5` / `IBus`), and Windows 10/11 (`TSF` COM IME + Win32 Acrylic Daemon).\n\n'
             printf '### Install the Latest Release\n\n'
             printf -- '- macOS 15+ and Linux x86_64:\n    ```sh\n    curl -fsSL https://raw.githubusercontent.com/%s/main/install.sh | sh\n    ```\n' "${GITHUB_REPOSITORY}"
             printf -- '- Windows 10 / 11 x86_64 (PowerShell):\n    ```powershell\n    irm https://raw.githubusercontent.com/%s/main/install.ps1 | iex\n    ```\n' "${GITHUB_REPOSITORY}"
             printf -- '- Pin this release with `VOXFLOW_VERSION=%s` (sh) or `$env:VOXFLOW_VERSION=%s` (PowerShell).\n\n' "${TAG}" "'${TAG}'"
             printf '### Direct Native Installers\n\n'
-            printf -- '- **macOS 15+ Universal (`arm64` + `x86_64`)**:\n'
-            printf -- '  - One-click `.pkg` installer (installs `/Applications/VoxFlow.app` in Launchpad, installs `/Library/Input Methods/VoxFlow.app`, auto-registers in macOS Input Sources, supports conflict-free `Fn (Hold)` and 1-click `F5` / custom trigger shortcuts, and runs 100%% local multilingual Chinese + English `SenseVoiceSmall + Bilingual Zipformer` ASR + Rust `FastPolishEngine`): [`VoxFlow-%s-macos-universal.pkg`](%s/VoxFlow-%s-macos-universal.pkg)\n' "${TAG}" "${BASE_DL}" "${TAG}"
+            printf -- '- **macOS 15+ Universal (`arm64` CoreML ANE + `x86_64` ncnn SIMD)**:\n'
+            printf -- '  - One-click `.pkg` installer (installs `/Applications/VoxFlow.app` in Launchpad, installs `/Library/Input Methods/VoxFlow.app`, auto-registers in macOS Input Sources, runs `SenseVoiceSmall_int8.mlmodelc + silero_vad.mlmodelc` on the Apple Neural Engine on M1–M5 Macs with automatic `ncnn` SIMD fallback on Intel Macs, and polishes transcripts via Rust `FastPolishEngine`): [`VoxFlow-%s-macos-universal.pkg`](%s/VoxFlow-%s-macos-universal.pkg)\n' "${TAG}" "${BASE_DL}" "${TAG}"
             printf -- '  - Disk image (`.dmg` with `VoxFlow-Installer.pkg` + `README.txt`): [`VoxFlow-%s-macos-universal.dmg`](%s/VoxFlow-%s-macos-universal.dmg)\n' "${TAG}" "${BASE_DL}" "${TAG}"
+            printf -- '  - CoreML Apple Neural Engine model bundle (`arm64` M1–M5): [`voxflow-models-coreml-ane-%s.tar.gz`](%s/voxflow-models-coreml-ane-%s.tar.gz)\n' "${TAG}" "${BASE_DL}" "${TAG}"
             printf -- '- **iOS 18+ (`arm64`, `A15..A19`, SideStore / AltStore / Feather / Sideloadly)**:\n'
             printf -- '  - Direct `.ipa` bundle (keep App Extensions enabled during sideloading): [`VoxFlow-%s-ios-arm64.ipa`](%s/VoxFlow-%s-ios-arm64.ipa)\n' "${TAG}" "${BASE_DL}" "${TAG}"
             printf -- '  - Setup guide: [`docs/INSTALL_IOS.md`](https://github.com/%s/blob/%s/docs/INSTALL_IOS.md)\n' "${GITHUB_REPOSITORY}" "${TAG}"

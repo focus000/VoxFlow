@@ -16,6 +16,16 @@ streaming-zipformer-small/decoder_jit_trace-pnnx.ncnn.bin
 streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.param
 streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.bin
 streaming-zipformer-small/tokens.txt"
+COREML_MODEL_FILES="SenseVoiceSmall_int8.mlmodelc/coremldata.bin
+SenseVoiceSmall_int8.mlmodelc/model.mil
+SenseVoiceSmall_int8.mlmodelc/weights/weight.bin
+SenseVoicePreprocessor.mlmodelc/coremldata.bin
+SenseVoicePreprocessor.mlmodelc/model.mil
+SenseVoicePreprocessor.mlmodelc/weights/weight.bin
+silero_vad.mlmodelc/coremldata.bin
+silero_vad.mlmodelc/model.mil
+silero_vad.mlmodelc/weights/weight.bin
+vocab.json"
 
 say() {
     printf 'voxflow-install: %s\n' "$*"
@@ -40,7 +50,7 @@ Installs the latest VoxFlow GitHub release for this machine.
   Linux x86_64 without apt    voxflow-<tag>-linux-x86_64.tar.gz into ~/.local
 
 Environment:
-  VOXFLOW_VERSION         install this tag instead of the latest release (v0.1.3 or 0.1.3)
+  VOXFLOW_VERSION         install this tag instead of the latest release (v0.1.6 or 0.1.6)
   VOXFLOW_INSTALL_METHOD  Linux only: deb or tarball (default: deb when dpkg and apt-get exist)
 EOF
 }
@@ -59,7 +69,7 @@ resolve_tag() {
             v*) tag="${VOXFLOW_VERSION}" ;;
             *) tag="v${VOXFLOW_VERSION}" ;;
         esac
-        valid_tag "${tag}" || die "VOXFLOW_VERSION=${VOXFLOW_VERSION} is not a release tag like v0.1.3"
+        valid_tag "${tag}" || die "VOXFLOW_VERSION=${VOXFLOW_VERSION} is not a release tag like v0.1.6"
         printf '%s\n' "${tag}"
         return 0
     fi
@@ -124,6 +134,14 @@ models_complete() {
     return 0
 }
 
+coreml_models_complete() {
+    [ -d "$1" ] || return 1
+    for rel in ${COREML_MODEL_FILES}; do
+        [ -s "$1/${rel}" ] || return 1
+    done
+    return 0
+}
+
 install_models_to() {
     models_dst="$1"
     if models_complete "${models_dst}"; then
@@ -150,18 +168,59 @@ install_models_to() {
     say "models installed in ${models_dst}"
 }
 
+install_coreml_models_to() {
+    coreml_dst="$1"
+    if coreml_models_complete "${coreml_dst}"; then
+        say "CoreML ANE models already present in ${coreml_dst}"
+        return 0
+    fi
+    bundle="voxflow-models-coreml-ane-${TAG}.tar.gz"
+    fetch_release_asset "${bundle}"
+    coreml_parent="$(dirname "${coreml_dst}")"
+    mkdir -p "${coreml_parent}"
+    stage="${coreml_dst}.tmp.$$"
+    rm -rf "${stage}"
+    mkdir -p "${stage}"
+    tar -xzf "${WORK}/${bundle}" -C "${stage}"
+    rm -f "${WORK}/${bundle}"
+    if [ -d "${stage}/coreml-ane/SenseVoiceSmall_int8.mlmodelc" ]; then
+        mv "${stage}/coreml-ane" "${stage}.inner"
+        rm -rf "${stage}"
+        mv "${stage}.inner" "${stage}"
+    elif [ -d "${stage}/CoreMLModels/SenseVoiceSmall_int8.mlmodelc" ]; then
+        mv "${stage}/CoreMLModels" "${stage}.inner"
+        rm -rf "${stage}"
+        mv "${stage}.inner" "${stage}"
+    fi
+    coreml_models_complete "${stage}" || { rm -rf "${stage}"; die "${bundle} is missing CoreML ANE model files"; }
+    rm -rf "${coreml_dst}"
+    mv "${stage}" "${coreml_dst}"
+    say "CoreML ANE models installed in ${coreml_dst}"
+}
+
 install_models() {
     install_models_to "${XDG_DATA_HOME:-${HOME}/.local/share}/voxflow/models"
 }
 
 install_macos_models() {
-    if [ "$(id -u)" -eq 0 ]; then
-        mac_models_dst="/Library/Application Support/VoxFlow/models"
-        install_models_to "${mac_models_dst}"
-        chmod -R a+rX "/Library/Application Support/VoxFlow"
+    if [ "${ARCH}" = "arm64" ]; then
+        if [ "$(id -u)" -eq 0 ]; then
+            mac_coreml_dst="/Library/Application Support/VoxFlow/CoreMLModels"
+            install_coreml_models_to "${mac_coreml_dst}"
+            chmod -R a+rX "/Library/Application Support/VoxFlow"
+        else
+            mac_coreml_dst="${HOME}/Library/Application Support/VoxFlow/CoreMLModels"
+            install_coreml_models_to "${mac_coreml_dst}"
+        fi
     else
-        mac_models_dst="${HOME}/Library/Application Support/VoxFlow/models"
-        install_models_to "${mac_models_dst}"
+        if [ "$(id -u)" -eq 0 ]; then
+            mac_models_dst="/Library/Application Support/VoxFlow/models"
+            install_models_to "${mac_models_dst}"
+            chmod -R a+rX "/Library/Application Support/VoxFlow"
+        else
+            mac_models_dst="${HOME}/Library/Application Support/VoxFlow/models"
+            install_models_to "${mac_models_dst}"
+        fi
     fi
 }
 

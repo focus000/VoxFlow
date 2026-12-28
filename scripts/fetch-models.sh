@@ -257,7 +257,7 @@ for req in required_files:
 
 entries = []
 for dirpath, dirnames, filenames in os.walk(models_dir):
-    dirnames.sort()
+    dirnames[:] = sorted(d for d in dirnames if d != "coreml-ane")
     for fname in sorted(filenames):
         if fname.startswith("MANIFEST.json"):
             continue

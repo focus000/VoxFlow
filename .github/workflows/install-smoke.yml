@@ -12,8 +12,80 @@ permissions:
   contents: read
 
 jobs:
-  macos:
-    name: macOS 15+ install.sh (.pkg)
+  macos-arm64:
+    name: macOS 15+ Apple Silicon arm64 (install.sh + CoreML ANE Proof)
+    runs-on: macos-15
+    env:
+      VOXFLOW_VERSION: ${{ inputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Apple Silicon arm64 host and lint installers
+        run: |
+          sw_vers
+          uname -a
+          test "$(uname -m)" = "arm64"
+          sh -n install.sh
+          bash -n platforms/macos/install-macos.sh
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck -s sh install.sh
+            shellcheck platforms/macos/install-macos.sh
+          fi
+
+      - name: Resolve release tag
+        run: |
+          TAG="$(sh install.sh --print-tag)"
+          printf 'Resolved tag: %s\n' "${TAG}"
+          echo "VOXFLOW_TAG=${TAG}" >> "${GITHUB_ENV}"
+
+      - name: Install from stdin like curl | sh
+        run: sh < install.sh
+
+      - name: Assert installed bundles and CoreML ANE models on arm64
+        run: |
+          test -d "/Library/Input Methods/VoxFlow.app"
+          test -d "/Applications/VoxFlow.app"
+          test -x "/Library/Input Methods/VoxFlow.app/Contents/MacOS/VoxFlowMac"
+          test -x "/Applications/VoxFlow.app/Contents/MacOS/VoxFlowLauncher"
+          test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/SenseVoiceSmall_int8.mlmodelc/weights/weight.bin"
+          test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/SenseVoicePreprocessor.mlmodelc/weights/weight.bin"
+          test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/silero_vad.mlmodelc/weights/weight.bin"
+          test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/vocab.json"
+          test ! -d "${HOME}/Library/Application Support/VoxFlow/models"
+          INSTALLED="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "/Library/Input Methods/VoxFlow.app/Contents/Info.plist")"
+          printf 'Installed CFBundleShortVersionString: %s\n' "${INSTALLED}"
+          test "${INSTALLED}" = "${VOXFLOW_TAG#v}"
+          pkgutil --pkg-info com.voxflow.inputmethod.macos.pkg
+
+      - name: Rerun upgrades in place and test install-macos.sh on arm64
+        run: |
+          sh install.sh
+          test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/SenseVoiceSmall_int8.mlmodelc/weights/weight.bin"
+          rm -rf "${HOME}/Library/Application Support/VoxFlow/CoreMLModels"
+          bash platforms/macos/install-macos.sh | tee /tmp/vf-install-macos-arm64.log
+          grep -F "VoxFlow ${VOXFLOW_TAG} installed" /tmp/vf-install-macos-arm64.log
+          test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/SenseVoiceSmall_int8.mlmodelc/weights/weight.bin"
+          test ! -d "${HOME}/Library/Application Support/VoxFlow/models"
+
+      - name: Install Rust stable toolchain for arm64 FFI test runner
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify CoreML ANE MLComputePlan and transcribe zh.wav + Obama.wav on Apple Silicon
+        run: |
+          export MACOSX_DEPLOYMENT_TARGET="15.0"
+          ./scripts/fetch-models.sh
+          mkdir -p platforms/macos/build/universal
+          cargo build --release -p voxflow-ffi
+          VOXFLOW_REQUIRE_COREML_ANE=1 \
+          VOXFLOW_COREML_MODELS_DIR="${HOME}/Library/Application Support/VoxFlow/CoreMLModels" \
+            swift test --package-path platforms/macos --no-parallel
+
+  macos-x86_64:
+    name: macOS 15+ Intel x86_64 (install.sh + ncnn fallback)
     runs-on: macos-26-intel
     env:
       VOXFLOW_VERSION: ${{ inputs.version }}
@@ -35,7 +107,7 @@ jobs:
       - name: Install from stdin like curl | sh
         run: sh < install.sh
 
-      - name: Assert installed bundles and multilingual speech models
+      - name: Assert installed bundles and multilingual ncnn speech models on x86_64
         run: |
           test -d "/Library/Input Methods/VoxFlow.app"
           test -d "/Applications/VoxFlow.app"
@@ -44,6 +116,7 @@ jobs:
           test -s "${HOME}/Library/Application Support/VoxFlow/models/sense-voice-int8/model.ncnn.bin"
           test -s "${HOME}/Library/Application Support/VoxFlow/models/silero-vad/silero.ncnn.bin"
           test -s "${HOME}/Library/Application Support/VoxFlow/models/streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.bin"
+          test ! -d "${HOME}/Library/Application Support/VoxFlow/CoreMLModels"
           INSTALLED="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "/Library/Input Methods/VoxFlow.app/Contents/Info.plist")"
           printf 'Installed CFBundleShortVersionString: %s\n' "${INSTALLED}"
           test "${INSTALLED}" = "${VOXFLOW_TAG#v}"

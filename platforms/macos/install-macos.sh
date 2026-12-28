@@ -52,20 +52,43 @@ if [[ "${VERSION}" != v* ]]; then
     VERSION="v${VERSION}"
 fi
 
-MODEL_FILES=(
-    "silero-vad/silero.ncnn.param"
-    "silero-vad/silero.ncnn.bin"
-    "sense-voice-int8/model.ncnn.param"
-    "sense-voice-int8/model.ncnn.bin"
-    "sense-voice-int8/tokens.txt"
-    "streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.param"
-    "streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.bin"
-    "streaming-zipformer-small/decoder_jit_trace-pnnx.ncnn.param"
-    "streaming-zipformer-small/decoder_jit_trace-pnnx.ncnn.bin"
-    "streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.param"
-    "streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.bin"
-    "streaming-zipformer-small/tokens.txt"
-)
+HOST_ARCH="$(uname -m)"
+
+if [[ "${HOST_ARCH}" == "arm64" ]]; then
+    MODEL_FILES=(
+        "SenseVoiceSmall_int8.mlmodelc/coremldata.bin"
+        "SenseVoiceSmall_int8.mlmodelc/model.mil"
+        "SenseVoiceSmall_int8.mlmodelc/weights/weight.bin"
+        "SenseVoicePreprocessor.mlmodelc/coremldata.bin"
+        "SenseVoicePreprocessor.mlmodelc/model.mil"
+        "SenseVoicePreprocessor.mlmodelc/weights/weight.bin"
+        "silero_vad.mlmodelc/coremldata.bin"
+        "silero_vad.mlmodelc/model.mil"
+        "silero_vad.mlmodelc/weights/weight.bin"
+        "vocab.json"
+    )
+    MODELS_NAME="voxflow-models-coreml-ane-${VERSION}.tar.gz"
+    MODELS_SUBDIR="CoreMLModels"
+    MODELS_LABEL="CoreML ANE speech models"
+else
+    MODEL_FILES=(
+        "silero-vad/silero.ncnn.param"
+        "silero-vad/silero.ncnn.bin"
+        "sense-voice-int8/model.ncnn.param"
+        "sense-voice-int8/model.ncnn.bin"
+        "sense-voice-int8/tokens.txt"
+        "streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.param"
+        "streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.bin"
+        "streaming-zipformer-small/decoder_jit_trace-pnnx.ncnn.param"
+        "streaming-zipformer-small/decoder_jit_trace-pnnx.ncnn.bin"
+        "streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.param"
+        "streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.bin"
+        "streaming-zipformer-small/tokens.txt"
+    )
+    MODELS_NAME="voxflow-models-ncnn-${VERSION}.tar.gz"
+    MODELS_SUBDIR="models"
+    MODELS_LABEL="Multilingual ncnn speech models"
+fi
 
 models_complete() {
     local dir="$1"
@@ -78,7 +101,6 @@ models_complete() {
 
 BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 PKG_NAME="VoxFlow-${VERSION}-macos-universal.pkg"
-MODELS_NAME="voxflow-models-ncnn-${VERSION}.tar.gz"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/vf-install-mac.XXXXXX")"
 trap 'rm -rf "${WORK_DIR}"' EXIT
 
@@ -114,13 +136,13 @@ curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 \
 verify_asset_sha256 "${PKG_NAME}" "${PKG_PATH}"
 
 if [[ "$(id -u)" -eq 0 ]]; then
-    MODELS_DST="/Library/Application Support/VoxFlow/models"
+    MODELS_DST="/Library/Application Support/VoxFlow/${MODELS_SUBDIR}"
 else
-    MODELS_DST="${HOME}/Library/Application Support/VoxFlow/models"
+    MODELS_DST="${HOME}/Library/Application Support/VoxFlow/${MODELS_SUBDIR}"
 fi
 
 if models_complete "${MODELS_DST}"; then
-    printf 'Multilingual speech models already installed at %s\n' "${MODELS_DST}"
+    printf '%s already installed at %s\n' "${MODELS_LABEL}" "${MODELS_DST}"
 else
     printf 'Downloading %s from GitHub Release %s...\n' "${MODELS_NAME}" "${VERSION}"
     curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 \
@@ -137,6 +159,14 @@ else
         mv "${STAGE_MODELS}/models" "${STAGE_MODELS}.inner"
         rm -rf "${STAGE_MODELS}"
         mv "${STAGE_MODELS}.inner" "${STAGE_MODELS}"
+    elif [[ -d "${STAGE_MODELS}/coreml-ane/SenseVoiceSmall_int8.mlmodelc" ]]; then
+        mv "${STAGE_MODELS}/coreml-ane" "${STAGE_MODELS}.inner"
+        rm -rf "${STAGE_MODELS}"
+        mv "${STAGE_MODELS}.inner" "${STAGE_MODELS}"
+    elif [[ -d "${STAGE_MODELS}/CoreMLModels/SenseVoiceSmall_int8.mlmodelc" ]]; then
+        mv "${STAGE_MODELS}/CoreMLModels" "${STAGE_MODELS}.inner"
+        rm -rf "${STAGE_MODELS}"
+        mv "${STAGE_MODELS}.inner" "${STAGE_MODELS}"
     fi
     if ! models_complete "${STAGE_MODELS}"; then
         rm -rf "${STAGE_MODELS}"
@@ -148,7 +178,7 @@ else
     if [[ "$(id -u)" -eq 0 ]]; then
         chmod -R a+rX "/Library/Application Support/VoxFlow"
     fi
-    printf 'Multilingual speech models installed at %s\n' "${MODELS_DST}"
+    printf '%s installed at %s\n' "${MODELS_LABEL}" "${MODELS_DST}"
 fi
 
 if [[ "${MODE}" == "system" ]]; then

@@ -145,6 +145,12 @@ private final class MainActorCallbackBridge: VoxClientCallbackSink, @unchecked S
         return true
     }
 
+    func onRuntimeStatusChanged(_ status: ANERuntimeStatus) {
+        dispatchToMainActor { coord in
+            coord.applyEngineRuntimeStatus(status)
+        }
+    }
+
     private func dispatchToMainActor(
         _ block: @escaping @MainActor @Sendable (VoxFlowCoordinator) -> Void
     ) {
@@ -226,6 +232,7 @@ public final class VoxFlowCoordinator {
     public let userDefaults: UserDefaults
 
     public private(set) var hudSnapshot: HudCapsuleSnapshot = .idle
+    public private(set) var engineRuntimeStatus: ANERuntimeStatus
     public var placementMode: CapsulePlacementMode = .bottomCenter24pt {
         didSet {
             capsuleWindowController.placementMode = placementMode
@@ -296,6 +303,7 @@ public final class VoxFlowCoordinator {
     ) {
         let initialShortcut = MacTriggerShortcut.load(from: userDefaults, environment: environment)
         self.aneRunner = aneRunner
+        self.engineRuntimeStatus = aneRunner.runtimeStatus
         self.audioEngine = AudioCaptureEngine(enableHardwareCapture: enableHardwareAudioCapture)
         self.axInjector = AXContextInjector()
         self.globalTrigger = GlobalFnTrigger(shortcut: initialShortcut)
@@ -308,6 +316,9 @@ public final class VoxFlowCoordinator {
 
         let bridge = MainActorCallbackBridge(coordinator: self)
         self.callbackBridge = bridge
+        aneRunner.onRuntimeStatusChange = { [weak bridge] updatedStatus in
+            bridge?.onRuntimeStatusChanged(updatedStatus)
+        }
         let initialEntries = self.lexiconStore.entries
         do {
             let session = try VoxCoreSession(aneRunner: aneRunner, clientSink: bridge)
@@ -347,8 +358,9 @@ public final class VoxFlowCoordinator {
         globalTrigger.start()
         let runner = self.aneRunner
         let log = self.logger
-        Task {
+        Task { @MainActor [weak self] in
             await runner.warmupModels()
+            self?.engineRuntimeStatus = runner.runtimeStatus
         }
         let disableFetch = ProcessInfo.processInfo.environment["VOXFLOW_DISABLE_AUTO_MODEL_FETCH"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -600,6 +612,10 @@ public final class VoxFlowCoordinator {
         return axInjector.commitViaGuardedPasteboard(text, synthesizeCommandV: false)
     }
 
+    fileprivate func applyEngineRuntimeStatus(_ status: ANERuntimeStatus) {
+        self.engineRuntimeStatus = status
+    }
+
     private var currentShadowState: VoxSessionStateTag {
         shadowStateBox.withLock { $0 }
     }
@@ -782,6 +798,25 @@ public final class VoxFlowCoordinator {
         return true
     }
 
+    nonisolated private static func hasInstalledCoreMLModels() -> Bool {
+        var candidates: [URL] = []
+        if let envPath = ProcessInfo.processInfo.environment["VOXFLOW_COREML_MODELS_DIR"], !envPath.isEmpty {
+            candidates.append(URL(fileURLWithPath: envPath, isDirectory: true))
+        }
+        if let userAppSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            candidates.append(
+                userAppSupport
+                    .appendingPathComponent("VoxFlow", isDirectory: true)
+                    .appendingPathComponent("CoreMLModels", isDirectory: true)
+            )
+        }
+        candidates.append(URL(fileURLWithPath: "/Library/Application Support/VoxFlow/CoreMLModels", isDirectory: true))
+        if let bundled = Bundle.main.resourceURL?.appendingPathComponent("CoreMLModels", isDirectory: true) {
+            candidates.append(bundled)
+        }
+        return candidates.contains(where: CoreMLANERunner.hasCompleteCoreMLBundle(at:))
+    }
+
     nonisolated private static func hasInstalledMultilingualModels() -> Bool {
         var candidates: [URL] = []
         if let envPath = ProcessInfo.processInfo.environment["VOXFLOW_MODELS_DIR"], !envPath.isEmpty {
@@ -809,7 +844,14 @@ public final class VoxFlowCoordinator {
         runner: CoreMLANERunner,
         logger: Logger
     ) {
-        guard !hasInstalledMultilingualModels() else { return }
+        #if arch(arm64)
+        let needsInitialFetch = !hasInstalledCoreMLModels()
+            || (runner.isCoreMLANEUnavailableOnHost && !hasInstalledMultilingualModels())
+        #else
+        let needsInitialFetch = !hasInstalledMultilingualModels()
+        #endif
+        guard needsInitialFetch else { return }
+
         let acquired = modelAutoFetchGuard.withLock { inFlight -> Bool in
             guard !inFlight else { return false }
             inFlight = true
@@ -824,13 +866,9 @@ public final class VoxFlowCoordinator {
             defer {
                 modelAutoFetchGuard.withLock { $0 = false }
             }
-            guard !hasInstalledMultilingualModels() else { return }
             guard let userSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
                 return
             }
-            let targetDir = userSupport
-                .appendingPathComponent("VoxFlow", isDirectory: true)
-                .appendingPathComponent("models", isDirectory: true)
 
             var candidateTags: [String] = []
             let cleanBundleVer = bundleVersion.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -843,8 +881,46 @@ public final class VoxFlowCoordinator {
                 candidateTags.append(latestTag)
             }
 
+            #if arch(arm64)
+            if !hasInstalledCoreMLModels() {
+                let coremlTargetDir = userSupport
+                    .appendingPathComponent("VoxFlow", isDirectory: true)
+                    .appendingPathComponent("CoreMLModels", isDirectory: true)
+                for tag in candidateTags {
+                    if await downloadAndInstallModelsArchive(
+                        repo: repo,
+                        tag: tag,
+                        assetPrefix: "voxflow-models-coreml-ane",
+                        targetDir: coremlTargetDir,
+                        nestedSubdirectoryNames: ["coreml-ane", "CoreMLModels"],
+                        isComplete: CoreMLANERunner.hasCompleteCoreMLBundle(at:),
+                        logger: logger
+                    ) {
+                        await runner.warmupModels()
+                        break
+                    }
+                }
+            }
+            guard runner.isCoreMLANEUnavailableOnHost, !hasInstalledMultilingualModels() else {
+                return
+            }
+            #else
+            guard !hasInstalledMultilingualModels() else { return }
+            #endif
+
+            let ncnnTargetDir = userSupport
+                .appendingPathComponent("VoxFlow", isDirectory: true)
+                .appendingPathComponent("models", isDirectory: true)
             for tag in candidateTags {
-                if await downloadAndInstallModelsArchive(repo: repo, tag: tag, targetDir: targetDir, logger: logger) {
+                if await downloadAndInstallModelsArchive(
+                    repo: repo,
+                    tag: tag,
+                    assetPrefix: "voxflow-models-ncnn",
+                    targetDir: ncnnTargetDir,
+                    nestedSubdirectoryNames: ["models"],
+                    isComplete: isModelDirectoryComplete,
+                    logger: logger
+                ) {
                     await runner.warmupModels()
                     return
                 }
@@ -874,10 +950,13 @@ public final class VoxFlowCoordinator {
     nonisolated private static func downloadAndInstallModelsArchive(
         repo: String,
         tag: String,
+        assetPrefix: String,
         targetDir: URL,
+        nestedSubdirectoryNames: [String],
+        isComplete: (URL) -> Bool,
         logger: Logger
     ) async -> Bool {
-        let assetName = "voxflow-models-ncnn-\(tag).tar.gz"
+        let assetName = "\(assetPrefix)-\(tag).tar.gz"
         guard let assetURL = URL(string: "https://github.com/\(repo)/releases/download/\(tag)/\(assetName)") else {
             return false
         }
@@ -921,9 +1000,17 @@ public final class VoxFlowCoordinator {
                 return false
             }
 
-            let nestedModels = unpackDir.appendingPathComponent("models", isDirectory: true)
-            let resolvedStage = isModelDirectoryComplete(nestedModels) ? nestedModels : unpackDir
-            guard isModelDirectoryComplete(resolvedStage) else {
+            var resolvedStage = unpackDir
+            if !isComplete(resolvedStage) {
+                for nestedName in nestedSubdirectoryNames {
+                    let candidate = unpackDir.appendingPathComponent(nestedName, isDirectory: true)
+                    if isComplete(candidate) {
+                        resolvedStage = candidate
+                        break
+                    }
+                }
+            }
+            guard isComplete(resolvedStage) else {
                 return false
             }
 
@@ -936,10 +1023,10 @@ public final class VoxFlowCoordinator {
             } else {
                 try fm.moveItem(at: atomicStage, to: targetDir)
             }
-            logger.info("Installed local multilingual speech models into \(targetDir.path, privacy: .public)")
+            logger.info("Installed local speech models (\(assetPrefix, privacy: .public)) into \(targetDir.path, privacy: .public)")
             return true
         } catch {
-            logger.error("Background model fetch failed for \(tag, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            logger.error("Background model fetch failed for \(assetName, privacy: .public): \(error.localizedDescription, privacy: .public)")
             return false
         }
     }

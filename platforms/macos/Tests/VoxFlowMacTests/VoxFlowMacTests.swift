@@ -216,6 +216,7 @@ private final class ReentrantCallbackProbe: VoxClientCallbackSink, @unchecked Se
     private let lock = NSLock()
     private weak var session: VoxCoreSession?
     private var reentrantReads: Int = 0
+    private var preedits: [String] = []
     private var committed: [String] = []
 
     func attach(session: VoxCoreSession) {
@@ -228,6 +229,12 @@ private final class ReentrantCallbackProbe: VoxClientCallbackSink, @unchecked Se
         lock.lock()
         defer { lock.unlock() }
         return reentrantReads
+    }
+
+    var preeditTexts: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return preedits
     }
 
     var committedTexts: [String] {
@@ -251,8 +258,12 @@ private final class ReentrantCallbackProbe: VoxClientCallbackSink, @unchecked Se
     }
 
     func onSetPreedit(_ preeditText: String) -> Bool {
-        _ = preeditText
         probeSessionReentrantly()
+        if !preeditText.isEmpty {
+            lock.lock()
+            preedits.append(preeditText)
+            lock.unlock()
+        }
         return true
     }
 
@@ -826,9 +837,13 @@ struct MacMultilingualASRTests {
             .appendingPathComponent("vf_empty_coreml_\(UUID().uuidString)", isDirectory: true)
         let runner = CoreMLANERunner(
             modelDirectory: emptyCoreMLDir,
-            ncnnModelsDirectory: modelsRoot
+            ncnnModelsDirectory: modelsRoot,
+            environment: [:]
         )
         #expect(runner.isMultilingualASRActive)
+        #expect(!runner.isCoreMLANEActive)
+        #expect(runner.runtimeStatus.backendKind == .ncnnSIMD)
+        #expect(runner.runtimeStatus.menuBarSummary == "Engine: ncnn SIMD · SenseVoiceSmall INT8 (100% Local)")
 
         let probe = ReentrantCallbackProbe()
         let session = try VoxCoreSession(aneRunner: runner, clientSink: probe)
@@ -859,7 +874,7 @@ struct MacMultilingualASRTests {
 
         #expect(probe.committedTexts.count == 1)
         let zhTranscript = probe.committedTexts[0]
-        print("[MACOS-ASR zh.wav] stop_to_commit=\(String(format: "%.2f", zhCommitLatencyMs))ms committed='\(zhTranscript)'")
+        print("[MACOS-NCNN-FALLBACK zh.wav] stop_to_commit=\(String(format: "%.2f", zhCommitLatencyMs))ms committed='\(zhTranscript)'")
         #expect(Self.containsChineseHanzi(zhTranscript))
 
         let leiJunURL = modelsRoot.appendingPathComponent("test-wavs/lei-jun-test.wav")
@@ -886,7 +901,7 @@ struct MacMultilingualASRTests {
 
         #expect(probe.committedTexts.count == 2)
         let leiTranscript = probe.committedTexts[1]
-        print("[MACOS-ASR lei-jun-test.wav @29s..34s] stop_to_commit=\(String(format: "%.2f", leiCommitLatencyMs))ms committed='\(leiTranscript)'")
+        print("[MACOS-NCNN-FALLBACK lei-jun-test.wav @29s..34s] stop_to_commit=\(String(format: "%.2f", leiCommitLatencyMs))ms committed='\(leiTranscript)'")
         #expect(Self.containsChineseHanzi(leiTranscript))
 
         let obamaURL = modelsRoot.appendingPathComponent("test-wavs/Obama.wav")
@@ -913,10 +928,545 @@ struct MacMultilingualASRTests {
 
         #expect(probe.committedTexts.count == 3)
         let obamaTranscript = probe.committedTexts[2]
-        print("[MACOS-ASR Obama.wav @36s..43s] stop_to_commit=\(String(format: "%.2f", obamaCommitLatencyMs))ms committed='\(obamaTranscript)'")
+        print("[MACOS-NCNN-FALLBACK Obama.wav @36s..43s] stop_to_commit=\(String(format: "%.2f", obamaCommitLatencyMs))ms committed='\(obamaTranscript)'")
         let lowerObama = obamaTranscript.lowercased()
         let asciiLetters = lowerObama.utf8.filter { $0 >= 97 && $0 <= 122 }.count
         #expect(asciiLetters >= 15)
         #expect(lowerObama.contains("america") || lowerObama.contains("and") || lowerObama.contains("that") || lowerObama.contains("so"))
+    }
+}
+
+@Suite("CoreML ANE SenseVoiceSmall INT8 Pipeline, Stride/NaN Guard & Real WAV Proof")
+struct MacCoreMLANESenseVoiceTests {
+    private static func resolveTestModelsRoot() -> URL {
+        if let envDir = ProcessInfo.processInfo.environment["VOXFLOW_MODELS_DIR"],
+           !envDir.isEmpty
+        {
+            return URL(fileURLWithPath: envDir, isDirectory: true)
+        }
+        var dir = URL(fileURLWithPath: #filePath, isDirectory: false).deletingLastPathComponent()
+        for _ in 0..<8 {
+            let candidate = dir.appendingPathComponent("models", isDirectory: true)
+            if FileManager.default.fileExists(
+                atPath: candidate.appendingPathComponent("sense-voice-int8/test_wavs/zh.wav").path
+            ) {
+                return candidate
+            }
+            let parent = dir.deletingLastPathComponent()
+            if parent.path == dir.path {
+                break
+            }
+            dir = parent
+        }
+        return dir.appendingPathComponent("models", isDirectory: true)
+    }
+
+    private static func resolveCoreMLBundleRoot() -> URL? {
+        var candidates: [URL] = []
+        if let envDir = ProcessInfo.processInfo.environment["VOXFLOW_COREML_MODELS_DIR"],
+           !envDir.isEmpty
+        {
+            candidates.append(URL(fileURLWithPath: envDir, isDirectory: true))
+        }
+        if let userSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            candidates.append(
+                userSupport
+                    .appendingPathComponent("VoxFlow", isDirectory: true)
+                    .appendingPathComponent("CoreMLModels", isDirectory: true)
+            )
+        }
+        candidates.append(URL(fileURLWithPath: "/Library/Application Support/VoxFlow/CoreMLModels", isDirectory: true))
+
+        var dir = URL(fileURLWithPath: #filePath, isDirectory: false).deletingLastPathComponent()
+        for _ in 0..<8 {
+            candidates.append(
+                dir
+                    .appendingPathComponent("models", isDirectory: true)
+                    .appendingPathComponent("coreml-ane", isDirectory: true)
+            )
+            let parent = dir.deletingLastPathComponent()
+            if parent.path == dir.path {
+                break
+            }
+            dir = parent
+        }
+
+        return candidates.first(where: CoreMLANERunner.hasCompleteCoreMLBundle(at:))
+    }
+
+    private static func loadMono16BitPCM16kHzWAV(_ url: URL) throws -> [Float] {
+        let data = try Data(contentsOf: url)
+        #expect(data.count > 44)
+
+        func readU32LE(_ offset: Int) -> UInt32 {
+            UInt32(data[offset])
+                | (UInt32(data[offset + 1]) << 8)
+                | (UInt32(data[offset + 2]) << 16)
+                | (UInt32(data[offset + 3]) << 24)
+        }
+
+        func readU16LE(_ offset: Int) -> UInt16 {
+            UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
+        }
+
+        var cursor = 12
+        var channels: UInt16 = 1
+        var pcmSlice: Range<Int>?
+
+        while cursor + 8 <= data.count {
+            let chunkID = String(decoding: data[cursor..<(cursor + 4)], as: UTF8.self)
+            let chunkSize = Int(readU32LE(cursor + 4))
+            let bodyStart = cursor + 8
+            let bodyEnd = min(data.count, bodyStart + chunkSize)
+            if chunkID == "fmt " && chunkSize >= 16 {
+                channels = readU16LE(bodyStart + 2)
+                let sampleRate = readU32LE(bodyStart + 4)
+                let bitsPerSample = readU16LE(bodyStart + 14)
+                #expect(sampleRate == 16_000)
+                #expect(bitsPerSample == 16)
+            } else if chunkID == "data" {
+                pcmSlice = bodyStart..<bodyEnd
+                break
+            }
+            cursor = bodyStart + chunkSize + (chunkSize % 2)
+        }
+
+        guard let slice = pcmSlice else {
+            Issue.record("Missing WAV data chunk in \(url.path)")
+            return []
+        }
+
+        let chCount = max(1, Int(channels))
+        let frameStride = 2 * chCount
+        let frameCount = slice.count / frameStride
+        var samples = [Float]()
+        samples.reserveCapacity(frameCount)
+
+        var idx = slice.lowerBound
+        for _ in 0..<frameCount {
+            let lo = UInt16(data[idx])
+            let hi = UInt16(data[idx + 1])
+            let signed = Int16(bitPattern: lo | (hi << 8))
+            samples.append(Float(signed) / 32_768.0)
+            idx += frameStride
+        }
+        return samples
+    }
+
+    private static func containsChineseHanzi(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            (0x4E00...0x9FFF).contains(scalar.value)
+        }
+    }
+
+    @Test("CoreML directory search priority and truthful ANERuntimeStatus Menu Bar summaries")
+    func coremlDirectorySearchOrderAndTruthfulMenuBarStatus() throws {
+        let rootTmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vf_coreml_search_\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: rootTmp)
+        }
+
+        let envDir = rootTmp.appendingPathComponent("env-coreml", isDirectory: true)
+        let explicitDir = rootTmp.appendingPathComponent("explicit-coreml", isDirectory: true)
+        let userSupport = rootTmp.appendingPathComponent("UserSupport", isDirectory: true)
+        let sysSupport = rootTmp.appendingPathComponent("SystemSupport", isDirectory: true)
+        let bundleRes = rootTmp.appendingPathComponent("BundleRes", isDirectory: true)
+        let sysCoreML = sysSupport.appendingPathComponent("VoxFlow/CoreMLModels", isDirectory: true)
+        try FileManager.default.createDirectory(at: sysCoreML, withIntermediateDirectories: true)
+
+        let resolvedEnv = CoreMLANERunner.resolveCoreMLModelsDirectory(
+            explicitDirectory: explicitDir,
+            environment: ["VOXFLOW_COREML_MODELS_DIR": envDir.path],
+            userApplicationSupportDirectory: userSupport,
+            systemApplicationSupportDirectory: sysSupport,
+            bundleResourceURL: bundleRes
+        )
+        #expect(resolvedEnv.path == envDir.path)
+
+        let resolvedExplicit = CoreMLANERunner.resolveCoreMLModelsDirectory(
+            explicitDirectory: explicitDir,
+            environment: [:],
+            userApplicationSupportDirectory: userSupport,
+            systemApplicationSupportDirectory: sysSupport,
+            bundleResourceURL: bundleRes
+        )
+        #expect(resolvedExplicit.path == explicitDir.path)
+
+        let resolvedSysExisting = CoreMLANERunner.resolveCoreMLModelsDirectory(
+            explicitDirectory: nil,
+            environment: [:],
+            userApplicationSupportDirectory: userSupport,
+            systemApplicationSupportDirectory: sysSupport,
+            bundleResourceURL: bundleRes
+        )
+        #expect(resolvedSysExisting.path == sysCoreML.path)
+
+        let aneStatus = ANERuntimeStatus(
+            backendKind: .coremlANE(aneOpCount: 1_840, totalOpCount: 1_920),
+            chipGeneration: .m3
+        )
+        #expect(aneStatus.isCoreMLANEActive)
+        #expect(aneStatus.menuBarSummary == "Engine: M3 CoreML ANE · SenseVoiceSmall INT8 (100% Local)")
+
+        let ncnnStatus = ANERuntimeStatus(
+            backendKind: .ncnnSIMD,
+            chipGeneration: .intelX86_64
+        )
+        #expect(!ncnnStatus.isCoreMLANEActive)
+        #expect(ncnnStatus.menuBarSummary == "Engine: ncnn SIMD · SenseVoiceSmall INT8 (100% Local)")
+
+        let speechStatus = ANERuntimeStatus(
+            backendKind: .speechFrameworkFallback,
+            chipGeneration: .m1
+        )
+        #expect(!speechStatus.isCoreMLANEActive)
+        #expect(speechStatus.menuBarSummary == "Engine: On-Device Speech · Apple Speech (100% Local)")
+    }
+
+    @Test("Greedy CTC SentencePiece detokenization collapses repeats, drops blank 0, strips <|...|> tags, and preserves ZH+EN code-switching")
+    func ctcSentencePieceAndControlTagDecoding() {
+        let vocab: [String] = [
+            "<unk>",
+            "<s>",
+            "</s>",
+            "<|zh|>",
+            "<|NEUTRAL|>",
+            "<|Speech|>",
+            "<|withitn|>",
+            "<|nospeech|>",
+            "欢迎",
+            "体验",
+            "\u{2581}CoreML",
+            "\u{2581}ANE",
+            "语音",
+            "识别",
+            "。"
+        ]
+
+        let frames: [Int] = [
+            3, 3, 4, 5, 6, 0,
+            8, 8, 0, 9,
+            10, 10, 11, 0,
+            12, 0, 12, 13, 14, 0
+        ]
+        let decoded = CoreMLANERunner.decodeSenseVoiceCTCTokenIDs(frames, vocabulary: vocab)
+        #expect(decoded == "欢迎体验 CoreML ANE语音语音识别。")
+
+        let leadingEnglish: [Int] = [3, 4, 5, 6, 10, 11]
+        #expect(CoreMLANERunner.decodeSenseVoiceCTCTokenIDs(leadingEnglish, vocabulary: vocab) == "CoreML ANE")
+
+        let silenceOnly: [Int] = [7, 4, 5, 6, 0, 0]
+        #expect(CoreMLANERunner.decodeSenseVoiceCTCTokenIDs(silenceOnly, vocabulary: vocab).isEmpty)
+    }
+
+    @Test("Short-audio <3200 zero-padding, stride-safe feature bucket copy, and FP16/FP32 ctc_logits NaN hardware guard")
+    func shortWaveformPaddingAndStridedLogitsNaNGuard() throws {
+        let backing: [Float] = (0..<1_000).map { Float($0) * 0.0005 }
+        let shortSlice = backing[200..<840]
+        #expect(shortSlice.count == 640)
+
+        let waveform = try CoreMLANERunner.makeScaledPreprocessorWaveform(samples16k: shortSlice)
+        #expect(waveform.shape == [1, 3_200])
+        let wS1 = waveform.strides[1].intValue
+        let wPtr = waveform.dataPointer.assumingMemoryBound(to: Float.self)
+        #expect(abs(wPtr[0 * wS1] - (backing[200] * 32_768.0)) < 0.05)
+        #expect(abs(wPtr[639 * wS1] - (backing[839] * 32_768.0)) < 0.05)
+        #expect(wPtr[640 * wS1] == 0.0)
+        #expect(wPtr[3_199 * wS1] == 0.0)
+
+        let features = try MLMultiArray(shape: [1, 5, 560], dataType: .float32)
+        let fS1 = features.strides[1].intValue
+        let fS2 = features.strides[2].intValue
+        let fPtr = features.dataPointer.assumingMemoryBound(to: Float.self)
+        for r in 0..<5 {
+            for c in 0..<560 {
+                fPtr[r * fS1 + c * fS2] = Float(r * 1_000 + c + 1)
+            }
+        }
+        let speechBucket = try CoreMLANERunner.copyFeaturesToPaddedSpeechBucket(
+            features: features,
+            frameOffset: 1,
+            validFrames: 3,
+            bucketFrames: 128,
+            featureDim: 560
+        )
+        #expect(speechBucket.shape == [1, 128, 560])
+        let spS1 = speechBucket.strides[1].intValue
+        let spS2 = speechBucket.strides[2].intValue
+        let spPtr = speechBucket.dataPointer.assumingMemoryBound(to: Float.self)
+        #expect(spPtr[0 * spS1 + 0 * spS2] == 1_001.0)
+        #expect(spPtr[2 * spS1 + 559 * spS2] == 3_560.0)
+        #expect(spPtr[3 * spS1 + 0 * spS2] == 0.0)
+        #expect(spPtr[127 * spS1 + 559 * spS2] == 0.0)
+
+        let vocabTestSize = 64
+        let fp32Logits = try MLMultiArray(shape: [1, 8, NSNumber(value: vocabTestSize)], dataType: .float32)
+        let l32S1 = fp32Logits.strides[1].intValue
+        let l32S2 = fp32Logits.strides[2].intValue
+        let l32Ptr = fp32Logits.dataPointer.assumingMemoryBound(to: Float.self)
+        for f in 0..<8 {
+            for v in 0..<vocabTestSize {
+                l32Ptr[f * l32S1 + v * l32S2] = -5.0
+            }
+        }
+        let expectedWinners = [3, 4, 5, 6, 19, 27]
+        for (f, win) in expectedWinners.enumerated() {
+            l32Ptr[f * l32S1 + win * l32S2] = 12.5
+        }
+        l32Ptr[6 * l32S1 + 42 * l32S2] = 99.0
+        l32Ptr[7 * l32S1 + 43 * l32S2] = 99.0
+
+        var scratch = [Float]()
+        let fp32Scan = CoreMLANERunner.argmaxSenseVoiceLogits(
+            logits: fp32Logits,
+            validFrames: 6,
+            vocabularyCount: vocabTestSize,
+            scratchRow: &scratch
+        )
+        #expect(fp32Scan == .ok(expectedWinners))
+
+        l32Ptr[0 * l32S1 + 61 * l32S2] = Float.nan
+        let fp32NaNScan = CoreMLANERunner.argmaxSenseVoiceLogits(
+            logits: fp32Logits,
+            validFrames: 6,
+            vocabularyCount: vocabTestSize,
+            scratchRow: &scratch
+        )
+        #expect(fp32NaNScan == .nanOrInfiniteDetected)
+
+        let fp16Logits = try MLMultiArray(shape: [1, 6, NSNumber(value: vocabTestSize)], dataType: .float16)
+        let l16S1 = fp16Logits.strides[1].intValue
+        let l16S2 = fp16Logits.strides[2].intValue
+        let l16Ptr = fp16Logits.dataPointer.assumingMemoryBound(to: UInt16.self)
+        let negTwoFP16: UInt16 = 0xC000
+        let posTenFP16: UInt16 = 0x4900
+        let quietNaNFP16: UInt16 = 0x7E00
+
+        for f in 0..<6 {
+            for v in 0..<vocabTestSize {
+                l16Ptr[f * l16S1 + v * l16S2] = negTwoFP16
+            }
+            l16Ptr[f * l16S1 + expectedWinners[f] * l16S2] = posTenFP16
+        }
+        let fp16Scan = CoreMLANERunner.argmaxSenseVoiceLogits(
+            logits: fp16Logits,
+            validFrames: 6,
+            vocabularyCount: vocabTestSize,
+            scratchRow: &scratch
+        )
+        #expect(fp16Scan == .ok(expectedWinners))
+
+        l16Ptr[0 * l16S1 + 50 * l16S2] = quietNaNFP16
+        let fp16NaNScan = CoreMLANERunner.argmaxSenseVoiceLogits(
+            logits: fp16Logits,
+            validFrames: 6,
+            vocabularyCount: vocabTestSize,
+            scratchRow: &scratch
+        )
+        #expect(fp16NaNScan == .nanOrInfiniteDetected)
+    }
+
+    @Test("Real CoreML ANE loading, MLComputePlan .neuralEngine verification, short-clip preprocessor check, and Mandarin + English WAV transcription")
+    func realCoreMLANELoadingComputePlanAndEndToEndWAVTranscription() async throws {
+        let requireCoreML = ProcessInfo.processInfo.environment["VOXFLOW_REQUIRE_COREML_ANE"] == "1"
+        guard let coremlRoot = Self.resolveCoreMLBundleRoot() else {
+            if requireCoreML {
+                Issue.record("VOXFLOW_REQUIRE_COREML_ANE=1 set, but CoreML ANE bundle was not found")
+            }
+            return
+        }
+
+        #expect(CoreMLANERunner.hasCompleteCoreMLBundle(at: coremlRoot))
+        let vocab = try CoreMLANERunner.loadSenseVoiceVocabulary(
+            from: coremlRoot.appendingPathComponent("vocab.json", isDirectory: false)
+        )
+        #expect(vocab.count == CoreMLANERunner.senseVoiceVocabularySize)
+        #expect(vocab[0] == "<unk>")
+
+        let preprocConfig = MLModelConfiguration()
+        preprocConfig.computeUnits = .cpuOnly
+        let preprocModel = try MLModel(
+            contentsOf: coremlRoot.appendingPathComponent("SenseVoicePreprocessor.mlmodelc", isDirectory: true),
+            configuration: preprocConfig
+        )
+        let tinyClip: [Float] = (0..<640).map { 0.15 * sinf(Float($0) * 0.21) }
+        let paddedTinyWaveform = try CoreMLANERunner.makeScaledPreprocessorWaveform(samples16k: tinyClip)
+        #expect(paddedTinyWaveform.shape == [1, 3_200])
+        let tinyOut = try preprocModel.prediction(
+            from: MLDictionaryFeatureProvider(dictionary: ["waveform": MLFeatureValue(multiArray: paddedTinyWaveform)])
+        )
+        let tinyFeatures = try #require(tinyOut.featureValue(for: "features")?.multiArrayValue)
+        #expect(tinyFeatures.shape.count == 3)
+        #expect(tinyFeatures.shape[1].intValue >= 1)
+        #expect(tinyFeatures.shape[2].intValue == 560)
+
+        let encoderURL = coremlRoot.appendingPathComponent("SenseVoiceSmall_int8.mlmodelc", isDirectory: true)
+        let vadURL = coremlRoot.appendingPathComponent("silero_vad.mlmodelc", isDirectory: true)
+        let hasANE = CoreMLANERunner.hostHasNeuralEngineComputeDevice
+        let profile = ANEHardwareProfile.probeCurrentHost()
+
+        let encoderPlan = try await CoreMLANERunner.inspectANEComputePlan(
+            contentsOf: encoderURL,
+            computeUnits: .cpuAndNeuralEngine
+        )
+        let vadPlan = try await CoreMLANERunner.inspectANEComputePlan(
+            contentsOf: vadURL,
+            computeUnits: .cpuAndNeuralEngine
+        )
+        print(
+            "[COREML-ANE-PLAN] chip=\(profile.chipGeneration.rawValue) machine=\(profile.machineIdentifier) hasANE=\(hasANE) SenseVoiceSmall_int8_ane_ops=\(encoderPlan.aneOpCount)/\(encoderPlan.totalOpCount) silero_vad_ane_ops=\(vadPlan.aneOpCount)/\(vadPlan.totalOpCount)"
+        )
+        #expect(encoderPlan.totalOpCount > 100)
+
+        let isolatedEmptyNcnnDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vf_no_ncnn_\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: isolatedEmptyNcnnDir)
+        }
+
+        let coldLoadStart = DispatchTime.now().uptimeNanoseconds
+        let runner = CoreMLANERunner(
+            hardwareProfile: profile,
+            modelDirectory: coremlRoot,
+            ncnnModelsDirectory: isolatedEmptyNcnnDir,
+            environment: ["VOXFLOW_COREML_MODELS_DIR": coremlRoot.path]
+        )
+        await runner.warmupModels()
+        let coldWarmupMs = Double(DispatchTime.now().uptimeNanoseconds &- coldLoadStart) / 1_000_000.0
+        print("[COREML-ANE-WARMUP] warmup_ms=\(String(format: "%.2f", coldWarmupMs)) status='\(runner.runtimeStatus.menuBarSummary)'")
+
+        let silence512 = [Float](repeating: 0.0, count: 512)
+        let silenceProb = silence512.withUnsafeBufferPointer { buf in
+            runner.evaluateVADProbability(pcm: buf, sampleRateHz: 16_000)
+        }
+        #expect(silenceProb >= 0.0 && silenceProb <= 1.0)
+
+        #if arch(arm64)
+        if hasANE && encoderPlan.aneOpCount > 0 {
+            #expect(runner.isCoreMLANEActive)
+            #expect(!runner.isCoreMLANEUnavailableOnHost)
+            #expect(
+                runner.runtimeStatus.backendKind == .coremlANE(
+                    aneOpCount: encoderPlan.aneOpCount,
+                    totalOpCount: encoderPlan.totalOpCount
+                )
+            )
+            #expect(runner.runtimeStatus.menuBarSummary.contains("CoreML ANE · SenseVoiceSmall INT8 (100% Local)"))
+
+            let modelsRoot = Self.resolveTestModelsRoot()
+            let zhURL = modelsRoot.appendingPathComponent("sense-voice-int8/test_wavs/zh.wav")
+            let leiURL = modelsRoot.appendingPathComponent("test-wavs/lei-jun-test.wav")
+            let obamaURL = modelsRoot.appendingPathComponent("test-wavs/Obama.wav")
+            guard FileManager.default.fileExists(atPath: zhURL.path),
+                  FileManager.default.fileExists(atPath: leiURL.path),
+                  FileManager.default.fileExists(atPath: obamaURL.path)
+            else {
+                if requireCoreML {
+                    Issue.record("Test WAV fixtures missing under \(modelsRoot.path)")
+                }
+                return
+            }
+
+            let zhSamples = try Self.loadMono16BitPCM16kHzWAV(zhURL)
+            let leiAll = try Self.loadMono16BitPCM16kHzWAV(leiURL)
+            let leiStart = min(29 * 16_000, max(0, leiAll.count - 5 * 16_000))
+            let leiSamples = Array(leiAll[leiStart..<min(leiStart + 5 * 16_000, leiAll.count)])
+            let obamaAll = try Self.loadMono16BitPCM16kHzWAV(obamaURL)
+            let obamaStart = min(36 * 16_000, max(0, obamaAll.count - 7 * 16_000))
+            let obamaSamples = Array(obamaAll[obamaStart..<min(obamaStart + 7 * 16_000, obamaAll.count)])
+
+            let probe = ReentrantCallbackProbe()
+            let session = try VoxCoreSession(aneRunner: runner, clientSink: probe)
+            probe.attach(session: session)
+            let ctx = await MainActor.run {
+                AXContextInjector.makeInProcessSelfContextSnapshot()
+            }
+
+            var clock: UInt64 = 1_000
+            func runStreamingUtterance(_ pcm: [Float]) throws -> Double {
+                clock += 2_000
+                try session.triggerDown(at: MonotonicMillis(clock), context: ctx)
+                var offset = 0
+                while offset < pcm.count {
+                    let end = min(offset + 1_600, pcm.count)
+                    let chunk = Array(pcm[offset..<end])
+                    clock += 100
+                    try chunk.withUnsafeBufferPointer { buf in
+                        try session.pushAudio(samples: buf, sampleRate: .nominal16kHz, at: MonotonicMillis(clock))
+                    }
+                    offset = end
+                }
+                let t0 = DispatchTime.now().uptimeNanoseconds
+                try session.triggerUp(at: MonotonicMillis(clock + 300))
+                return Double(DispatchTime.now().uptimeNanoseconds &- t0) / 1_000_000.0
+            }
+
+            let zhStopToCommitMs = try runStreamingUtterance(zhSamples)
+            #expect(runner.isCoreMLANEActive)
+            #expect(!probe.preeditTexts.isEmpty)
+            #expect(probe.committedTexts.count == 1)
+            let zhText = probe.committedTexts[0]
+            print("[COREML-ANE-E2E zh.wav] stop_to_commit=\(String(format: "%.2f", zhStopToCommitMs))ms preedits=\(probe.preeditTexts.count) committed='\(zhText)'")
+            #expect(Self.containsChineseHanzi(zhText))
+
+            let leiStopToCommitMs = try runStreamingUtterance(leiSamples)
+            #expect(probe.committedTexts.count == 2)
+            let leiText = probe.committedTexts[1]
+            print("[COREML-ANE-E2E lei-jun-test.wav] stop_to_commit=\(String(format: "%.2f", leiStopToCommitMs))ms committed='\(leiText)'")
+            #expect(Self.containsChineseHanzi(leiText))
+
+            let obamaStopToCommitMs = try runStreamingUtterance(obamaSamples)
+            #expect(probe.committedTexts.count == 3)
+            let obamaText = probe.committedTexts[2]
+            print("[COREML-ANE-E2E Obama.wav] stop_to_commit=\(String(format: "%.2f", obamaStopToCommitMs))ms committed='\(obamaText)'")
+            let lowerObama = obamaText.lowercased()
+            let asciiLetters = lowerObama.utf8.filter { $0 >= 97 && $0 <= 122 }.count
+            #expect(asciiLetters >= 15)
+            #expect(lowerObama.contains("america") || lowerObama.contains("and") || lowerObama.contains("that") || lowerObama.contains("so"))
+
+            var zhDirectTrials: [Double] = []
+            var zhRawSample = ""
+            for _ in 0..<5 {
+                runner.resetStream()
+                let t0 = DispatchTime.now().uptimeNanoseconds
+                _ = zhSamples.withUnsafeBufferPointer { buf in
+                    runner.pushStreamingPCM(pcm: buf, sampleRateHz: 16_000)
+                }
+                zhRawSample = runner.transcribeFinalUtterance()
+                let dtMs = Double(DispatchTime.now().uptimeNanoseconds &- t0) / 1_000_000.0
+                #expect(!zhRawSample.isEmpty)
+                zhDirectTrials.append(dtMs)
+            }
+            zhDirectTrials.sort()
+            print(
+                "[COREML-ANE-BENCH zh.wav (\(String(format: "%.2f", Double(zhSamples.count) / 16_000.0))s) N=5] median=\(String(format: "%.2f", zhDirectTrials[2]))ms min=\(String(format: "%.2f", zhDirectTrials[0]))ms max=\(String(format: "%.2f", zhDirectTrials[4]))ms raw='\(zhRawSample)'"
+            )
+
+            var obamaDirectTrials: [Double] = []
+            var obamaRawSample = ""
+            for _ in 0..<5 {
+                runner.resetStream()
+                let t0 = DispatchTime.now().uptimeNanoseconds
+                _ = obamaSamples.withUnsafeBufferPointer { buf in
+                    runner.pushStreamingPCM(pcm: buf, sampleRateHz: 16_000)
+                }
+                obamaRawSample = runner.transcribeFinalUtterance()
+                let dtMs = Double(DispatchTime.now().uptimeNanoseconds &- t0) / 1_000_000.0
+                #expect(!obamaRawSample.isEmpty)
+                obamaDirectTrials.append(dtMs)
+            }
+            obamaDirectTrials.sort()
+            print(
+                "[COREML-ANE-BENCH Obama.wav (7.00s) N=5] median=\(String(format: "%.2f", obamaDirectTrials[2]))ms min=\(String(format: "%.2f", obamaDirectTrials[0]))ms max=\(String(format: "%.2f", obamaDirectTrials[4]))ms raw='\(obamaRawSample)'"
+            )
+        } else {
+            #expect(!runner.isCoreMLANEActive)
+            #expect(runner.isCoreMLANEUnavailableOnHost)
+            print("[COREML-ANE-GUARD] arm64 host has no active Neural Engine (hasANE=\(hasANE), aneOps=\(encoderPlan.aneOpCount)); CoreML ANE truthfully disabled in favor of ncnn SIMD fallback")
+        }
+        #else
+        #expect(!runner.isCoreMLANEActive)
+        #endif
     }
 }

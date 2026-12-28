@@ -155,7 +155,8 @@ struct VoxMenuBarDropdownView: View {
 
         Divider()
 
-        Text("Engine: \(coordinator.aneRunner.hardwareProfile.chipGeneration.rawValue) CoreML ANE (100% Local)")
+        let _ = coordinator.engineRuntimeStatus
+        Text(coordinator.aneRunner.runtimeStatus.menuBarSummary)
 
         Button("Quit VoxFlow") {
             NSApplication.shared.terminate(nil)
@@ -354,7 +355,13 @@ public struct ZeroConfigWelcomeCardView: View {
                     }
             }
 
-            HStack {
+            HStack(spacing: 10) {
+                let _ = coordinator.engineRuntimeStatus
+                Text(coordinator.aneRunner.runtimeStatus.menuBarSummary)
+                    .font(.system(size: AppleDesignTokens.microFontSizePt, weight: .medium))
+                    .tracking(AppleDesignTokens.microTrackingPt)
+                    .foregroundStyle(p.inkSecondary.swiftUIColor)
+                    .lineLimit(1)
                 Spacer()
                 Button("Done") {
                     coordinator.completeWelcomeOnboarding()
