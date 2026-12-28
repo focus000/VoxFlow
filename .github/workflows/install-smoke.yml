@@ -52,6 +52,11 @@ jobs:
           test -d "/Library/Input Methods/VoxFlow.app"
           test -d "/Applications/VoxFlow.app"
 
+      - name: Run repository install-macos.sh with latest tag resolution
+        run: |
+          bash platforms/macos/install-macos.sh | tee /tmp/vf-install-macos.log
+          grep -F "VoxFlow ${VOXFLOW_TAG} installed" /tmp/vf-install-macos.log
+
   linux:
     name: Ubuntu 24.04 install.sh (.deb and tarball)
     runs-on: ubuntu-24.04
@@ -99,6 +104,20 @@ jobs:
           test -f "${HOME}/.local/lib/fcitx5/libvoxflow-fcitx5.so"
           VOXFLOW_INSTALL_METHOD=tarball sh install.sh
 
+      - name: Run repository install-linux.sh against the release tarball
+        run: |
+          export HOME="${RUNNER_TEMP}/vf-overlay-home"
+          WORK="${RUNNER_TEMP}/vf-overlay"
+          STAGE="${WORK}/voxflow-${VOXFLOW_TAG}-linux-x86_64"
+          mkdir -p "${HOME}" "${WORK}"
+          curl -fsSL "https://github.com/focus000/VoxFlow/releases/download/${VOXFLOW_TAG}/voxflow-${VOXFLOW_TAG}-linux-x86_64.tar.gz" | tar -xz -C "${WORK}"
+          cp platforms/linux/install-linux.sh "${STAGE}/install-linux.sh"
+          rm -f "${STAGE}/VERSION"
+          env -u VOXFLOW_VERSION bash "${STAGE}/install-linux.sh" --user --skip-systemd | tee /tmp/vf-overlay.log
+          grep -F "VoxFlow ${VOXFLOW_TAG} Linux suite installed" /tmp/vf-overlay.log
+          "${HOME}/.local/bin/voxflow-linux-daemon" --status | grep -F "VoxFlow Linux Daemon ${VOXFLOW_TAG}"
+          env -u VOXFLOW_VERSION bash "${STAGE}/install-linux.sh" --user --skip-systemd
+
       - name: Assert temp directories are cleaned
         run: |
           if ls -d /tmp/voxflow-install.* 2>/dev/null; then exit 1; fi
@@ -142,6 +161,30 @@ jobs:
             if (-not (Test-Path $p)) { throw "missing $p" }
             Write-Host ("{0} {1} bytes" -f $p, (Get-Item $p).Length)
           }
+
+      - name: Run repository install-windows.ps1 against release binaries
+        shell: powershell
+        run: |
+          $effective = & curl.exe -fsLI -o NUL -w "%{url_effective}" "https://github.com/focus000/VoxFlow/releases/latest"
+          $tag = if ($env:VOXFLOW_VERSION) { $env:VOXFLOW_VERSION } else { ($effective -split '/tag/')[-1] }
+          $work = Join-Path $env:RUNNER_TEMP "vf-overlay"
+          New-Item -ItemType Directory -Path $work -Force | Out-Null
+          $zip = Join-Path $work "voxflow-$tag-windows-x86_64.zip"
+          & curl.exe -fsSL -o $zip "https://github.com/focus000/VoxFlow/releases/download/$tag/voxflow-$tag-windows-x86_64.zip"
+          if ($LASTEXITCODE -ne 0) { throw "zip download failed" }
+          Expand-Archive -Path $zip -DestinationPath $work -Force
+          $stage = Join-Path $work "voxflow-$tag-windows-x86_64"
+          Copy-Item -Path "platforms\windows\installer\install-windows.ps1" -Destination (Join-Path $stage "install-windows.ps1") -Force
+          Remove-Item -Force (Join-Path $stage "VERSION") -ErrorAction SilentlyContinue
+          Get-Process -Name "voxflow-windows" -ErrorAction SilentlyContinue | Stop-Process -Force
+          Start-Sleep -Seconds 2
+          Remove-Item -Recurse -Force (Join-Path $env:LOCALAPPDATA "VoxFlow\models")
+          $env:VOXFLOW_VERSION = ""
+          foreach ($pass in 1, 2) {
+            & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $stage "install-windows.ps1")
+            if ($LASTEXITCODE -ne 0) { throw "install-windows.ps1 pass $pass failed with exit code $LASTEXITCODE" }
+          }
+          if (-not (Test-Path (Join-Path $env:LOCALAPPDATA "VoxFlow\models\sense-voice-int8\model.ncnn.bin"))) { throw "models missing" }
 
       - name: Rerun through irm | iex in PowerShell 7
         shell: pwsh

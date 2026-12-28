@@ -309,19 +309,39 @@ function Resolve-BinaryPair {
     throw "Missing voxflow-windows.exe or voxflow_tsf.dll in $SourceDir"
 }
 
+function Install-FileAtomic {
+    param(
+        [string]$Source,
+        [string]$Target
+    )
+    $tmp = "$Target.tmp"
+    Copy-Item -Path $Source -Destination $tmp -Force
+    try {
+        Move-Item -Path $tmp -Destination $Target -Force
+    } catch {
+        # Windows refuses to overwrite a DLL image mapped by running TSF hosts but permits renaming it.
+        Move-Item -Path $Target -Destination "$Target.old.$PID" -Force
+        Move-Item -Path $tmp -Destination $Target -Force
+    }
+}
+
+function Invoke-ImeRegistration {
+    param([string]$Verb)
+    $proc = Start-Process -FilePath $ExeTarget -ArgumentList $Verb -WorkingDirectory $BinDir -Wait -PassThru
+    return $proc.ExitCode
+}
+
 $BinaryPair = Resolve-BinaryPair
 $ExeSource = $BinaryPair.Exe
 $DllSource = $BinaryPair.Dll
 
 Get-Process -Name "voxflow-windows" -ErrorAction SilentlyContinue | Stop-Process -Force
 New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
+Get-ChildItem -Path $BinDir -Filter "*.old.*" -ErrorAction SilentlyContinue |
+    Remove-Item -Force -ErrorAction SilentlyContinue
 
-$ExeTmp = "$ExeTarget.tmp"
-$DllTmp = "$DllTarget.tmp"
-Copy-Item -Path $ExeSource -Destination $ExeTmp -Force
-Copy-Item -Path $DllSource -Destination $DllTmp -Force
-Move-Item -Path $ExeTmp -Destination $ExeTarget -Force
-Move-Item -Path $DllTmp -Destination $DllTarget -Force
+Install-FileAtomic -Source $ExeSource -Target $ExeTarget
+Install-FileAtomic -Source $DllSource -Target $DllTarget
 
 if (-not $SkipModels -and -not (Test-ModelsDirComplete -Root $ModelsDir)) {
     New-Item -ItemType Directory -Path $InstallRoot -Force | Out-Null
@@ -372,9 +392,9 @@ if (-not $SkipModels -and -not (Test-ModelsDirComplete -Root $ModelsDir)) {
     }
 }
 
-& $ExeTarget --register-ime
-if ($LASTEXITCODE -ne 0) {
-    throw "TSF COM IME registration failed with exit code $LASTEXITCODE"
+$registerExit = Invoke-ImeRegistration -Verb "--register-ime"
+if ($registerExit -ne 0) {
+    throw "TSF COM IME registration failed with exit code $registerExit"
 }
 
 if (-not $NoAutoStart) {
