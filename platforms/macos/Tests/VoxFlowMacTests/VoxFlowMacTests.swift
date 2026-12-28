@@ -724,7 +724,6 @@ struct MacTriggerShortcutTests {
 }
 
 @Suite("macOS Zero-Config Multilingual (Mandarin Chinese + English) Local ASR Proof")
-@MainActor
 struct MacMultilingualASRTests {
     private static func resolveModelsRoot() -> URL {
         if let envDir = ProcessInfo.processInfo.environment["VOXFLOW_MODELS_DIR"],
@@ -816,7 +815,7 @@ struct MacMultilingualASRTests {
     }
 
     @Test("CoreMLANERunner + VoxCoreSession automatically transcribe real Mandarin Chinese and real English WAVs locally with VF_LANG_AUTO")
-    func coreMLANERunnerTranscribesRealMandarinAndEnglishWAVs() throws {
+    func coreMLANERunnerTranscribesRealMandarinAndEnglishWAVs() async throws {
         let modelsRoot = Self.resolveModelsRoot()
         #expect(
             FileManager.default.fileExists(atPath: modelsRoot.appendingPathComponent("sense-voice-int8/model.ncnn.bin").path),
@@ -834,7 +833,9 @@ struct MacMultilingualASRTests {
         let probe = ReentrantCallbackProbe()
         let session = try VoxCoreSession(aneRunner: runner, clientSink: probe)
         probe.attach(session: session)
-        let ctx = AXContextInjector.makeInProcessSelfContextSnapshot()
+        let ctx = await MainActor.run {
+            AXContextInjector.makeInProcessSelfContextSnapshot()
+        }
 
         let zhShortURL = modelsRoot.appendingPathComponent("sense-voice-int8/test_wavs/zh.wav")
         let zhShortSamples = try Self.loadMono16BitPCM16kHzWAV(zhShortURL)

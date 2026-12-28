@@ -290,7 +290,7 @@ jobs:
             -lc++ -lm -lpthread -o /tmp/verify_macos_ffi_bridge
           /tmp/verify_macos_ffi_bridge
 
-          swift test --package-path platforms/macos
+          swift test --package-path platforms/macos --no-parallel
           platforms/macos/build/VoxFlow.app/Contents/MacOS/voxflow-register-ime --dry-run platforms/macos/build/VoxFlow.app
           platforms/macos/build/Applications/VoxFlow.app/Contents/MacOS/VoxFlowLauncher --dry-run
           LAUNCHER_BYTES="$(stat -f '%z' platforms/macos/build/Applications/VoxFlow.app/Contents/MacOS/VoxFlowLauncher)"
