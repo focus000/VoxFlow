@@ -32,7 +32,7 @@ let package = Package(
             path: "Sources/CoreMLANEBridge",
             swiftSettings: [
                 .swiftLanguageMode(.v6),
-                .unsafeFlags(["-I", ffiIncludePath])
+                .unsafeFlags(["-I\(ffiIncludePath)"])
             ],
             linkerSettings: [
                 .linkedFramework("CoreML"),
@@ -43,8 +43,8 @@ let package = Package(
                 .linkedFramework("Speech"),
                 .linkedFramework("Carbon"),
                 .unsafeFlags([
-                    "-L", universalLibPath,
-                    "-L", cargoReleaseLibPath,
+                    "-L\(universalLibPath)",
+                    "-L\(cargoReleaseLibPath)",
                     "-lvoxflow_ffi"
                 ]),
                 .linkedLibrary("c++")
@@ -56,12 +56,12 @@ let package = Package(
             path: "Sources/RustCoreBridge",
             swiftSettings: [
                 .swiftLanguageMode(.v6),
-                .unsafeFlags(["-I", ffiIncludePath])
+                .unsafeFlags(["-I\(ffiIncludePath)"])
             ],
             linkerSettings: [
                 .unsafeFlags([
-                    "-L", universalLibPath,
-                    "-L", cargoReleaseLibPath,
+                    "-L\(universalLibPath)",
+                    "-L\(cargoReleaseLibPath)",
                     "-lvoxflow_ffi"
                 ]),
                 .linkedLibrary("c++")
@@ -76,7 +76,7 @@ let package = Package(
             path: "Sources/VoxFlowMac",
             swiftSettings: [
                 .swiftLanguageMode(.v6),
-                .unsafeFlags(["-I", ffiIncludePath])
+                .unsafeFlags(["-I\(ffiIncludePath)"])
             ],
             linkerSettings: [
                 .linkedFramework("AppKit"),
@@ -101,7 +101,7 @@ let package = Package(
             path: "Tests/VoxFlowMacTests",
             swiftSettings: [
                 .swiftLanguageMode(.v6),
-                .unsafeFlags(["-I", ffiIncludePath])
+                .unsafeFlags(["-I\(ffiIncludePath)"])
             ]
         )
     ]
