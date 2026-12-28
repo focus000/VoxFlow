@@ -164,6 +164,7 @@ fn build_macos_ncnn(workspace_root: &Path, out_dir: &Path, osx_arch: &str) -> (P
             .arg("-B")
             .arg(&build_dir)
             .arg("-DCMAKE_BUILD_TYPE=Release")
+            .arg("-DCMAKE_POLICY_VERSION_MINIMUM=3.5")
             .arg(format!("-DCMAKE_OSX_ARCHITECTURES={osx_arch}"))
             .arg(format!("-DCMAKE_SYSTEM_PROCESSOR={osx_arch}"))
             .arg("-DCMAKE_OSX_DEPLOYMENT_TARGET=15.0")

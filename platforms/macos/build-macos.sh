@@ -31,6 +31,8 @@ fi
 
 mkdir -p "${UNIVERSAL_LIB_DIR}" "${LAUNCHER_DIR}"
 
+export MACOSX_DEPLOYMENT_TARGET="15.0"
+
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
 cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" \

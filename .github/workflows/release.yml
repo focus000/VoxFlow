@@ -198,7 +198,7 @@ jobs:
 
   macos-universal:
     name: Build & Package macOS Universal (.pkg + .dmg)
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -348,7 +348,7 @@ jobs:
 
   ios-ipa:
     name: Build & Package iOS arm64 (.ipa)
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
