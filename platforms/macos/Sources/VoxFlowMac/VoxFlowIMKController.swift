@@ -49,9 +49,20 @@ public final class VoxFlowIMKController: IMKInputController, @unchecked Sendable
 
     public override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
         guard let event else { return false }
+        let eventType = event.type
+        let keyCode = event.keyCode
+        let modifierFlags = event.modifierFlags
+        let timestamp = event.timestamp
+        let isRepeat = (eventType == .keyDown) ? event.isARepeat : false
         return MainActor.assumeIsolated {
             VoxFlowCoordinator.shared.registerActiveIMKController(self)
-            return VoxFlowCoordinator.shared.globalTrigger.processNSEvent(event)
+            return VoxFlowCoordinator.shared.globalTrigger.processExtractedEvent(
+                type: eventType,
+                keyCode: keyCode,
+                modifierFlags: modifierFlags,
+                timestamp: timestamp,
+                isRepeat: isRepeat
+            )
         }
     }
 

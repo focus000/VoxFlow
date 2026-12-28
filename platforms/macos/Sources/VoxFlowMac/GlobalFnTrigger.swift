@@ -634,8 +634,25 @@ public final class GlobalFnTrigger {
     @discardableResult
     public func processNSEvent(_ event: NSEvent) -> Bool {
         let evType = event.type
-        let keyCode = event.keyCode
-        let ts = event.timestamp
+        let isRepeat = (evType == .keyDown) ? event.isARepeat : false
+        return processExtractedEvent(
+            type: evType,
+            keyCode: event.keyCode,
+            modifierFlags: event.modifierFlags,
+            timestamp: event.timestamp,
+            isRepeat: isRepeat
+        )
+    }
+
+    /// Processes Sendable value fields extracted from an `NSEvent` without sending non-Sendable `NSEvent` across isolation boundaries.
+    @discardableResult
+    public func processExtractedEvent(
+        type evType: NSEvent.EventType,
+        keyCode: UInt16,
+        modifierFlags: NSEvent.ModifierFlags,
+        timestamp ts: TimeInterval,
+        isRepeat: Bool
+    ) -> Bool {
         if ts > 0,
            lastDeduplicatedType == evType,
            lastDeduplicatedKeyCode == keyCode,
@@ -649,8 +666,8 @@ public final class GlobalFnTrigger {
         case .flagsChanged:
             handleFlagsChanged(
                 keyCode: keyCode,
-                modifiers: event.modifierFlags,
-                rawDeviceFlags: event.modifierFlags.rawValue,
+                modifiers: modifierFlags,
+                rawDeviceFlags: modifierFlags.rawValue,
                 at: .now()
             )
             consumed = false
@@ -658,15 +675,15 @@ public final class GlobalFnTrigger {
             consumed = handleKeyEvent(
                 isKeyDown: true,
                 keyCode: keyCode,
-                modifiers: event.modifierFlags,
-                isRepeat: event.isARepeat,
+                modifiers: modifierFlags,
+                isRepeat: isRepeat,
                 at: .now()
             )
         case .keyUp:
             consumed = handleKeyEvent(
                 isKeyDown: false,
                 keyCode: keyCode,
-                modifiers: event.modifierFlags,
+                modifiers: modifierFlags,
                 isRepeat: false,
                 at: .now()
             )
@@ -890,8 +907,16 @@ public final class GlobalFnTrigger {
                 }
                 return Unmanaged.passUnretained(cgEvent)
             }
+            let keyCode = UInt16(truncatingIfNeeded: cgEvent.getIntegerValueField(.keyboardEventKeycode))
+            let rawFlagsValue = cgEvent.flags.rawValue
+            let isRepeat = (type == .keyDown) && (cgEvent.getIntegerValueField(.keyboardEventAutorepeat) != 0)
             let consumed = MainActor.assumeIsolated {
-                box.trigger?.processCGEvent(type: type, cgEvent: cgEvent) ?? false
+                box.trigger?.processExtractedCGEvent(
+                    type: type,
+                    keyCode: keyCode,
+                    cgFlagsRaw: rawFlagsValue,
+                    isRepeat: isRepeat
+                ) ?? false
             }
             return consumed ? nil : Unmanaged.passUnretained(cgEvent)
         }
@@ -920,11 +945,15 @@ public final class GlobalFnTrigger {
         CGEvent.tapEnable(tap: port, enable: true)
     }
 
-    private func processCGEvent(type: CGEventType, cgEvent: CGEvent) -> Bool {
-        let keyCode = UInt16(truncatingIfNeeded: cgEvent.getIntegerValueField(.keyboardEventKeycode))
-        let cgFlags = cgEvent.flags
+    private func processExtractedCGEvent(
+        type: CGEventType,
+        keyCode: UInt16,
+        cgFlagsRaw: UInt64,
+        isRepeat: Bool
+    ) -> Bool {
+        let cgFlags = CGEventFlags(rawValue: cgFlagsRaw)
         let modifiers = Self.modifiersFromCGEventFlags(cgFlags)
-        let rawFlags = UInt(truncatingIfNeeded: cgFlags.rawValue)
+        let rawFlags = UInt(truncatingIfNeeded: cgFlagsRaw)
         let now = MonotonicMillis.now()
 
         switch type {
@@ -937,7 +966,6 @@ public final class GlobalFnTrigger {
             )
             return false
         case .keyDown:
-            let isRepeat = cgEvent.getIntegerValueField(.keyboardEventAutorepeat) != 0
             return handleKeyEvent(
                 isKeyDown: true,
                 keyCode: keyCode,
@@ -963,16 +991,38 @@ public final class GlobalFnTrigger {
         let eventMask: NSEvent.EventTypeMask = [.flagsChanged, .keyDown, .keyUp]
 
         if let globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: eventMask, handler: { [weak self] event in
+            let evType = event.type
+            let keyCode = event.keyCode
+            let modFlags = event.modifierFlags
+            let ts = event.timestamp
+            let isRep = (evType == .keyDown) ? event.isARepeat : false
             MainActor.assumeIsolated {
-                _ = self?.processNSEvent(event)
+                _ = self?.processExtractedEvent(
+                    type: evType,
+                    keyCode: keyCode,
+                    modifierFlags: modFlags,
+                    timestamp: ts,
+                    isRepeat: isRep
+                )
             }
         }) {
             installed.append(globalMonitor)
         }
 
         if let localMonitor = NSEvent.addLocalMonitorForEvents(matching: eventMask, handler: { [weak self] event in
+            let evType = event.type
+            let keyCode = event.keyCode
+            let modFlags = event.modifierFlags
+            let ts = event.timestamp
+            let isRep = (evType == .keyDown) ? event.isARepeat : false
             let consumed = MainActor.assumeIsolated {
-                self?.processNSEvent(event) ?? false
+                self?.processExtractedEvent(
+                    type: evType,
+                    keyCode: keyCode,
+                    modifierFlags: modFlags,
+                    timestamp: ts,
+                    isRepeat: isRep
+                ) ?? false
             }
             return consumed ? nil : event
         }) {
