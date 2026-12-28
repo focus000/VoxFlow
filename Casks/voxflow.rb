@@ -1,6 +1,6 @@
 cask "voxflow" do
-  version "0.1.4"
-  sha256 "268ac21988b58c95b91526cf898a3582560315c6547665067011e9c6c4ff8aca"
+  version "0.1.5"
+  sha256 "d1536d758cba4d456ab50c1c00f115eabd3fb553247c9da48be51bbe1d0e6e9b"
 
   url "https://github.com/focus000/VoxFlow/releases/download/v#{version}/VoxFlow-v#{version}-macos-universal.pkg"
   name "VoxFlow"
@@ -28,6 +28,6 @@ cask "voxflow" do
 
   caveats <<~EOS
     VoxFlow is installed in Launchpad (/Applications/VoxFlow.app) and registered in your macOS Input Sources menu.
-    Click "Allow Microphone & On-Device Speech" in the Welcome window, then hold Fn in any text field to speak.
+    Click "Allow Microphone & On-Device Speech", pick F5 or Fn (Hold) as your trigger key, and speak Chinese or English in any text field.
   EOS
 end
