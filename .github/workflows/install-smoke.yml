@@ -7,25 +7,27 @@ on:
         description: 'Release tag to install (empty installs the latest release)'
         required: false
         default: ''
+      enable_arm64_runner:
+        description: 'Also queue hosted macos-latest arm64 hardware job when GitHub arm64 capacity is available'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
-  macos-arm64:
-    name: macOS 15+ Apple Silicon arm64 (install.sh + CoreML ANE Proof)
-    runs-on: macos-latest
+  macos:
+    name: macOS 15+ install.sh (.pkg + CoreML ANE & ncnn bundles)
+    runs-on: macos-26-intel
     env:
       VOXFLOW_VERSION: ${{ inputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify Apple Silicon arm64 host and lint installers
+      - name: Lint install.sh and install-macos.sh
         run: |
-          sw_vers
-          uname -a
-          test "$(uname -m)" = "arm64"
           sh -n install.sh
           bash -n platforms/macos/install-macos.sh
           if command -v shellcheck >/dev/null 2>&1; then
@@ -39,33 +41,91 @@ jobs:
           printf 'Resolved tag: %s\n' "${TAG}"
           echo "VOXFLOW_TAG=${TAG}" >> "${GITHUB_ENV}"
 
-      - name: Install from stdin like curl | sh
+      - name: Install from stdin like curl | sh (x86_64 ncnn path)
         run: sh < install.sh
 
-      - name: Assert installed bundles and CoreML ANE models on arm64
+      - name: Assert installed bundles and multilingual ncnn speech models on x86_64
         run: |
           test -d "/Library/Input Methods/VoxFlow.app"
           test -d "/Applications/VoxFlow.app"
           test -x "/Library/Input Methods/VoxFlow.app/Contents/MacOS/VoxFlowMac"
           test -x "/Applications/VoxFlow.app/Contents/MacOS/VoxFlowLauncher"
-          test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/SenseVoiceSmall_int8.mlmodelc/weights/weight.bin"
-          test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/SenseVoicePreprocessor.mlmodelc/weights/weight.bin"
-          test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/silero_vad.mlmodelc/weights/weight.bin"
-          test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/vocab.json"
-          test ! -d "${HOME}/Library/Application Support/VoxFlow/models"
+          lipo -archs "/Library/Input Methods/VoxFlow.app/Contents/MacOS/VoxFlowMac" | grep -q "arm64"
+          lipo -archs "/Library/Input Methods/VoxFlow.app/Contents/MacOS/VoxFlowMac" | grep -q "x86_64"
+          test -s "${HOME}/Library/Application Support/VoxFlow/models/sense-voice-int8/model.ncnn.bin"
+          test -s "${HOME}/Library/Application Support/VoxFlow/models/silero-vad/silero.ncnn.bin"
+          test -s "${HOME}/Library/Application Support/VoxFlow/models/streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.bin"
+          test ! -d "${HOME}/Library/Application Support/VoxFlow/CoreMLModels"
           INSTALLED="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "/Library/Input Methods/VoxFlow.app/Contents/Info.plist")"
           printf 'Installed CFBundleShortVersionString: %s\n' "${INSTALLED}"
           test "${INSTALLED}" = "${VOXFLOW_TAG#v}"
           pkgutil --pkg-info com.voxflow.inputmethod.macos.pkg
 
-      - name: Rerun upgrades in place and test install-macos.sh on arm64
+      - name: Rerun x86_64 upgrades in place and test install-macos.sh
         run: |
           sh install.sh
+          test -s "${HOME}/Library/Application Support/VoxFlow/models/sense-voice-int8/model.ncnn.bin"
+          rm -rf "${HOME}/Library/Application Support/VoxFlow/models"
+          bash platforms/macos/install-macos.sh | tee /tmp/vf-install-macos.log
+          grep -F "VoxFlow ${VOXFLOW_TAG} installed" /tmp/vf-install-macos.log
+          test -s "${HOME}/Library/Application Support/VoxFlow/models/sense-voice-int8/model.ncnn.bin"
+
+      - name: Verify arm64 CoreML ANE bundle path in install.sh and install-macos.sh
+        run: |
+          rm -rf "${HOME}/Library/Application Support/VoxFlow/models" "${HOME}/Library/Application Support/VoxFlow/CoreMLModels"
+          VOXFLOW_HOST_ARCH=arm64 sh < install.sh
           test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/SenseVoiceSmall_int8.mlmodelc/weights/weight.bin"
+          test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/SenseVoicePreprocessor.mlmodelc/weights/weight.bin"
+          test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/silero_vad.mlmodelc/weights/weight.bin"
+          test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/vocab.json"
+          test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/ATTRIBUTION.txt"
+          test ! -d "${HOME}/Library/Application Support/VoxFlow/models"
+
+          VOXFLOW_HOST_ARCH=arm64 sh install.sh
           rm -rf "${HOME}/Library/Application Support/VoxFlow/CoreMLModels"
-          bash platforms/macos/install-macos.sh | tee /tmp/vf-install-macos-arm64.log
+          VOXFLOW_HOST_ARCH=arm64 bash platforms/macos/install-macos.sh | tee /tmp/vf-install-macos-arm64.log
           grep -F "VoxFlow ${VOXFLOW_TAG} installed" /tmp/vf-install-macos-arm64.log
           test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/SenseVoiceSmall_int8.mlmodelc/weights/weight.bin"
+          test ! -d "${HOME}/Library/Application Support/VoxFlow/models"
+
+      - name: Install Rust stable toolchain for CoreML bundle & MLComputePlan verification
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify installed CoreML ANE bundle via CoreML.framework MLComputePlan, Preprocessor, and Silero VAD
+        run: |
+          export MACOSX_DEPLOYMENT_TARGET="15.0"
+          ./scripts/fetch-models.sh
+          mkdir -p platforms/macos/build/universal
+          cargo build --release -p voxflow-ffi
+          VOXFLOW_REQUIRE_COREML_ANE=1 \
+          VOXFLOW_COREML_MODELS_DIR="${HOME}/Library/Application Support/VoxFlow/CoreMLModels" \
+            swift test --package-path platforms/macos --filter MacCoreMLANESenseVoiceTests --no-parallel
+
+  macos-arm64:
+    name: macOS 15+ Apple Silicon arm64 Hardware Proof (optional pool)
+    if: ${{ inputs.enable_arm64_runner == true }}
+    runs-on: macos-latest
+    env:
+      VOXFLOW_VERSION: ${{ inputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Apple Silicon arm64 host and install via curl | sh path
+        run: |
+          sw_vers
+          uname -a
+          test "$(uname -m)" = "arm64"
+          TAG="$(sh install.sh --print-tag)"
+          echo "VOXFLOW_TAG=${TAG}" >> "${GITHUB_ENV}"
+          sh < install.sh
+          test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/SenseVoiceSmall_int8.mlmodelc/weights/weight.bin"
+          test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/SenseVoicePreprocessor.mlmodelc/weights/weight.bin"
+          test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/silero_vad.mlmodelc/weights/weight.bin"
+          test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/vocab.json"
           test ! -d "${HOME}/Library/Application Support/VoxFlow/models"
 
       - name: Install Rust stable toolchain for arm64 FFI test runner
@@ -83,58 +143,6 @@ jobs:
           VOXFLOW_REQUIRE_COREML_ANE=1 \
           VOXFLOW_COREML_MODELS_DIR="${HOME}/Library/Application Support/VoxFlow/CoreMLModels" \
             swift test --package-path platforms/macos --no-parallel
-
-  macos-x86_64:
-    name: macOS 15+ Intel x86_64 (install.sh + ncnn fallback)
-    runs-on: macos-26-intel
-    env:
-      VOXFLOW_VERSION: ${{ inputs.version }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Lint install.sh
-        run: |
-          sh -n install.sh
-          if command -v shellcheck >/dev/null 2>&1; then shellcheck -s sh install.sh; fi
-
-      - name: Resolve release tag
-        run: |
-          TAG="$(sh install.sh --print-tag)"
-          printf 'Resolved tag: %s\n' "${TAG}"
-          echo "VOXFLOW_TAG=${TAG}" >> "${GITHUB_ENV}"
-
-      - name: Install from stdin like curl | sh
-        run: sh < install.sh
-
-      - name: Assert installed bundles and multilingual ncnn speech models on x86_64
-        run: |
-          test -d "/Library/Input Methods/VoxFlow.app"
-          test -d "/Applications/VoxFlow.app"
-          test -x "/Library/Input Methods/VoxFlow.app/Contents/MacOS/VoxFlowMac"
-          test -x "/Applications/VoxFlow.app/Contents/MacOS/VoxFlowLauncher"
-          test -s "${HOME}/Library/Application Support/VoxFlow/models/sense-voice-int8/model.ncnn.bin"
-          test -s "${HOME}/Library/Application Support/VoxFlow/models/silero-vad/silero.ncnn.bin"
-          test -s "${HOME}/Library/Application Support/VoxFlow/models/streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.bin"
-          test ! -d "${HOME}/Library/Application Support/VoxFlow/CoreMLModels"
-          INSTALLED="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "/Library/Input Methods/VoxFlow.app/Contents/Info.plist")"
-          printf 'Installed CFBundleShortVersionString: %s\n' "${INSTALLED}"
-          test "${INSTALLED}" = "${VOXFLOW_TAG#v}"
-          pkgutil --pkg-info com.voxflow.inputmethod.macos.pkg
-
-      - name: Rerun upgrades in place
-        run: |
-          sh install.sh
-          test -d "/Library/Input Methods/VoxFlow.app"
-          test -d "/Applications/VoxFlow.app"
-          test -s "${HOME}/Library/Application Support/VoxFlow/models/sense-voice-int8/model.ncnn.bin"
-
-      - name: Run repository install-macos.sh with latest tag resolution
-        run: |
-          rm -rf "${HOME}/Library/Application Support/VoxFlow/models"
-          bash platforms/macos/install-macos.sh | tee /tmp/vf-install-macos.log
-          grep -F "VoxFlow ${VOXFLOW_TAG} installed" /tmp/vf-install-macos.log
-          test -s "${HOME}/Library/Application Support/VoxFlow/models/sense-voice-int8/model.ncnn.bin"
 
   linux:
     name: Ubuntu 24.04 install.sh (.deb and tarball)

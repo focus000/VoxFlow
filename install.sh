@@ -288,7 +288,7 @@ for arg in "$@"; do
 done
 
 OS="$(uname -s)"
-ARCH="$(uname -m)"
+ARCH="${VOXFLOW_HOST_ARCH:-$(uname -m)}"
 case "${OS}" in
     MINGW* | MSYS* | CYGWIN* | Windows_NT)
         say "Windows detected. Run this in PowerShell instead:"

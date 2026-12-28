@@ -52,7 +52,7 @@ if [[ "${VERSION}" != v* ]]; then
     VERSION="v${VERSION}"
 fi
 
-HOST_ARCH="$(uname -m)"
+HOST_ARCH="${VOXFLOW_HOST_ARCH:-$(uname -m)}"
 
 if [[ "${HOST_ARCH}" == "arm64" ]]; then
     MODEL_FILES=(
