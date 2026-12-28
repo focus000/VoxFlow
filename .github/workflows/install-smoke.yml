@@ -14,7 +14,7 @@ permissions:
 jobs:
   macos:
     name: macOS 15+ install.sh (.pkg)
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     env:
       VOXFLOW_VERSION: ${{ inputs.version }}
     steps:

@@ -1649,7 +1649,7 @@ pub unsafe extern "C" fn vf_multilingual_asr_create(
         #[cfg(not(target_os = "ios"))]
         {
             let explicit_dir = unsafe { parse_opt_cstr(models_dir_utf8, "models_dir_utf8")? };
-            let (_, profile) = voxflow_hw::auto_profile().map_err(vox_err_tuple)?;
+            let (caps, mut profile) = voxflow_hw::auto_profile().map_err(vox_err_tuple)?;
             let paths = match explicit_dir
                 .as_deref()
                 .map(str::trim)
@@ -1661,6 +1661,16 @@ pub unsafe extern "C" fn vf_multilingual_asr_create(
                 None => voxflow_hw::ModelBundlePaths::auto_discover(&profile)
                     .map_err(vox_err_tuple)?,
             };
+
+            if paths.sense_voice_bin.is_file()
+                && profile.final_model_id.starts_with("streaming-zipformer")
+            {
+                profile.final_model_id = "sense-voice-int8".to_owned();
+            }
+            let min_batch_threads = caps.logical_cores.clamp(2, 4);
+            if profile.batch_threads < min_batch_threads {
+                profile.batch_threads = min_batch_threads;
+            }
 
             let frame_vad =
                 voxflow_asr::NcnnSileroVad::from_bundle(&profile, &paths).map_err(vox_err_tuple)?;
