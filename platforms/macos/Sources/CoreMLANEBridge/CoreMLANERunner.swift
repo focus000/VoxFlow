@@ -276,6 +276,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
     private var lastCoreMLVADFrameProb: Float = 0.0
     private var hasEvaluatedCoreMLVADWindow: Bool = false
     private var vadCoreMLDisabled: Bool = false
+    private var vadLoadProbedOnce: Bool = false
     private var senseVoicePipeline: SenseVoiceCoreMLPipeline?
     private var coremlANEUnavailableOnHost: Bool = false
     private var logitsFP32ScratchRow: [Float] = [Float](repeating: 0.0, count: 25_056)
@@ -610,52 +611,59 @@ public final class CoreMLANERunner: @unchecked Sendable {
 
     /// Stage 0 Silero VAD callback (`VfVadProbFn`): evaluates a 32 ms (`512`-sample @ 16 kHz) frame using stateful `silero-vad-unified-256ms-v6.2.1.mlmodelc`, instant spectral VAD while warming up, or `ncnn` fallback.
     public func evaluateVADProbability(pcm: UnsafeBufferPointer<Float>, sampleRateHz: UInt32) -> Float {
-        guard !pcm.isEmpty else { return 0.0 }
+        guard let base = pcm.baseAddress, !pcm.isEmpty else { return 0.0 }
         return aneSerialQueue.sync {
-            let samples16k = resampleTo16kHzIfNeeded(pcm: pcm, sampleRateHz: sampleRateHz)
-            guard !samples16k.isEmpty else { return 0.0 }
-
             var meanSquare: Float = 0.0
-            samples16k.withUnsafeBufferPointer { buf in
-                if let base = buf.baseAddress {
-                    vDSP_measqv(base, 1, &meanSquare, vDSP_Length(buf.count))
-                }
-            }
+            vDSP_measqv(base, 1, &meanSquare, vDSP_Length(pcm.count))
             let frameRMS = sqrtf(max(0.0, meanSquare))
             let isBelowSilenceGate = frameRMS < Self.sileroVADSilenceRMSGate
-            let isWarmingUp = warmupPhaseBox.withLock { $0 == .warmingUp }
 
-            if vadModel == nil && !vadCoreMLDisabled && !isWarmingUp {
-                tryLoadVADLocked()
-            }
-
-            if let model = vadModel,
-               let prob = runCoreMLVADLocked(
-                   model: model,
-                   samples16k: samples16k,
-                   rawPCM: pcm,
-                   sampleRateHz: sampleRateHz,
-                   isBelowSilenceGate: isBelowSilenceGate
-               )
-            {
-                return min(1.0, max(0.0, prob))
-            }
-
-            if isWarmingUp && vadModel == nil {
-                appendPendingSamplesDuringWarmupLocked(samples16k)
+            if speechOverride != nil {
                 if isBelowSilenceGate {
                     return 0.0
                 }
                 return computeSpectralEnergyVADLocked(pcm: pcm, sampleRateHz: sampleRateHz)
             }
 
-            if speechOverride == nil && senseVoicePipeline == nil,
+            let isWarmingUp = warmupPhaseBox.withLock { $0 == .warmingUp }
+
+            if vadModel == nil && !vadCoreMLDisabled && !vadLoadProbedOnce && !isWarmingUp {
+                tryLoadVADLocked()
+            }
+
+            if let model = vadModel {
+                let samples16k = resampleTo16kHzIfNeeded(pcm: pcm, sampleRateHz: sampleRateHz)
+                if !samples16k.isEmpty,
+                   let prob = runCoreMLVADLocked(
+                       model: model,
+                       samples16k: samples16k,
+                       rawPCM: pcm,
+                       sampleRateHz: sampleRateHz,
+                       isBelowSilenceGate: isBelowSilenceGate
+                   )
+                {
+                    return min(1.0, max(0.0, prob))
+                }
+            }
+
+            if isWarmingUp && vadModel == nil {
+                let samples16k = resampleTo16kHzIfNeeded(pcm: pcm, sampleRateHz: sampleRateHz)
+                if !samples16k.isEmpty {
+                    appendPendingSamplesDuringWarmupLocked(samples16k)
+                }
+                if isBelowSilenceGate {
+                    return 0.0
+                }
+                return computeSpectralEnergyVADLocked(pcm: pcm, sampleRateHz: sampleRateHz)
+            }
+
+            if senseVoicePipeline == nil,
                let handle = multilingualASRHandle ?? ensureMultilingualASRLocked()
             {
                 var prob: Float = 0.0
                 let rc = vf_multilingual_asr_vad_prob(
                     handle,
-                    pcm.baseAddress,
+                    base,
                     pcm.count,
                     sampleRateHz,
                     &prob
@@ -1589,6 +1597,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
         }
 
         aneSerialQueue.sync {
+            vadLoadProbedOnce = true
             if disableCoreMLVAD {
                 vadModel = nil
                 vadCoreMLDisabled = true
@@ -2145,6 +2154,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
         vadAudioInput4160 = nil
         vadHiddenState = nil
         vadCellState = nil
+        vadLoadProbedOnce = false
         resetStatefulVADLocked()
         senseVoicePipeline = nil
         streamingASRModels.removeAll()
@@ -2214,6 +2224,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
     }
 
     private func tryLoadVADLocked() {
+        vadLoadProbedOnce = true
         guard vadModel == nil, !vadCoreMLDisabled else { return }
         let dir = activeModelDirectoryLocked()
         let unifiedURL = dir.appendingPathComponent(Self.sileroVADUnifiedBundleName, isDirectory: true)
