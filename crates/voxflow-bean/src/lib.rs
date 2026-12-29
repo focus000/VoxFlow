@@ -1011,4 +1011,123 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn late_1a06_after_450ms_fallback_switches_to_live_file_and_auto_deletes() {
+        let dir = temp_store_dir();
+        let store = BeanPairingStore::in_dir(&dir);
+        let mut ctrl = BeanController::try_new(store).unwrap();
+        let dev_kp = device_test_keypair();
+
+        ctrl.on_connected("uuid-cold", 247, Millis::new(1_000));
+        let _ = collect_written_frames(&mut ctrl);
+        ctrl.on_gatt_notify(
+            &decode_hex(REAL_0488_INFO_RECORDING_FALSE_HEX),
+            Millis::new(1_020),
+        );
+        let hs = collect_written_frames(&mut ctrl);
+        let (dev_pub, dev_shared, session_key) = compute_device_ecdh_reply(&dev_kp, &hs[0][9..74]);
+        ctrl.on_gatt_notify(
+            &build_rx_frame(
+                0x01,
+                0x2E,
+                0x01,
+                &[dev_pub.as_slice(), dev_shared.as_slice()].concat(),
+            ),
+            Millis::new(1_040),
+        );
+        let _ = collect_written_frames(&mut ctrl);
+        ctrl.on_gatt_notify(&decode_hex(REAL_0488_FILE_LIST_92B_HEX), Millis::new(1_060));
+        assert_eq!(ctrl.phase_tag(), BeanPhaseTag::ReadyIdle);
+
+        let commits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut orch = VoxOrchestrator::builder()
+            .speech_engine(Box::new(CountingSpeechEngine { samples_seen: 0 }))
+            .text_injector(Box::new(CapturingInjector {
+                commits: std::sync::Arc::clone(&commits),
+            }))
+            .build();
+
+        orch.trigger_down(
+            Millis::new(2_000),
+            AppContextProfile::ProseDocument,
+            SurroundingContext::default(),
+        )
+        .unwrap();
+        orch.trigger_up(Millis::new(2_030)).unwrap();
+        let _ = ctrl.drive_orchestrator(&mut orch, true, Millis::new(2_030));
+        assert_eq!(
+            collect_written_frames(&mut ctrl),
+            vec![encode_audio_control(AudioControl::Start)]
+        );
+
+        let _ = ctrl.drive_orchestrator(&mut orch, true, Millis::new(2_500));
+        assert_eq!(
+            collect_written_frames(&mut ctrl),
+            vec![encode_file_list(0, true)]
+        );
+        ctrl.on_gatt_notify(&decode_hex(REAL_0488_FILE_LIST_92B_HEX), Millis::new(2_540));
+        assert_eq!(
+            collect_written_frames(&mut ctrl),
+            vec![encode_start_file_transfer(1_736_068_436, 0, true)]
+        );
+
+        let old_key = [0x11_u8; 32];
+        let old_nonce = [0x22_u8; 16];
+        ctrl.on_gatt_notify(
+            &build_encrypted_file_head_rx(1_736_068_436, &session_key, &old_key, &old_nonce),
+            Millis::new(2_580),
+        );
+        assert_eq!(ctrl.phase_tag(), BeanPhaseTag::StreamingLive);
+
+        let real_new_id: u32 = 1_736_070_111;
+        ctrl.on_gatt_notify(
+            &build_rx_frame(0x01, 0x1A, 0x06, &real_new_id.to_le_bytes()),
+            Millis::new(2_900),
+        );
+        assert_eq!(ctrl.phase_tag(), BeanPhaseTag::StartingStream);
+        assert_eq!(
+            collect_written_frames(&mut ctrl),
+            vec![encode_start_file_transfer(real_new_id, 0, true)]
+        );
+
+        let new_key = [0x44_u8; 32];
+        let new_nonce = [0x55_u8; 16];
+        ctrl.on_gatt_notify(
+            &build_encrypted_file_head_rx(real_new_id, &session_key, &new_key, &new_nonce),
+            Millis::new(2_940),
+        );
+        assert_eq!(ctrl.phase_tag(), BeanPhaseTag::StreamingLive);
+
+        let mut opus_160 = [0_u8; 160];
+        opus_160.copy_from_slice(&decode_hex(REAL_0488_OPUS_FRAME_HEX));
+        ctrl.on_gatt_notify(
+            &build_encrypted_slice_rx(0, 0x02, &new_key, &new_nonce, &opus_160),
+            Millis::new(2_960),
+        );
+        let _ = ctrl.drive_orchestrator(&mut orch, true, Millis::new(2_970));
+
+        orch.enter_pressed(Millis::new(3_100)).unwrap();
+        let _ = ctrl.drive_orchestrator(&mut orch, false, Millis::new(3_100));
+        assert_eq!(
+            collect_written_frames(&mut ctrl),
+            vec![encode_audio_control(AudioControl::Pause)]
+        );
+        ctrl.on_gatt_notify(&build_rx_frame(0x01, 0x18, 0x82, &[0x02]), Millis::new(3_130));
+        assert_eq!(
+            collect_written_frames(&mut ctrl),
+            vec![encode_audio_control(AudioControl::Stop)]
+        );
+        ctrl.on_gatt_notify(
+            &build_rx_frame(0x01, 0x1A, 0x0A, &[0, 0, 0, 0, 0, 0xDF, 0xE7, 0x7A, 0x67]),
+            Millis::new(3_200),
+        );
+        assert!(collect_written_frames(&mut ctrl).is_empty());
+
+        let _ = ctrl.drive_orchestrator(&mut orch, false, Millis::new(4_450));
+        assert_eq!(
+            collect_written_frames(&mut ctrl),
+            vec![encode_delete_file(real_new_id)]
+        );
+    }
 }

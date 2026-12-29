@@ -84,7 +84,6 @@ pub struct BeanDriveOutcome {
     pub status_text: String,
 }
 
-/// Compile-time proof token certifying a `file_id` was newly created by VoxFlow dictation while previously idle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DeletableDictationProof {
     file_id: u32,
@@ -218,6 +217,7 @@ struct StartingFlow {
 struct LiveStream {
     mode: BeanCaptureMode,
     origin: StreamOrigin,
+    file_id: u32,
     file_nonce: [u8; 16],
     file_key: Zeroizing<[u8; 32]>,
     proof: Option<DeletableDictationProof>,
@@ -1902,21 +1902,55 @@ impl BeanController {
                         });
                     }
                     ActiveFlow::StartingStream(st) => {
-                        if matches!(st.step, StartingStep::AwaitingRecordNotify { .. }) {
-                            let proof = (st.mode != BeanCaptureMode::ListenInMeeting).then_some(
-                                DeletableDictationProof {
+                        if st.mode != BeanCaptureMode::ListenInMeeting {
+                            let already_requesting_same = matches!(
+                                st.step,
+                                StartingStep::AwaitingFileHead {
+                                    file_id,
+                                    proof: Some(_),
+                                    ..
+                                } if file_id == ev.file_id
+                            );
+                            if !already_requesting_same {
+                                let proof = Some(DeletableDictationProof {
                                     file_id: ev.file_id,
-                                },
-                            );
-                            self.enqueue_gatt_frame(
-                                limit,
-                                &encode_start_file_transfer(ev.file_id, 0, true),
-                            );
-                            st.step = StartingStep::AwaitingFileHead {
+                                });
+                                self.enqueue_gatt_frame(
+                                    limit,
+                                    &encode_start_file_transfer(ev.file_id, 0, true),
+                                );
+                                st.step = StartingStep::AwaitingFileHead {
+                                    file_id: ev.file_id,
+                                    proof,
+                                    deadline: now.saturating_add(Millis::new(3_000)),
+                                };
+                            }
+                        }
+                    }
+                    ActiveFlow::StreamingLive(live) => {
+                        if live.mode != BeanCaptureMode::ListenInMeeting {
+                            let proof = Some(DeletableDictationProof {
                                 file_id: ev.file_id,
-                                proof,
-                                deadline: now.saturating_add(Millis::new(3_000)),
-                            };
+                            });
+                            if live.file_id == ev.file_id {
+                                live.proof = proof;
+                            } else {
+                                let mode = live.mode;
+                                let origin = live.origin;
+                                self.enqueue_gatt_frame(
+                                    limit,
+                                    &encode_start_file_transfer(ev.file_id, 0, true),
+                                );
+                                conn.flow = ActiveFlow::StartingStream(StartingFlow {
+                                    mode,
+                                    origin,
+                                    step: StartingStep::AwaitingFileHead {
+                                        file_id: ev.file_id,
+                                        proof,
+                                        deadline: now.saturating_add(Millis::new(3_000)),
+                                    },
+                                });
+                            }
                         }
                     }
                     _ => {}
@@ -2067,6 +2101,7 @@ impl BeanController {
                         conn.flow = ActiveFlow::StreamingLive(LiveStream {
                             mode: st.mode,
                             origin: st.origin,
+                            file_id: head.file_id,
                             file_nonce: head.file_nonce,
                             file_key,
                             proof,
@@ -2135,17 +2170,12 @@ impl BeanController {
                 } = &mut conn.flow
                 {
                     let keep_release = *awaiting_host_release;
-                    if let Some(valid_proof) = *proof {
-                        if !conn.telemetry.device_recording {
-                            conn.known_files.remove(&valid_proof.file_id);
-                            self.enqueue_gatt_frame(
-                                limit,
-                                &encode_delete_file(valid_proof.file_id),
-                            );
-                        }
-                    }
+                    let next_cleanup = proof.map(|valid_proof| IdleCleanup::ScheduledDelete {
+                        proof: valid_proof,
+                        send_at: now.saturating_add(Millis::new(DELETE_SETTLE_DELAY_MS)),
+                    });
                     conn.flow = ActiveFlow::ReadyIdle {
-                        cleanup: None,
+                        cleanup: next_cleanup,
                         awaiting_host_release: keep_release,
                     };
                 }
