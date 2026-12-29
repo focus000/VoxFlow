@@ -532,9 +532,9 @@ private final class RealtimeTapContext: @unchecked Sendable {
 /// Low-latency 16 kHz `AVAudioEngine` capture with direct multi-channel downmixing, Voxt's 20-second silent Bluetooth `IOProc` hold, and `MicDisconnected` rescue.
 @MainActor
 public final class AudioCaptureEngine {
-    public static let bluetoothHoldDurationSeconds: TimeInterval = 20.0
-    public static let callbackWatchdogSeconds: TimeInterval = 1.2
-    public static let ciAudioWAVEnvKey = "VOXFLOW_CI_AUDIO_WAV_PATH"
+    nonisolated public static let bluetoothHoldDurationSeconds: TimeInterval = 20.0
+    nonisolated public static let callbackWatchdogSeconds: TimeInterval = 1.2
+    nonisolated public static let ciAudioWAVEnvKey = "VOXFLOW_CI_AUDIO_WAV_PATH"
 
     public let isHardwareCaptureEnabled: Bool
 

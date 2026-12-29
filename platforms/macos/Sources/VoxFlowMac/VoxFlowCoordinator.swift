@@ -232,8 +232,8 @@ private final class TickTimerCleanupBox: @unchecked Sendable {
 @MainActor
 public final class VoxFlowCoordinator {
     public static let shared = VoxFlowCoordinator()
-    public static let openWelcomeNotificationName = Notification.Name("com.voxflow.macos.openWelcome")
-    public static let cliCommandNotificationName = Notification.Name("com.voxflow.macos.cliCommand")
+    nonisolated public static let openWelcomeNotificationName = Notification.Name("com.voxflow.macos.openWelcome")
+    nonisolated public static let cliCommandNotificationName = Notification.Name("com.voxflow.macos.cliCommand")
 
     nonisolated private static let modelAutoFetchGuard = OSAllocatedUnfairLock(initialState: false)
     nonisolated private static let requiredModelRelativeFiles: [String] = [

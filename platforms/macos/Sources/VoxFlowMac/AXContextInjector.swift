@@ -13,9 +13,9 @@ private struct SavedPasteboardItem: Sendable {
 /// `AXUIElement` active-editor context reader, secure-field detector, and `changeCount`-guarded `500 ms`-mutex fallback injector.
 @MainActor
 public final class AXContextInjector {
-    public static let pasteMutexDurationSeconds: TimeInterval = 0.500
-    public static let clipboardRestoreDelaySeconds: TimeInterval = 0.180
-    public static let axMessagingTimeoutSeconds: Float = 0.08
+    nonisolated public static let pasteMutexDurationSeconds: TimeInterval = 0.500
+    nonisolated public static let clipboardRestoreDelaySeconds: TimeInterval = 0.180
+    nonisolated public static let axMessagingTimeoutSeconds: Float = 0.08
 
     internal var simulateSelfPIDFrontmost: Bool = false
     internal var simulateAccessibilityUntrusted: Bool = false

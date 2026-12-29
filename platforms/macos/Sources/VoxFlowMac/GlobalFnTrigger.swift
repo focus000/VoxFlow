@@ -520,12 +520,12 @@ private enum TriggerPressPhase: Equatable {
 /// Global and local macOS trigger monitor using Carbon `RegisterEventHotKey` (zero Accessibility TCC requirement) for `.f5`, `.optionSpace`, and `.customKey`, plus `.flagsChanged` monitoring for `250 ms` conflict-free `.fnHold` and right modifiers.
 @MainActor
 public final class GlobalFnTrigger {
-    public static let doubleTapWindowMillis: UInt64 = 300
-    public static let fnHoldThresholdMillis: UInt64 = 250
-    public static let pttHysteresisMillis: UInt64 = 220
-    public static let carbonHotKeySignature: OSType = 0x5658_464C
-    public static let carbonTriggerHotKeyID: UInt32 = 1
-    public static let carbonEscapeHotKeyID: UInt32 = 2
+    nonisolated public static let doubleTapWindowMillis: UInt64 = 300
+    nonisolated public static let fnHoldThresholdMillis: UInt64 = 250
+    nonisolated public static let pttHysteresisMillis: UInt64 = 220
+    nonisolated public static let carbonHotKeySignature: OSType = 0x5658_464C
+    nonisolated public static let carbonTriggerHotKeyID: UInt32 = 1
+    nonisolated public static let carbonEscapeHotKeyID: UInt32 = 2
 
     private static let syntheticDirectSourceKeyCode: UInt16 = UInt16.max
     private static let carbonHotKeySourceKeyCode: UInt16 = UInt16.max - 1
