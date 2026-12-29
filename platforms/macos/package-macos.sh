@@ -104,6 +104,10 @@ fi
 /usr/bin/killall VoxFlowMac 2>/dev/null || true
 /bin/sleep 0.2
 
+if [[ -d "${IME_APP}" ]] && /usr/bin/codesign -dv "${IME_APP}" 2>&1 | /usr/bin/grep -q "TeamIdentifier=not set"; then
+    /usr/bin/tccutil reset Accessibility com.voxflow.inputmethod.macos 2>/dev/null || true
+fi
+
 if [[ -n "${CONSOLE_UID}" && -d "${IME_APP}" ]]; then
     /bin/launchctl asuser "${CONSOLE_UID}" /usr/bin/open -a "${IME_APP}" --args --open-welcome >/dev/null 2>&1 || true
 fi

@@ -23,13 +23,15 @@ public final class VoxFlowAppDelegate: NSObject, NSApplicationDelegate {
             suspensionBehavior: .deliverImmediately
         )
 
-        VoxFlowCoordinator.shared.bootstrapAsync()
+        let coordinator = VoxFlowCoordinator.shared
+        coordinator.bootstrapAsync()
 
         let requestedViaArg = CommandLine.arguments.contains("--open-welcome")
         let onboardingIncomplete = !UserDefaults.standard.bool(forKey: "com.voxflow.macos.welcomeCompleted")
-        if requestedViaArg || onboardingIncomplete {
+        let missingPermissions = !coordinator.audioEngine.isMicrophoneAuthorized || !AXIsProcessTrusted()
+        if requestedViaArg || onboardingIncomplete || missingPermissions {
             Task { @MainActor in
-                _ = VoxFlowCoordinator.shared.openWelcomeWindow()
+                _ = coordinator.openWelcomeWindow()
             }
         }
     }
@@ -81,16 +83,34 @@ public struct VoxFlowMacApp: App {
     }
 }
 
-/// Quiet, minimalist 3-section Menu Bar menu (zero model pickers, zero inference URLs, zero API keys, zero WPM dashboards).
+/// Quiet, minimalist Menu Bar menu (zero model pickers, zero inference URLs, zero API keys, zero WPM dashboards).
 struct VoxMenuBarDropdownView: View {
     let coordinator: VoxFlowCoordinator
     let openWelcomeAction: () -> Void
 
     var body: some View {
         let isCapturing = (coordinator.hudSnapshot.state == .capturing)
+        let micAuthorized = coordinator.isMicrophoneAuthorized && coordinator.audioEngine.isMicrophoneAuthorized
+        let axTrusted = coordinator.isAccessibilityTrusted && coordinator.axInjector.isAccessibilityTrusted
 
         Button(isCapturing ? "Stop Dictation (Esc)" : coordinator.triggerShortcut.menuStartHandsFreeTitle) {
             coordinator.toggleHandsFreeFromMenu()
+        }
+
+        if !micAuthorized || !axTrusted {
+            Divider()
+
+            if !micAuthorized {
+                Button("Allow Microphone Access…") {
+                    coordinator.requestMicrophoneAccessFromUI()
+                }
+            }
+
+            if !axTrusted {
+                Button("Enable Auto-Paste (Accessibility)…") {
+                    coordinator.requestAccessibilityAccessFromUI()
+                }
+            }
         }
 
         Divider()
@@ -155,8 +175,7 @@ struct VoxMenuBarDropdownView: View {
 
         Divider()
 
-        let _ = coordinator.engineRuntimeStatus
-        Text(coordinator.aneRunner.runtimeStatus.menuBarSummary)
+        Text(coordinator.engineRuntimeStatus.menuBarSummary)
 
         Button("Quit VoxFlow") {
             NSApplication.shared.terminate(nil)
@@ -312,19 +331,21 @@ public struct ZeroConfigWelcomeCardView: View {
             }
 
             HStack(spacing: 10) {
-                Button(permissionsGranted ? "Microphone & Speech Ready" : "Allow Microphone & On-Device Speech") {
+                let micReady = permissionsGranted || (coordinator.isMicrophoneAuthorized && coordinator.audioEngine.isMicrophoneAuthorized)
+                Button(micReady ? "Microphone Ready" : "Allow Microphone & On-Device Speech") {
                     Task {
-                        let micOK = await coordinator.audioEngine.requestMicrophonePermission()
-                        let speechOK = await CoreMLANERunner.requestSpeechRecognitionPermission()
-                        permissionsGranted = micOK && speechOK
+                        let micOK = await coordinator.audioEngine.requestOrOpenMicrophoneAccess()
+                        _ = await CoreMLANERunner.requestSpeechRecognitionPermission()
+                        coordinator.refreshPermissionStatus()
+                        permissionsGranted = micOK
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(permissionsGranted ? p.signalOk.swiftUIColor : p.signalRec.swiftUIColor)
+                .tint(micReady ? p.signalOk.swiftUIColor : p.signalRec.swiftUIColor)
 
-                if !coordinator.axInjector.isAccessibilityTrusted {
+                if !(coordinator.isAccessibilityTrusted && coordinator.axInjector.isAccessibilityTrusted) {
                     Button(coordinator.triggerShortcut.enableAccessibilityButtonTitle) {
-                        coordinator.axInjector.requestAccessibilityPrompt()
+                        coordinator.requestAccessibilityAccessFromUI()
                     }
                     .buttonStyle(.bordered)
                 }
@@ -356,8 +377,7 @@ public struct ZeroConfigWelcomeCardView: View {
             }
 
             HStack(spacing: 10) {
-                let _ = coordinator.engineRuntimeStatus
-                Text(coordinator.aneRunner.runtimeStatus.menuBarSummary)
+                Text(coordinator.engineRuntimeStatus.menuBarSummary)
                     .font(.system(size: AppleDesignTokens.microFontSizePt, weight: .medium))
                     .tracking(AppleDesignTokens.microTrackingPt)
                     .foregroundStyle(p.inkSecondary.swiftUIColor)
@@ -374,8 +394,8 @@ public struct ZeroConfigWelcomeCardView: View {
         .frame(width: 480)
         .background(p.surfaceCompanion.swiftUIColor)
         .onAppear {
+            coordinator.refreshPermissionStatus()
             permissionsGranted = coordinator.audioEngine.isMicrophoneAuthorized
-                && CoreMLANERunner.isSpeechRecognitionAuthorized
         }
     }
 }

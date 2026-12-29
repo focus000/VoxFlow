@@ -53,6 +53,9 @@ if [[ "${VERSION}" != v* ]]; then
 fi
 
 HOST_ARCH="${VOXFLOW_HOST_ARCH:-$(uname -m)}"
+if [[ -z "${VOXFLOW_HOST_ARCH:-}" && "${HOST_ARCH}" != "arm64" && "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null || printf 0)" == "1" ]]; then
+    HOST_ARCH="arm64"
+fi
 
 if [[ "${HOST_ARCH}" == "arm64" ]]; then
     MODEL_FILES=(
@@ -62,9 +65,10 @@ if [[ "${HOST_ARCH}" == "arm64" ]]; then
         "SenseVoicePreprocessor.mlmodelc/coremldata.bin"
         "SenseVoicePreprocessor.mlmodelc/model.mil"
         "SenseVoicePreprocessor.mlmodelc/weights/weight.bin"
-        "silero_vad.mlmodelc/coremldata.bin"
-        "silero_vad.mlmodelc/model.mil"
-        "silero_vad.mlmodelc/weights/weight.bin"
+        "silero-vad-unified-256ms-v6.2.1.mlmodelc/coremldata.bin"
+        "silero-vad-unified-256ms-v6.2.1.mlmodelc/metadata.json"
+        "silero-vad-unified-256ms-v6.2.1.mlmodelc/model.mil"
+        "silero-vad-unified-256ms-v6.2.1.mlmodelc/weights/weight.bin"
         "vocab.json"
     )
     MODELS_NAME="voxflow-models-coreml-ane-${VERSION}.tar.gz"
@@ -222,6 +226,9 @@ else
     fi
     killall VoxFlowMac 2>/dev/null || true
     sleep 0.2
+    if /usr/bin/codesign -dv "${TARGET_APP}" 2>&1 | /usr/bin/grep -q "TeamIdentifier=not set"; then
+        /usr/bin/tccutil reset Accessibility com.voxflow.inputmethod.macos 2>/dev/null || true
+    fi
     /usr/bin/open -a "${TARGET_APP}" --args --open-welcome 2>/dev/null || true
 fi
 

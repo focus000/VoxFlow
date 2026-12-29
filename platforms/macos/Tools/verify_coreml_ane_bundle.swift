@@ -146,9 +146,9 @@ func transcribeOnCoreMLANE(
         throw BundleVerifyError.predictionFailed("Preprocessor returned invalid features")
     }
 
-    let validT = min(1_800, features.shape[1].intValue)
-    let buckets = [128, 256, 512, 1_024, 1_800]
-    let bucket = buckets.first(where: { $0 >= validT }) ?? 1_800
+    let validT = min(1_024, features.shape[1].intValue)
+    let buckets = [128, 256, 512, 1_024]
+    let bucket = buckets.first(where: { $0 >= validT }) ?? 1_024
 
     let speech = try MLMultiArray(shape: [1, NSNumber(value: bucket), 560], dataType: .float32)
     let spS1 = speech.strides[1].intValue
@@ -230,6 +230,79 @@ func transcribeOnCoreMLANE(
     return decodeCTC(ids, vocab: vocab)
 }
 
+func calibrateUnifiedSileroVADProbability(_ rawUnionProbability: Float) -> Float {
+    guard rawUnionProbability.isFinite else { return 0.0 }
+    let u = min(1.0, max(0.0, rawUnionProbability))
+    if u < 0.75 {
+        let normalized = u / 0.75
+        return 0.24 * normalized * normalized
+    }
+    if u < 0.80 {
+        return 0.24 + ((u - 0.75) / 0.05) * 0.51
+    }
+    return min(1.0, 0.75 + ((u - 0.80) / 0.20) * 0.25)
+}
+
+func makeZeroedFloat32Array(cols: Int) throws -> MLMultiArray {
+    let arr = try MLMultiArray(shape: [1, NSNumber(value: cols)], dataType: .float32)
+    let s1 = arr.strides[1].intValue
+    let ptr = arr.dataPointer.assumingMemoryBound(to: Float.self)
+    for i in 0..<cols {
+        ptr[i * s1] = 0.0
+    }
+    return arr
+}
+
+func evaluateUnifiedVADStreamMaxProb(
+    samples: [Float],
+    vadModel: MLModel
+) async throws -> (maxCalibrated: Float, maxRawUnion: Float) {
+    var context64 = [Float](repeating: 0.0, count: 64)
+    var hidden = try makeZeroedFloat32Array(cols: 128)
+    var cell = try makeZeroedFloat32Array(cols: 128)
+    let audioIn = try makeZeroedFloat32Array(cols: 4_160)
+    let aS1 = audioIn.strides[1].intValue
+    let aPtr = audioIn.dataPointer.assumingMemoryBound(to: Float.self)
+
+    var maxCal: Float = 0.0
+    var maxRaw: Float = 0.0
+    var offset = 0
+    while offset + 4_096 <= samples.count {
+        for i in 0..<64 {
+            aPtr[i * aS1] = context64[i]
+        }
+        for i in 0..<4_096 {
+            aPtr[(64 + i) * aS1] = samples[offset + i]
+        }
+        context64 = Array(samples[(offset + 4_032)..<(offset + 4_096)])
+        offset += 4_096
+
+        let provider = try MLDictionaryFeatureProvider(dictionary: [
+            "audio_input": MLFeatureValue(multiArray: audioIn),
+            "hidden_state": MLFeatureValue(multiArray: hidden),
+            "cell_state": MLFeatureValue(multiArray: cell)
+        ])
+        let out = try await vadModel.prediction(from: provider)
+        guard let vadArr = out.featureValue(for: "vad_output")?.multiArrayValue,
+              vadArr.count > 0,
+              let nextHidden = out.featureValue(for: "new_hidden_state")?.multiArrayValue,
+              let nextCell = out.featureValue(for: "new_cell_state")?.multiArrayValue
+        else {
+            throw BundleVerifyError.predictionFailed("silero-vad-unified-256ms-v6.2.1 missing outputs")
+        }
+        let raw = vadArr[0].floatValue
+        guard raw.isFinite, raw >= 0.0, raw <= 1.0 else {
+            throw BundleVerifyError.predictionFailed("silero-vad-unified-256ms-v6.2.1 non-finite output \(raw)")
+        }
+        hidden = nextHidden
+        cell = nextCell
+        let cal = calibrateUnifiedSileroVADProbability(raw)
+        if raw > maxRaw { maxRaw = raw }
+        if cal > maxCal { maxCal = cal }
+    }
+    return (maxCal, maxRaw)
+}
+
 @main
 struct VerifyCoreMLANEBundleCLI {
     static func main() async throws {
@@ -238,6 +311,7 @@ struct VerifyCoreMLANEBundleCLI {
             throw BundleVerifyError.usage
         }
         let bundleDir = URL(fileURLWithPath: args[1], isDirectory: true)
+        let vadBundleName = "silero-vad-unified-256ms-v6.2.1.mlmodelc"
         let required = [
             "SenseVoicePreprocessor.mlmodelc/coremldata.bin",
             "SenseVoicePreprocessor.mlmodelc/model.mil",
@@ -245,9 +319,10 @@ struct VerifyCoreMLANEBundleCLI {
             "SenseVoiceSmall_int8.mlmodelc/coremldata.bin",
             "SenseVoiceSmall_int8.mlmodelc/model.mil",
             "SenseVoiceSmall_int8.mlmodelc/weights/weight.bin",
-            "silero_vad.mlmodelc/coremldata.bin",
-            "silero_vad.mlmodelc/model.mil",
-            "silero_vad.mlmodelc/weights/weight.bin",
+            "\(vadBundleName)/coremldata.bin",
+            "\(vadBundleName)/metadata.json",
+            "\(vadBundleName)/model.mil",
+            "\(vadBundleName)/weights/weight.bin",
             "vocab.json",
             "ATTRIBUTION.txt"
         ]
@@ -277,11 +352,11 @@ struct VerifyCoreMLANEBundleCLI {
 
         let preURL = bundleDir.appendingPathComponent("SenseVoicePreprocessor.mlmodelc", isDirectory: true)
         let encURL = bundleDir.appendingPathComponent("SenseVoiceSmall_int8.mlmodelc", isDirectory: true)
-        let vadURL = bundleDir.appendingPathComponent("silero_vad.mlmodelc", isDirectory: true)
+        let vadURL = bundleDir.appendingPathComponent(vadBundleName, isDirectory: true)
 
         let encPlan = try await inspectComputePlan(url: encURL, units: .cpuAndNeuralEngine)
         let vadPlan = try await inspectComputePlan(url: vadURL, units: .cpuAndNeuralEngine)
-        print("[COREML-BUNDLE-PLAN] hasANE=\(hasANE) SenseVoiceSmall_int8_ops=\(encPlan.aneOps)/\(encPlan.totalOps) silero_vad_ops=\(vadPlan.aneOps)/\(vadPlan.totalOps)")
+        print("[COREML-BUNDLE-PLAN] hasANE=\(hasANE) SenseVoiceSmall_int8_default_shape_ops=\(encPlan.aneOps)/\(encPlan.totalOps) silero_vad_unified_ops=\(vadPlan.aneOps)/\(vadPlan.totalOps)")
         guard encPlan.totalOps > 100, vadPlan.totalOps > 10 else {
             throw BundleVerifyError.computePlanEmpty("unexpectedly low op counts enc=\(encPlan.totalOps) vad=\(vadPlan.totalOps)")
         }
@@ -308,29 +383,42 @@ struct VerifyCoreMLANEBundleCLI {
         let vadCfg = MLModelConfiguration()
         vadCfg.computeUnits = hasANE ? .cpuAndNeuralEngine : .cpuOnly
         let vadModel = try await MLModel.load(contentsOf: vadURL, configuration: vadCfg)
-        let vadChunk = try MLMultiArray(shape: [1, 512], dataType: .float32)
-        let vcPtr = vadChunk.dataPointer.assumingMemoryBound(to: Float.self)
-        for i in 0..<512 { vcPtr[i] = 0.0 }
-        let vadOut = try await vadModel.prediction(
-            from: MLDictionaryFeatureProvider(dictionary: ["audio_chunk": MLFeatureValue(multiArray: vadChunk)])
-        )
-        guard let vadArr = vadOut.featureValue(for: "vad_probability")?.multiArrayValue,
-              vadArr.count > 0,
-              vadArr[0].floatValue.isFinite,
-              vadArr[0].floatValue >= 0.0,
-              vadArr[0].floatValue <= 1.0
-        else {
-            throw BundleVerifyError.predictionFailed("silero_vad output invalid")
+        let twoSecondSilence = [Float](repeating: 0.0, count: 32_768)
+        let silenceEval = try await evaluateUnifiedVADStreamMaxProb(samples: twoSecondSilence, vadModel: vadModel)
+        guard silenceEval.maxCalibrated < 0.10 else {
+            throw BundleVerifyError.predictionFailed(
+                "silero-vad-unified-256ms-v6.2.1 silence probability \(silenceEval.maxCalibrated) >= 0.10 (raw=\(silenceEval.maxRawUnion))"
+            )
         }
-        print("[COREML-BUNDLE-VERIFY] preprocessor_lfr_frames=\(feats.shape[1].intValue) silero_vad_silence_prob=\(String(format: "%.4f", vadArr[0].floatValue)) vocab=\(vocab.count)")
 
-        if hasANE && encPlan.aneOps > 0 {
+        var speechProbSummary = ""
+        var cachedZhSamples: [Float]?
+        if args.count >= 3 {
+            let zhSamples = try loadMono16kWAV(URL(fileURLWithPath: args[2]))
+            cachedZhSamples = zhSamples
+            let speechEval = try await evaluateUnifiedVADStreamMaxProb(samples: zhSamples, vadModel: vadModel)
+            guard speechEval.maxCalibrated > 0.50 else {
+                throw BundleVerifyError.predictionFailed(
+                    "silero-vad-unified-256ms-v6.2.1 speech probability \(speechEval.maxCalibrated) <= 0.50 (raw=\(speechEval.maxRawUnion))"
+                )
+            }
+            speechProbSummary = " silero_vad_speech_prob=\(String(format: "%.4f", speechEval.maxCalibrated))"
+        }
+
+        print("[COREML-BUNDLE-VERIFY] preprocessor_lfr_frames=\(feats.shape[1].intValue) silero_vad_silence_prob=\(String(format: "%.4f", silenceEval.maxCalibrated)) silero_vad_raw_silence=\(String(format: "%.4f", silenceEval.maxRawUnion))\(speechProbSummary) vocab=\(vocab.count)")
+
+        if hasANE {
             let aneCfg = MLModelConfiguration()
             aneCfg.computeUnits = .cpuAndNeuralEngine
             let encModel = try await MLModel.load(contentsOf: encURL, configuration: aneCfg)
+            _ = try await transcribeOnCoreMLANE(
+                samples: [Float](repeating: 0.0, count: 3_200),
+                preprocessor: preModel,
+                encoder: encModel,
+                vocab: vocab
+            )
 
-            if args.count >= 3 {
-                let zhSamples = try loadMono16kWAV(URL(fileURLWithPath: args[2]))
+            if let zhSamples = cachedZhSamples {
                 var latencies = [Double]()
                 var zhText = ""
                 for _ in 0..<5 {

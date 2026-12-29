@@ -18,15 +18,16 @@ public final class AXContextInjector {
     public static let axMessagingTimeoutSeconds: Float = 0.08
 
     internal var simulateSelfPIDFrontmost: Bool = false
+    internal var simulateAccessibilityUntrusted: Bool = false
 
     private let logger = Logger(subsystem: "com.voxflow.inputmethod.macos", category: "AXInjector")
     private var pasteMutexLockedUntil: MonotonicMillis = MonotonicMillis(0)
 
     public init() {}
 
-    /// True when the user granted macOS Accessibility (`AXIsProcessTrusted()`) for global `Fn` outside `IMKInputController`.
+    /// True when the user granted macOS Accessibility (`AXIsProcessTrusted()`) for auto-paste and focused editor inspection.
     public var isAccessibilityTrusted: Bool {
-        AXIsProcessTrusted()
+        !simulateAccessibilityUntrusted && AXIsProcessTrusted()
     }
 
     /// True when `VoxFlowMac` itself owns the active frontmost window, requiring `0 ms` in-process access instead of `AXUIElement` Mach IPC.
@@ -81,11 +82,16 @@ public final class AXContextInjector {
         )
     }
 
-    /// Prompts macOS System Settings -> Privacy & Security -> Accessibility only when explicitly requested from the welcome card.
+    /// Prompts macOS System Settings -> Privacy & Security -> Accessibility and deep-links to the Accessibility pane when untrusted.
     public func requestAccessibilityPrompt() {
         // kAXTrustedCheckOptionPrompt CFString key triggers the system Accessibility trust sheet.
         let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-        _ = AXIsProcessTrustedWithOptions(options)
+        let trusted = AXIsProcessTrustedWithOptions(options)
+        if !trusted,
+           let settingsURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+        {
+            NSWorkspace.shared.open(settingsURL)
+        }
     }
 
     /// Checks Carbon `IsSecureEventInputEnabled()` (`break-ui` #11) to detect active password / `sudo` fields system-wide.
@@ -173,7 +179,7 @@ public final class AXContextInjector {
         var cursorBefore = ""
         var cursorAfter = ""
 
-        if AXIsProcessTrusted() {
+        if isAccessibilityTrusted {
             let systemWide = makeTimedSystemWideElement()
             if let focusedElement = copyExternalFocusedElement(from: systemWide) {
                 if let role = copyAXStringAttribute(focusedElement, attribute: kAXRoleAttribute),
@@ -245,7 +251,7 @@ public final class AXContextInjector {
 
     /// Reads current surrounding text from the focused `AXUIElement` during the 15-second post-commit lexicon watch window.
     public func readFocusedValueSlice(maxCharacters: Int = 512) -> String? {
-        guard !isSelfProcessFocused, AXIsProcessTrusted(), !Self.isSystemSecureInputActive() else {
+        guard !isSelfProcessFocused, isAccessibilityTrusted, !Self.isSystemSecureInputActive() else {
             return nil
         }
         let systemWide = makeTimedSystemWideElement()
@@ -270,7 +276,7 @@ public final class AXContextInjector {
             }
             return false
         }
-        guard AXIsProcessTrusted() else { return false }
+        guard isAccessibilityTrusted else { return false }
         let systemWide = makeTimedSystemWideElement()
         guard let focusedElement = copyExternalFocusedElement(from: systemWide) else {
             return false
@@ -294,6 +300,9 @@ public final class AXContextInjector {
 
     /// Tier-3 `NSPasteboard.general.changeCount`-guarded `500 ms`-mutex fallback paste (`break-ui` #14).
     public func commitViaGuardedPasteboard(_ text: String, synthesizeCommandV: Bool = true) -> Bool {
+        if synthesizeCommandV && !isAccessibilityTrusted {
+            return false
+        }
         let now = MonotonicMillis.now()
         if now < pasteMutexLockedUntil {
             logger.notice("Rejected concurrent fallback paste while 500 ms paste mutex is active")
@@ -312,7 +321,7 @@ public final class AXContextInjector {
         }
         let ourChangeCount = pasteboard.changeCount
 
-        guard synthesizeCommandV, AXIsProcessTrusted() else {
+        guard synthesizeCommandV else {
             pasteMutexLockedUntil = MonotonicMillis(0)
             return true
         }

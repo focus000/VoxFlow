@@ -22,9 +22,10 @@ SenseVoiceSmall_int8.mlmodelc/weights/weight.bin
 SenseVoicePreprocessor.mlmodelc/coremldata.bin
 SenseVoicePreprocessor.mlmodelc/model.mil
 SenseVoicePreprocessor.mlmodelc/weights/weight.bin
-silero_vad.mlmodelc/coremldata.bin
-silero_vad.mlmodelc/model.mil
-silero_vad.mlmodelc/weights/weight.bin
+silero-vad-unified-256ms-v6.2.1.mlmodelc/coremldata.bin
+silero-vad-unified-256ms-v6.2.1.mlmodelc/metadata.json
+silero-vad-unified-256ms-v6.2.1.mlmodelc/model.mil
+silero-vad-unified-256ms-v6.2.1.mlmodelc/weights/weight.bin
 vocab.json"
 
 say() {
@@ -50,7 +51,7 @@ Installs the latest VoxFlow GitHub release for this machine.
   Linux x86_64 without apt    voxflow-<tag>-linux-x86_64.tar.gz into ~/.local
 
 Environment:
-  VOXFLOW_VERSION         install this tag instead of the latest release (v0.1.6 or 0.1.6)
+  VOXFLOW_VERSION         install this tag instead of the latest release (v0.1.7 or 0.1.7)
   VOXFLOW_INSTALL_METHOD  Linux only: deb or tarball (default: deb when dpkg and apt-get exist)
 EOF
 }
@@ -69,7 +70,7 @@ resolve_tag() {
             v*) tag="${VOXFLOW_VERSION}" ;;
             *) tag="v${VOXFLOW_VERSION}" ;;
         esac
-        valid_tag "${tag}" || die "VOXFLOW_VERSION=${VOXFLOW_VERSION} is not a release tag like v0.1.6"
+        valid_tag "${tag}" || die "VOXFLOW_VERSION=${VOXFLOW_VERSION} is not a release tag like v0.1.7"
         printf '%s\n' "${tag}"
         return 0
     fi
@@ -296,6 +297,9 @@ case "${OS}" in
         exit 1
         ;;
     Darwin)
+        if [ -z "${VOXFLOW_HOST_ARCH:-}" ] && [ "${ARCH}" != "arm64" ] && [ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null || printf 0)" = "1" ]; then
+            ARCH="arm64"
+        fi
         case "${ARCH}" in
             arm64 | x86_64) ;;
             *) die "unsupported macOS architecture ${ARCH}" ;;

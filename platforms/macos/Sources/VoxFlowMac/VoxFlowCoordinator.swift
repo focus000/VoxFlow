@@ -233,6 +233,8 @@ public final class VoxFlowCoordinator {
 
     public private(set) var hudSnapshot: HudCapsuleSnapshot = .idle
     public private(set) var engineRuntimeStatus: ANERuntimeStatus
+    public private(set) var isMicrophoneAuthorized: Bool
+    public private(set) var isAccessibilityTrusted: Bool
     public var placementMode: CapsulePlacementMode = .bottomCenter24pt {
         didSet {
             capsuleWindowController.placementMode = placementMode
@@ -302,10 +304,14 @@ public final class VoxFlowCoordinator {
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) {
         let initialShortcut = MacTriggerShortcut.load(from: userDefaults, environment: environment)
+        let createdAudioEngine = AudioCaptureEngine(enableHardwareCapture: enableHardwareAudioCapture)
+        let createdAXInjector = AXContextInjector()
         self.aneRunner = aneRunner
         self.engineRuntimeStatus = aneRunner.runtimeStatus
-        self.audioEngine = AudioCaptureEngine(enableHardwareCapture: enableHardwareAudioCapture)
-        self.axInjector = AXContextInjector()
+        self.audioEngine = createdAudioEngine
+        self.axInjector = createdAXInjector
+        self.isMicrophoneAuthorized = createdAudioEngine.isMicrophoneAuthorized
+        self.isAccessibilityTrusted = createdAXInjector.isAccessibilityTrusted
         self.globalTrigger = GlobalFnTrigger(shortcut: initialShortcut)
         self.lexiconStore = UserLexiconStore(customFileURL: customLexiconURL)
         self.capsuleStore = VoxCapsuleRenderStore()
@@ -354,10 +360,50 @@ public final class VoxFlowCoordinator {
         return windowOpen && axInjector.isSelfProcessFocused
     }
 
+    /// Refreshes observable Microphone and Accessibility TCC state for SwiftUI Menu Bar and Welcome views.
+    public func refreshPermissionStatus() {
+        let mic = audioEngine.isMicrophoneAuthorized
+        if isMicrophoneAuthorized != mic {
+            isMicrophoneAuthorized = mic
+        }
+        let ax = axInjector.isAccessibilityTrusted
+        if isAccessibilityTrusted != ax {
+            isAccessibilityTrusted = ax
+        }
+    }
+
+    /// Requests Microphone permission or deep-links System Settings -> Microphone from Menu Bar / Welcome actions.
+    public func requestMicrophoneAccessFromUI() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.audioEngine.requestOrOpenMicrophoneAccess()
+            self.refreshPermissionStatus()
+        }
+    }
+
+    /// Requests Accessibility auto-paste permission and refreshes observable TCC status once granted.
+    public func requestAccessibilityAccessFromUI() {
+        axInjector.requestAccessibilityPrompt()
+        refreshPermissionStatus()
+        Task { @MainActor [weak self] in
+            for _ in 0..<10 {
+                try? await Task.sleep(for: .seconds(1.5))
+                guard let self else { return }
+                self.refreshPermissionStatus()
+                if self.isAccessibilityTrusted {
+                    break
+                }
+            }
+        }
+    }
+
     public func bootstrapAsync() {
-        globalTrigger.start()
         let runner = self.aneRunner
         let log = self.logger
+        runner.markWarmupInProgressIfNeeded()
+        engineRuntimeStatus = runner.runtimeStatus
+        refreshPermissionStatus()
+        globalTrigger.start()
         Task { @MainActor [weak self] in
             await runner.warmupModels()
             self?.engineRuntimeStatus = runner.runtimeStatus
@@ -396,6 +442,7 @@ public final class VoxFlowCoordinator {
     /// Presents and activates the AppKit `NSWindow` hosting `ZeroConfigWelcomeCardView`.
     @discardableResult
     public func openWelcomeWindow() -> NSWindow {
+        refreshPermissionStatus()
         showWelcomeCard = true
         let window: NSWindow
         if let existing = welcomeWindow {
@@ -583,6 +630,8 @@ public final class VoxFlowCoordinator {
     fileprivate func applyClientHudUpdate(_ snapshot: HudCapsuleSnapshot) {
         self.hudSnapshot = snapshot
         capsuleWindowController.apply(snapshot: snapshot, caretScreenRect: activeCaretScreenRect)
+        let isSessionActiveForCancel = (snapshot.state == .capturing || snapshot.state == .polishing || snapshot.state == .injecting)
+        globalTrigger.isSessionCancelHotKeyArmed = isSessionActiveForCancel
         let shouldCaptureMic = (snapshot.state == .capturing)
         if shouldCaptureMic != isWantingMic {
             isWantingMic = shouldCaptureMic
@@ -721,10 +770,15 @@ public final class VoxFlowCoordinator {
         audioEngine.onMicDisconnected = { [weak self] in
             guard let self else { return }
             self.isWantingMic = false
+            self.refreshPermissionStatus()
             let now = MonotonicMillis.now()
             self.enqueueSession { session in
                 try? session.micDisconnected(at: now)
             }
+        }
+
+        audioEngine.onPermissionStateChanged = { [weak self] in
+            self?.refreshPermissionStatus()
         }
 
         globalTrigger.onTriggerDown = { [weak self] now in

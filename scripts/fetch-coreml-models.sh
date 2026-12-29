@@ -7,13 +7,15 @@ COREML_DIR="${VOXFLOW_COREML_OUT_DIR:-${ROOT_DIR}/models/coreml-ane}"
 SENSEVOICE_BASE="https://huggingface.co/FluidInference/sensevoice-small-coreml/resolve/main"
 SILERO_VAD_BASE="https://huggingface.co/FluidInference/silero-vad-coreml/resolve/main"
 
+rm -rf "${COREML_DIR}/silero_vad.mlmodelc"
+
 mkdir -p \
   "${COREML_DIR}/SenseVoicePreprocessor.mlmodelc/weights" \
   "${COREML_DIR}/SenseVoicePreprocessor.mlmodelc/analytics" \
   "${COREML_DIR}/SenseVoiceSmall_int8.mlmodelc/weights" \
   "${COREML_DIR}/SenseVoiceSmall_int8.mlmodelc/analytics" \
-  "${COREML_DIR}/silero_vad.mlmodelc/weights" \
-  "${COREML_DIR}/silero_vad.mlmodelc/analytics"
+  "${COREML_DIR}/silero-vad-unified-256ms-v6.2.1.mlmodelc/weights" \
+  "${COREML_DIR}/silero-vad-unified-256ms-v6.2.1.mlmodelc/analytics"
 
 file_size_bytes() {
   if stat -c%s "$1" >/dev/null 2>&1; then
@@ -74,16 +76,17 @@ fetch_file "${SENSEVOICE_BASE}/SenseVoiceSmall_int8.mlmodelc/analytics/coremldat
 fetch_file "${SENSEVOICE_BASE}/vocab.json" \
   "${COREML_DIR}/vocab.json" 250000
 
-fetch_file "${SILERO_VAD_BASE}/silero_vad.mlmodelc/coremldata.bin" \
-  "${COREML_DIR}/silero_vad.mlmodelc/coremldata.bin" 200
-fetch_file "${SILERO_VAD_BASE}/silero_vad.mlmodelc/metadata.json" \
-  "${COREML_DIR}/silero_vad.mlmodelc/metadata.json" 500
-fetch_file "${SILERO_VAD_BASE}/silero_vad.mlmodelc/model.mil" \
-  "${COREML_DIR}/silero_vad.mlmodelc/model.mil" 20000
-fetch_file "${SILERO_VAD_BASE}/silero_vad.mlmodelc/weights/weight.bin" \
-  "${COREML_DIR}/silero_vad.mlmodelc/weights/weight.bin" 800000
-fetch_file "${SILERO_VAD_BASE}/silero_vad.mlmodelc/analytics/coremldata.bin" \
-  "${COREML_DIR}/silero_vad.mlmodelc/analytics/coremldata.bin" 100
+SILERO_UNIFIED_BUNDLE="silero-vad-unified-256ms-v6.2.1.mlmodelc"
+fetch_file "${SILERO_VAD_BASE}/${SILERO_UNIFIED_BUNDLE}/coremldata.bin" \
+  "${COREML_DIR}/${SILERO_UNIFIED_BUNDLE}/coremldata.bin" 200
+fetch_file "${SILERO_VAD_BASE}/${SILERO_UNIFIED_BUNDLE}/metadata.json" \
+  "${COREML_DIR}/${SILERO_UNIFIED_BUNDLE}/metadata.json" 500
+fetch_file "${SILERO_VAD_BASE}/${SILERO_UNIFIED_BUNDLE}/model.mil" \
+  "${COREML_DIR}/${SILERO_UNIFIED_BUNDLE}/model.mil" 20000
+fetch_file "${SILERO_VAD_BASE}/${SILERO_UNIFIED_BUNDLE}/weights/weight.bin" \
+  "${COREML_DIR}/${SILERO_UNIFIED_BUNDLE}/weights/weight.bin" 800000
+fetch_file "${SILERO_VAD_BASE}/${SILERO_UNIFIED_BUNDLE}/analytics/coremldata.bin" \
+  "${COREML_DIR}/${SILERO_UNIFIED_BUNDLE}/analytics/coremldata.bin" 100
 
 ATTR_TMP="${COREML_DIR}/ATTRIBUTION.txt.part.$$"
 cat > "${ATTR_TMP}" <<'EOF'
@@ -95,9 +98,9 @@ VoxFlow CoreML Apple Neural Engine (ANE) Speech Model Bundle
    - CoreML ANE conversion: FluidInference/sensevoice-small-coreml (https://huggingface.co/FluidInference/sensevoice-small-coreml) from the FluidAudio project (https://github.com/FluidInference/FluidAudio)
    - License: SenseVoice upstream model license (https://github.com/FunAudioLLM/SenseVoice)
 
-2. Silero VAD (Voice Activity Detection)
+2. Silero VAD Unified 256ms v6.2.1 (Stateful Voice Activity Detection)
    - Base model: snakers4/silero-vad (https://github.com/snakers4/silero-vad, MIT License)
-   - CoreML ANE conversion: FluidInference/silero-vad-coreml (https://huggingface.co/FluidInference/silero-vad-coreml, MIT License)
+   - CoreML ANE conversion: FluidInference/silero-vad-coreml silero-vad-unified-256ms-v6.2.1.mlmodelc (https://huggingface.co/FluidInference/silero-vad-coreml, MIT License)
 EOF
 mv -f "${ATTR_TMP}" "${COREML_DIR}/ATTRIBUTION.txt"
 
@@ -107,11 +110,12 @@ import os
 import sys
 
 coreml_dir = sys.argv[1]
+vad_bundle = "silero-vad-unified-256ms-v6.2.1.mlmodelc"
 
 bundles = [
     ("SenseVoicePreprocessor.mlmodelc", 2_500_000),
     ("SenseVoiceSmall_int8.mlmodelc", 200_000_000),
-    ("silero_vad.mlmodelc", 800_000),
+    (vad_bundle, 800_000),
 ]
 
 for bundle_name, min_weight_bytes in bundles:
@@ -123,9 +127,14 @@ for bundle_name, min_weight_bytes in bundles:
 
     mil_path = os.path.join(bundle_dir, "model.mil")
     with open(mil_path, "r", encoding="utf-8") as f:
-        mil_head = f.read(64)
-    if not mil_head.startswith("program("):
+        mil_text = f.read()
+    if not mil_text.startswith("program("):
         raise RuntimeError(f"Invalid MIL program header in {bundle_name}/model.mil")
+
+    if bundle_name == vad_bundle:
+        for token in ("audio_input", "cell_state", "hidden_state", "vad_output", "new_hidden_state", "new_cell_state"):
+            if token not in mil_text:
+                raise RuntimeError(f"Missing expected tensor '{token}' in {vad_bundle}/model.mil")
 
     weight_size = os.path.getsize(os.path.join(bundle_dir, "weights/weight.bin"))
     if weight_size < min_weight_bytes:
@@ -133,11 +142,11 @@ for bundle_name, min_weight_bytes in bundles:
             f"Unexpectedly small {bundle_name}/weights/weight.bin: {weight_size} < {min_weight_bytes}"
         )
 
-vad_meta_path = os.path.join(coreml_dir, "silero_vad.mlmodelc", "metadata.json")
+vad_meta_path = os.path.join(coreml_dir, vad_bundle, "metadata.json")
 with open(vad_meta_path, "r", encoding="utf-8") as f:
     vad_meta = json.load(f)
 if not isinstance(vad_meta, list) or not vad_meta:
-    raise RuntimeError("Invalid silero_vad.mlmodelc/metadata.json")
+    raise RuntimeError(f"Invalid {vad_bundle}/metadata.json")
 
 vocab_path = os.path.join(coreml_dir, "vocab.json")
 with open(vocab_path, "r", encoding="utf-8") as f:
@@ -151,5 +160,5 @@ attr_path = os.path.join(coreml_dir, "ATTRIBUTION.txt")
 if not os.path.isfile(attr_path) or os.path.getsize(attr_path) < 200:
     raise RuntimeError("Missing or incomplete ATTRIBUTION.txt")
 
-print(f"[ok] verified CoreML ANE bundle in {coreml_dir} (vocab={len(vocab)} tokens)")
+print(f"[ok] verified CoreML ANE bundle in {coreml_dir} (vocab={len(vocab)} tokens, vad={vad_bundle})")
 PY

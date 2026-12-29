@@ -81,7 +81,8 @@ jobs:
           ! grep -F "voxflow-models-ncnn" /tmp/vf-install-sh-arm64.log
           test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/SenseVoiceSmall_int8.mlmodelc/weights/weight.bin"
           test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/SenseVoicePreprocessor.mlmodelc/weights/weight.bin"
-          test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/silero_vad.mlmodelc/weights/weight.bin"
+          test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/silero-vad-unified-256ms-v6.2.1.mlmodelc/weights/weight.bin"
+          test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/silero-vad-unified-256ms-v6.2.1.mlmodelc/metadata.json"
           test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/vocab.json"
           test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/ATTRIBUTION.txt"
 
@@ -94,12 +95,25 @@ jobs:
           grep -F "voxflow-models-coreml-ane-${VOXFLOW_TAG}.tar.gz" /tmp/vf-install-macos-arm64.log
           ! grep -F "voxflow-models-ncnn" /tmp/vf-install-macos-arm64.log
           test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/SenseVoiceSmall_int8.mlmodelc/weights/weight.bin"
+          test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/silero-vad-unified-256ms-v6.2.1.mlmodelc/weights/weight.bin"
           killall VoxFlowMac 2>/dev/null || true
 
       - name: Verify installed CoreML ANE bundle via CoreML.framework MLComputePlan, Preprocessor, and Silero VAD
         run: |
+          curl -fL --retry 3 -o /tmp/zh.wav https://huggingface.co/csukuangfj/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/test_wavs/zh.wav
           swiftc -parse-as-library -O platforms/macos/Tools/verify_coreml_ane_bundle.swift -o /tmp/verify_coreml_ane_bundle
-          /tmp/verify_coreml_ane_bundle "${HOME}/Library/Application Support/VoxFlow/CoreMLModels"
+          /tmp/verify_coreml_ane_bundle "${HOME}/Library/Application Support/VoxFlow/CoreMLModels" /tmp/zh.wav | tee /tmp/vf-coreml-verify.log
+          python3 - /tmp/vf-coreml-verify.log <<'PY'
+          import re, sys
+          log = open(sys.argv[1], "r", encoding="utf-8").read()
+          m = re.search(r"\[COREML-BUNDLE-VERIFY\].*silero_vad_silence_prob=([0-9.]+)", log)
+          assert m is not None, f"Missing [COREML-BUNDLE-VERIFY] line in:\n{log}"
+          prob = float(m.group(1))
+          assert 0.0 <= prob < 0.10, f"Expected silero_vad_silence_prob < 0.10, got {prob}"
+          m_speech = re.search(r"silero_vad_speech_prob=([0-9.]+)", log)
+          assert m_speech is not None and float(m_speech.group(1)) > 0.50, f"Expected silero_vad_speech_prob > 0.50 in:\n{log}"
+          print(f"[ok] verified silero_vad_silence_prob={prob:.4f} (< 0.10) and silero_vad_speech_prob={float(m_speech.group(1)):.4f} (> 0.50)")
+          PY
 
   macos-arm64:
     name: macOS 15+ Apple Silicon arm64 Hardware Proof (optional pool)
@@ -123,7 +137,7 @@ jobs:
           killall VoxFlowMac 2>/dev/null || true
           test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/SenseVoiceSmall_int8.mlmodelc/weights/weight.bin"
           test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/SenseVoicePreprocessor.mlmodelc/weights/weight.bin"
-          test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/silero_vad.mlmodelc/weights/weight.bin"
+          test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/silero-vad-unified-256ms-v6.2.1.mlmodelc/weights/weight.bin"
           test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/vocab.json"
           test ! -d "${HOME}/Library/Application Support/VoxFlow/models"
 

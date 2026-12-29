@@ -84,7 +84,8 @@ private final class ActiveOnDeviceSpeechSession {
 
 /// Verified local speech execution backend currently servicing `CoreMLANERunner`.
 public enum ANEBackendKind: Sendable, Equatable {
-    case coremlANE(aneOpCount: Int, totalOpCount: Int)
+    case warmingUpCoreMLANE
+    case coremlANE
     case ncnnSIMD
     case speechFrameworkFallback
 }
@@ -99,17 +100,16 @@ public struct ANERuntimeStatus: Sendable, Equatable {
         self.chipGeneration = chipGeneration
     }
 
-    /// True iff `SenseVoiceSmall_int8.mlmodelc` is actively executing on the Apple Neural Engine (`aneOpCount > 0`).
+    /// True iff `SenseVoiceSmall_int8.mlmodelc` is actively verified and executing on the Apple Neural Engine.
     public var isCoreMLANEActive: Bool {
-        if case .coremlANE(let aneOpCount, _) = backendKind {
-            return aneOpCount > 0
-        }
-        return false
+        backendKind == .coremlANE
     }
 
     /// Truthful single-line summary rendered in `VoxMenuBarDropdownView` and `ZeroConfigWelcomeCardView`.
     public var menuBarSummary: String {
         switch backendKind {
+        case .warmingUpCoreMLANE:
+            return "Engine: \(chipGeneration.rawValue) CoreML ANE · Preparing Neural Engine…"
         case .coremlANE:
             return "Engine: \(chipGeneration.rawValue) CoreML ANE · SenseVoiceSmall INT8 (100% Local)"
         case .ncnnSIMD:
@@ -178,8 +178,6 @@ private struct SenseVoiceCoreMLPipeline: @unchecked Sendable {
     let encoderInt8: MLModel
     let vocabulary: [String]
     let encoderBuckets: [Int]
-    let aneOpCount: Int
-    let totalOpCount: Int
 }
 
 private enum SenseVoiceCoreMLInferenceOutcome {
@@ -188,24 +186,19 @@ private enum SenseVoiceCoreMLInferenceOutcome {
     case failed
 }
 
-private final class ComputePlanResultBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var counts: (Int, Int) = (0, 0)
-
-    func store(_ value: (Int, Int)) {
-        lock.lock()
-        counts = value
-        lock.unlock()
-    }
-
-    func load() -> (Int, Int) {
-        lock.lock()
-        defer { lock.unlock() }
-        return counts
-    }
+private enum SenseVoicePipelineLoadResult {
+    case ready(SenseVoiceCoreMLPipeline)
+    case nanDetected
+    case failed
 }
 
-/// CoreML Apple Neural Engine inference runner executing `SenseVoicePreprocessor.mlmodelc` (FP32 CPU) + `SenseVoiceSmall_int8.mlmodelc` (INT8/FP16 ANE) + `silero_vad.mlmodelc` (FP16 ANE) on Apple Silicon with `MLComputePlan` & `NaN` hardware verification, falling back seamlessly to `ncnn` SIMD or On-Device `SFSpeechRecognizer`.
+private enum CoreMLWarmupPhase: Sendable, Equatable {
+    case notStarted
+    case warmingUp
+    case finished
+}
+
+/// CoreML Apple Neural Engine inference runner executing `SenseVoicePreprocessor.mlmodelc` (FP32 CPU) + `SenseVoiceSmall_int8.mlmodelc` (INT8/FP16 ANE) + `silero-vad-unified-256ms-v6.2.1.mlmodelc` (stateful FP16/FP32 ANE) on Apple Silicon with bucket-128 finite-logit hardware verification, falling back seamlessly to `ncnn` SIMD or On-Device `SFSpeechRecognizer`.
 public final class CoreMLANERunner: @unchecked Sendable {
     public static let senseVoiceVocabularySize = 25_055
     public static let senseVoiceFeatureDim = 560
@@ -214,11 +207,20 @@ public final class CoreMLANERunner: @unchecked Sendable {
     public static let senseVoiceMaxWaveformSamples = 480_000
     public static let senseVoiceStreamingMinStepSamples = 4_800
     public static let senseVoiceStreamingTrailingWindowSamples = 120_000
-    public static let senseVoiceDefaultBuckets: [Int] = [128, 256, 512, 1_024, 1_800]
+    public static let senseVoiceWarmupBucketFrames = 128
+    public static let senseVoiceMaxANEBucketFrames = 1_024
+    public static let senseVoiceDefaultBuckets: [Int] = [128, 256, 512, 1_024]
     public static let senseVoiceWaveformScale: Float = 32_768.0
     public static let senseVoiceLanguageAutoID: Int32 = 0
     public static let senseVoiceTextNormWithITNID: Int32 = 14
     public static let sileroVADWindowSamples = 512
+    public static let sileroVADUnifiedBundleName = "silero-vad-unified-256ms-v6.2.1.mlmodelc"
+    public static let sileroVADContextSamples = 64
+    public static let sileroVADChunkSamples = 4_096
+    public static let sileroVADUnifiedInputSamples = 4_160
+    public static let sileroVADStateDim = 128
+    public static let sileroVADSilenceRMSGate: Float = 0.0018
+    public static let sileroVADSelfTestMaxSilenceProb: Float = 0.15
 
     public static let requiredCoreMLRelativeFiles: [String] = [
         "SenseVoicePreprocessor.mlmodelc/coremldata.bin",
@@ -227,9 +229,10 @@ public final class CoreMLANERunner: @unchecked Sendable {
         "SenseVoiceSmall_int8.mlmodelc/coremldata.bin",
         "SenseVoiceSmall_int8.mlmodelc/model.mil",
         "SenseVoiceSmall_int8.mlmodelc/weights/weight.bin",
-        "silero_vad.mlmodelc/coremldata.bin",
-        "silero_vad.mlmodelc/model.mil",
-        "silero_vad.mlmodelc/weights/weight.bin",
+        "silero-vad-unified-256ms-v6.2.1.mlmodelc/coremldata.bin",
+        "silero-vad-unified-256ms-v6.2.1.mlmodelc/metadata.json",
+        "silero-vad-unified-256ms-v6.2.1.mlmodelc/model.mil",
+        "silero-vad-unified-256ms-v6.2.1.mlmodelc/weights/weight.bin",
         "vocab.json"
     ]
 
@@ -242,6 +245,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
     private let runtimeStatusBox: OSAllocatedUnfairLock<ANERuntimeStatus>
     private let statusObserverBox = OSAllocatedUnfairLock<(@Sendable (ANERuntimeStatus) -> Void)?>(initialState: nil)
     private let unavailableOnHostBox = OSAllocatedUnfairLock(initialState: false)
+    private let warmupPhaseBox = OSAllocatedUnfairLock(initialState: CoreMLWarmupPhase.notStarted)
 
     private static let pcm16kMonoFormat = AVAudioFormat(
         commonFormat: .pcmFormatFloat32,
@@ -251,6 +255,10 @@ public final class CoreMLANERunner: @unchecked Sendable {
     )
 
     private let logger = Logger(subsystem: "com.voxflow.inputmethod.macos", category: "CoreMLANE")
+    private let aneLoaderQueue = DispatchQueue(
+        label: "com.voxflow.ane.loader",
+        qos: .userInitiated
+    )
     private let aneSerialQueue = DispatchQueue(
         label: "com.voxflow.ane.serial",
         qos: .userInteractive
@@ -260,10 +268,15 @@ public final class CoreMLANERunner: @unchecked Sendable {
 
     private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var vadModel: MLModel?
-    private var vadInputBuffer: MLMultiArray?
+    private var vadAudioInput4160: MLMultiArray?
+    private var vadHiddenState: MLMultiArray?
+    private var vadCellState: MLMultiArray?
+    private var vadContext64: [Float] = [Float](repeating: 0.0, count: 64)
+    private var vadPending4096: [Float] = []
+    private var lastCoreMLVADFrameProb: Float = 0.0
+    private var hasEvaluatedCoreMLVADWindow: Bool = false
     private var vadCoreMLDisabled: Bool = false
     private var senseVoicePipeline: SenseVoiceCoreMLPipeline?
-    private var cachedComputePlanCounts: (aneOpCount: Int, totalOpCount: Int)?
     private var coremlANEUnavailableOnHost: Bool = false
     private var logitsFP32ScratchRow: [Float] = [Float](repeating: 0.0, count: 25_056)
 
@@ -363,7 +376,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
         return userCoreMLDir
     }
 
-    /// Verifies that `SenseVoicePreprocessor.mlmodelc`, `SenseVoiceSmall_int8.mlmodelc`, `silero_vad.mlmodelc`, and `vocab.json` exist and are non-empty.
+    /// Verifies that `SenseVoicePreprocessor.mlmodelc`, `SenseVoiceSmall_int8.mlmodelc`, `silero-vad-unified-256ms-v6.2.1.mlmodelc`, and `vocab.json` exist and are non-empty.
     public static func hasCompleteCoreMLBundle(at directory: URL) -> Bool {
         let fm = FileManager.default
         for rel in requiredCoreMLRelativeFiles {
@@ -376,6 +389,20 @@ public final class CoreMLANERunner: @unchecked Sendable {
             }
         }
         return true
+    }
+
+    /// Calibrates the 8-subchunk noisy-OR union probability of `silero-vad-unified-256ms-v6.2.1.mlmodelc` (FluidAudio silence `< 0.70`, speech `>= 0.85`) to per-frame speech probability (`< 0.25` when `u < 0.75`, `>= 0.75` when `u >= 0.80`).
+    public static func calibrateUnifiedSileroVADProbability(_ rawUnionProbability: Float) -> Float {
+        guard rawUnionProbability.isFinite else { return 0.0 }
+        let u = min(1.0, max(0.0, rawUnionProbability))
+        if u < 0.75 {
+            let normalized = u / 0.75
+            return 0.24 * normalized * normalized
+        }
+        if u < 0.80 {
+            return 0.24 + ((u - 0.75) / 0.05) * 0.51
+        }
+        return min(1.0, 0.75 + ((u - 0.80) / 0.20) * 0.25)
     }
 
     /// Verifies `SenseVoicePreprocessor.mlmodelc`, `SenseVoiceSmall_int8.mlmodelc`, and `vocab.json` for ASR loading.
@@ -462,9 +489,16 @@ public final class CoreMLANERunner: @unchecked Sendable {
             explicitDirectory: modelDirectory,
             environment: environment
         )
+        #if arch(arm64)
+        let initialBackend: ANEBackendKind = (speechOverride == nil && Self.hostHasNeuralEngineComputeDevice)
+            ? .warmingUpCoreMLANE
+            : .ncnnSIMD
+        #else
+        let initialBackend: ANEBackendKind = .ncnnSIMD
+        #endif
         self.runtimeStatusBox = OSAllocatedUnfairLock(
             initialState: ANERuntimeStatus(
-                backendKind: .ncnnSIMD,
+                backendKind: initialBackend,
                 chipGeneration: hardwareProfile.chipGeneration
             )
         )
@@ -502,15 +536,37 @@ public final class CoreMLANERunner: @unchecked Sendable {
         runtimeStatus.isCoreMLANEActive
     }
 
-    /// True when `MLComputePlan` reported `aneOpCount == 0` or FP16 `NaN` was observed on this host, forcing `ncnn` fallback.
+    /// True when FP16 `NaN` was observed on this host, forcing `ncnn` fallback.
     public var isCoreMLANEUnavailableOnHost: Bool {
         unavailableOnHostBox.withLock { $0 }
     }
 
+    /// Transitions cold startup state to `.warmingUp` before trigger monitoring begins so `sessionQueue` never blocks on `aned` compilation.
+    public func markWarmupInProgressIfNeeded() {
+        guard speechOverride == nil, !isCoreMLANEUnavailableOnHost else { return }
+        let enteredWarmup = warmupPhaseBox.withLock { phase -> Bool in
+            guard phase == .notStarted else { return false }
+            phase = .warmingUp
+            return true
+        }
+        #if arch(arm64)
+        if enteredWarmup && Self.hostHasNeuralEngineComputeDevice {
+            publishRuntimeStatusLocked(.warmingUpCoreMLANE)
+        }
+        #else
+        _ = enteredWarmup
+        #endif
+    }
+
     /// True when local multilingual SenseVoice ASR is loaded via either CoreML ANE or `ncnn` SIMD.
     public var isMultilingualASRActive: Bool {
-        aneSerialQueue.sync {
-            if ensureSenseVoiceCoreMLLocked() != nil {
+        if speechOverride == nil && warmupPhaseBox.withLock({ $0 == .notStarted }) {
+            aneLoaderQueue.sync {
+                executeBackgroundLoadOnLoaderQueue()
+            }
+        }
+        return aneSerialQueue.sync {
+            if senseVoicePipeline != nil {
                 return true
             }
             return ensureMultilingualASRLocked() != nil
@@ -527,56 +583,12 @@ public final class CoreMLANERunner: @unchecked Sendable {
         }
     }
 
-    /// Warms up CoreML ANE `.mlmodelc` bundles + `MLComputePlan` inspection off `@MainActor`, falling back to `ncnn` SIMD or On-Device `SFSpeechRecognizer`.
+    /// Compiles and pre-warms CoreML ANE `.mlmodelc` bundles on `aneLoaderQueue` without holding `aneSerialQueue`, verifying real ANE execution via a finite bucket-128 prediction.
     public func warmupModels() async {
-        #if arch(arm64)
-        let candidateInfo: (dir: URL, shouldInspect: Bool) = aneSerialQueue.sync {
-            let dir = activeModelDirectoryLocked()
-            let shouldInspect = (speechOverride == nil)
-                && !coremlANEUnavailableOnHost
-                && (senseVoicePipeline == nil)
-                && (cachedComputePlanCounts == nil)
-                && Self.hasCompleteSenseVoiceCoreMLBundle(at: dir)
-            return (dir, shouldInspect)
-        }
-
-        if candidateInfo.shouldInspect {
-            let encoderURL = candidateInfo.dir.appendingPathComponent("SenseVoiceSmall_int8.mlmodelc", isDirectory: true)
-            let planCounts: (aneOpCount: Int, totalOpCount: Int)
-            if Self.hostHasNeuralEngineComputeDevice,
-               let inspected = try? await Self.inspectANEComputePlan(
-                   contentsOf: encoderURL,
-                   computeUnits: .cpuAndNeuralEngine
-               )
-            {
-                planCounts = inspected
-            } else {
-                planCounts = (0, 0)
-            }
-            aneSerialQueue.sync {
-                if cachedComputePlanCounts == nil {
-                    cachedComputePlanCounts = planCounts
-                }
-            }
-        }
-        #endif
-
+        markWarmupInProgressIfNeeded()
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            aneSerialQueue.async { [weak self] in
-                guard let self else {
-                    continuation.resume()
-                    return
-                }
-                self.loadModelsLocked()
-                if self.senseVoicePipeline == nil && self.streamingASRModels.isEmpty && self.finalASRModels.isEmpty {
-                    if self.ensureMultilingualASRLocked() != nil {
-                        self.publishRuntimeStatusLocked(.ncnnSIMD)
-                    } else if self.resolveOnDeviceRecognizerLocked() != nil {
-                        self.publishRuntimeStatusLocked(.speechFrameworkFallback)
-                    } else {
-                        self.publishRuntimeStatusLocked(.ncnnSIMD)
-                    }
-                }
+            aneLoaderQueue.async { [weak self] in
+                self?.executeBackgroundLoadOnLoaderQueue()
                 continuation.resume()
             }
         }
@@ -584,8 +596,10 @@ public final class CoreMLANERunner: @unchecked Sendable {
 
     /// Synchronously forces clean-page CoreML and `IOSurface` eviction (invoked automatically under OS RAM pressure).
     public func evictCleanModelPagesForMemoryPressure() {
-        aneSerialQueue.sync {
-            releaseLoadedResourcesLocked(reason: "manual_or_test_pressure")
+        aneLoaderQueue.sync {
+            aneSerialQueue.sync {
+                releaseLoadedResourcesLocked(reason: "manual_or_test_pressure")
+            }
         }
     }
 
@@ -594,18 +608,47 @@ public final class CoreMLANERunner: @unchecked Sendable {
         aneSerialQueue.sync { evictedCountUnderPressure }
     }
 
-    /// Stage 0 Silero VAD callback (`VfVadProbFn`): evaluates a 32 ms (`512`-sample @ 16 kHz) frame on CoreML ANE or `ncnn` fallback.
+    /// Stage 0 Silero VAD callback (`VfVadProbFn`): evaluates a 32 ms (`512`-sample @ 16 kHz) frame using stateful `silero-vad-unified-256ms-v6.2.1.mlmodelc`, instant spectral VAD while warming up, or `ncnn` fallback.
     public func evaluateVADProbability(pcm: UnsafeBufferPointer<Float>, sampleRateHz: UInt32) -> Float {
         guard !pcm.isEmpty else { return 0.0 }
         return aneSerialQueue.sync {
-            if vadModel == nil && !vadCoreMLDisabled {
+            let samples16k = resampleTo16kHzIfNeeded(pcm: pcm, sampleRateHz: sampleRateHz)
+            guard !samples16k.isEmpty else { return 0.0 }
+
+            var meanSquare: Float = 0.0
+            samples16k.withUnsafeBufferPointer { buf in
+                if let base = buf.baseAddress {
+                    vDSP_measqv(base, 1, &meanSquare, vDSP_Length(buf.count))
+                }
+            }
+            let frameRMS = sqrtf(max(0.0, meanSquare))
+            let isBelowSilenceGate = frameRMS < Self.sileroVADSilenceRMSGate
+            let isWarmingUp = warmupPhaseBox.withLock { $0 == .warmingUp }
+
+            if vadModel == nil && !vadCoreMLDisabled && !isWarmingUp {
                 tryLoadVADLocked()
             }
+
             if let model = vadModel,
-               let prob = runCoreMLVADLocked(model: model, pcm: pcm, sampleRateHz: sampleRateHz)
+               let prob = runCoreMLVADLocked(
+                   model: model,
+                   samples16k: samples16k,
+                   rawPCM: pcm,
+                   sampleRateHz: sampleRateHz,
+                   isBelowSilenceGate: isBelowSilenceGate
+               )
             {
                 return min(1.0, max(0.0, prob))
             }
+
+            if isWarmingUp && vadModel == nil {
+                appendPendingSamplesDuringWarmupLocked(samples16k)
+                if isBelowSilenceGate {
+                    return 0.0
+                }
+                return computeSpectralEnergyVADLocked(pcm: pcm, sampleRateHz: sampleRateHz)
+            }
+
             if speechOverride == nil && senseVoicePipeline == nil,
                let handle = multilingualASRHandle ?? ensureMultilingualASRLocked()
             {
@@ -617,15 +660,21 @@ public final class CoreMLANERunner: @unchecked Sendable {
                     sampleRateHz,
                     &prob
                 )
+                if isBelowSilenceGate {
+                    return 0.0
+                }
                 if rc == Int32(VF_OK.rawValue) {
                     return min(1.0, max(0.0, prob))
                 }
+            }
+            if isBelowSilenceGate {
+                return 0.0
             }
             return computeSpectralEnergyVADLocked(pcm: pcm, sampleRateHz: sampleRateHz)
         }
     }
 
-    /// Resets streaming state, active `SFSpeechAudioBufferRecognitionRequest`, and utterance PCM accumulator (`VfStreamResetFn`).
+    /// Resets streaming state, stateful 256ms Silero VAD LSTM state, active `SFSpeechAudioBufferRecognitionRequest`, and utterance PCM accumulator (`VfStreamResetFn`).
     public func resetStream() {
         aneSerialQueue.sync {
             activeSpeechSession?.cancel()
@@ -634,10 +683,9 @@ public final class CoreMLANERunner: @unchecked Sendable {
             pendingStreamingPCM.removeAll(keepingCapacity: true)
             samplesAtLastPartialPass = 0
             latestPartialText = ""
+            resetStatefulVADLocked()
             speechOverride?.onReset()
-            if speechOverride == nil && senseVoicePipeline == nil && !hasLegacyCustomCoreMLASRLocked(),
-               let handle = multilingualASRHandle ?? ensureMultilingualASRLocked()
-            {
+            if let handle = multilingualASRHandle {
                 _ = vf_multilingual_asr_reset(handle)
             }
             if #available(macOS 15.0, *), let store = stateStoreBox as? StatefulANESnapshotStore,
@@ -648,9 +696,14 @@ public final class CoreMLANERunner: @unchecked Sendable {
         }
     }
 
-    /// Path A Streaming ASR callback (`VfStreamPushPcmFn`): runs sliding-window CoreML ANE (`<= 7.5 s` bucket 128), `ncnn` Bilingual Zipformer, or On-Device `SFSpeechRecognizer`.
+    /// Path A Streaming ASR callback (`VfStreamPushPcmFn`): buffers zero-drop PCM while `aned` warms up, then runs sliding-window CoreML ANE (`<= 7.5 s` bucket 128), `ncnn` Bilingual Zipformer, or On-Device `SFSpeechRecognizer`.
     public func pushStreamingPCM(pcm: UnsafeBufferPointer<Float>, sampleRateHz: UInt32) -> String {
         guard !pcm.isEmpty else { return "" }
+        if speechOverride == nil && warmupPhaseBox.withLock({ $0 == .notStarted }) {
+            aneLoaderQueue.sync {
+                executeBackgroundLoadOnLoaderQueue()
+            }
+        }
         return aneSerialQueue.sync {
             let normalized = resampleTo16kHzIfNeeded(pcm: pcm, sampleRateHz: sampleRateHz)
             if let override = speechOverride {
@@ -661,7 +714,12 @@ public final class CoreMLANERunner: @unchecked Sendable {
                 return latestPartialText
             }
 
-            if let pipeline = ensureSenseVoiceCoreMLLocked() {
+            if senseVoicePipeline == nil && warmupPhaseBox.withLock({ $0 == .warmingUp }) {
+                accumulatedSegmentPCM.append(contentsOf: normalized)
+                return latestPartialText
+            }
+
+            if let pipeline = senseVoicePipeline {
                 accumulatedSegmentPCM.append(contentsOf: normalized)
                 guard accumulatedSegmentPCM.count >= Self.senseVoiceStreamingMinStepSamples,
                       (accumulatedSegmentPCM.count - samplesAtLastPartialPass) >= Self.senseVoiceStreamingMinStepSamples
@@ -733,7 +791,17 @@ public final class CoreMLANERunner: @unchecked Sendable {
 
     /// Path B Final Utterance ASR callback (`VfFinalTranscribeFn`): runs CoreML ANE `SenseVoiceSmall_int8.mlmodelc`, `ncnn` `SenseVoiceSmall`, or On-Device `SFSpeechRecognizer`.
     public func transcribeFinalUtterance() -> String {
-        aneSerialQueue.sync {
+        if speechOverride == nil {
+            let phase = warmupPhaseBox.withLock { $0 }
+            if phase == .notStarted {
+                aneLoaderQueue.sync {
+                    executeBackgroundLoadOnLoaderQueue()
+                }
+            } else if phase == .warmingUp {
+                aneLoaderQueue.sync {}
+            }
+        }
+        return aneSerialQueue.sync {
             defer {
                 pendingStreamingPCM.removeAll(keepingCapacity: true)
                 samplesAtLastPartialPass = 0
@@ -746,7 +814,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
                 return resolved
             }
 
-            if let pipeline = ensureSenseVoiceCoreMLLocked() {
+            if let pipeline = senseVoicePipeline {
                 guard !accumulatedSegmentPCM.isEmpty else {
                     return latestPartialText
                 }
@@ -786,7 +854,13 @@ public final class CoreMLANERunner: @unchecked Sendable {
                let handle = multilingualASRHandle ?? ensureMultilingualASRLocked()
             {
                 publishRuntimeStatusLocked(.ncnnSIMD)
-                accumulatedSegmentPCM.removeAll(keepingCapacity: true)
+                if !accumulatedSegmentPCM.isEmpty {
+                    let bufferedCopy = accumulatedSegmentPCM
+                    accumulatedSegmentPCM.removeAll(keepingCapacity: true)
+                    bufferedCopy.withUnsafeBufferPointer { buf in
+                        _ = pushToMultilingualASRLocked(handle: handle, pcm: buf, sampleRateHz: 16_000)
+                    }
+                }
                 let recognized = finalizeMultilingualASRLocked(handle: handle)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 let resolved = recognized.isEmpty ? latestPartialText : recognized
@@ -1257,7 +1331,10 @@ public final class CoreMLANERunner: @unchecked Sendable {
         default:
             return senseVoiceDefaultBuckets
         }
-        let buckets = Set(shapes.compactMap { $0.count == 3 ? $0[1].intValue : nil }).sorted()
+        // SenseVoiceSmall_int8.mlmodelc bucket 1800 (1804x1804 SANM attention) exceeds ANE SRAM tile limits and spills to CPU where FP16 activations overflow to NaN; cap runtime buckets at <= 1024.
+        let buckets = Set(shapes.compactMap { $0.count == 3 ? $0[1].intValue : nil })
+            .filter { $0 > 0 && $0 <= senseVoiceMaxANEBucketFrames }
+            .sorted()
         return buckets.isEmpty ? senseVoiceDefaultBuckets : buckets
     }
 
@@ -1440,104 +1517,273 @@ public final class CoreMLANERunner: @unchecked Sendable {
         publishRuntimeStatusLocked(.ncnnSIMD)
     }
 
-    private func ensureSenseVoiceCoreMLLocked() -> SenseVoiceCoreMLPipeline? {
-        #if arch(arm64)
-        guard speechOverride == nil, !coremlANEUnavailableOnHost else {
-            return nil
-        }
-        if let existing = senseVoicePipeline {
-            return existing
-        }
-        let dir = activeModelDirectoryLocked()
-        guard Self.hasCompleteSenseVoiceCoreMLBundle(at: dir) else {
-            return nil
+    private func executeBackgroundLoadOnLoaderQueue() {
+        let snapshot: (
+            dir: URL,
+            hasPipeline: Bool,
+            hasVAD: Bool,
+            vadDisabled: Bool,
+            unavailable: Bool
+        ) = aneSerialQueue.sync {
+            (
+                activeModelDirectoryLocked(),
+                senseVoicePipeline != nil,
+                vadModel != nil,
+                vadCoreMLDisabled,
+                coremlANEUnavailableOnHost
+            )
         }
 
-        let encoderURL = dir.appendingPathComponent("SenseVoiceSmall_int8.mlmodelc", isDirectory: true)
+        if speechOverride == nil && !snapshot.hasPipeline && !snapshot.unavailable {
+            warmupPhaseBox.withLock { $0 = .warmingUp }
+            #if arch(arm64)
+            if Self.hostHasNeuralEngineComputeDevice && Self.hasCompleteSenseVoiceCoreMLBundle(at: snapshot.dir) {
+                publishRuntimeStatusLocked(.warmingUpCoreMLANE)
+            }
+            #endif
+        }
+
+        var loadedPipeline: SenseVoiceCoreMLPipeline?
+        var aneWarmupDetectedNaN = false
+
+        #if arch(arm64)
+        if speechOverride == nil,
+           !snapshot.unavailable,
+           !snapshot.hasPipeline,
+           Self.hostHasNeuralEngineComputeDevice,
+           Self.hasCompleteSenseVoiceCoreMLBundle(at: snapshot.dir)
+        {
+            switch Self.loadAndVerifySenseVoiceCoreMLPipeline(at: snapshot.dir, logger: logger) {
+            case .ready(let pipeline):
+                loadedPipeline = pipeline
+            case .nanDetected:
+                aneWarmupDetectedNaN = true
+            case .failed:
+                break
+            }
+        }
+        #endif
+
+        var loadedVADModel: MLModel?
+        var disableCoreMLVAD = false
+        if !snapshot.hasVAD && !snapshot.vadDisabled {
+            let unifiedURL = snapshot.dir.appendingPathComponent(Self.sileroVADUnifiedBundleName, isDirectory: true)
+            if FileManager.default.fileExists(atPath: unifiedURL.path) {
+                let units: MLComputeUnits = Self.hostHasNeuralEngineComputeDevice ? .cpuAndNeuralEngine : .cpuOnly
+                if let verified = Self.loadAndSelfTestUnifiedSileroVAD(
+                    at: unifiedURL,
+                    computeUnits: units,
+                    logger: logger
+                ) {
+                    loadedVADModel = verified
+                } else {
+                    disableCoreMLVAD = true
+                }
+            } else {
+                let legacyURL = snapshot.dir.appendingPathComponent("SileroVAD.mlmodelc", isDirectory: true)
+                if FileManager.default.fileExists(atPath: legacyURL.path) {
+                    let cfg = hardwareProfile.makeModelConfiguration()
+                    loadedVADModel = try? MLModel(contentsOf: legacyURL, configuration: cfg)
+                }
+            }
+        }
+
+        aneSerialQueue.sync {
+            if disableCoreMLVAD {
+                vadModel = nil
+                vadCoreMLDisabled = true
+            } else if let vad = loadedVADModel, vadModel == nil, !vadCoreMLDisabled {
+                vadModel = vad
+            }
+
+            if aneWarmupDetectedNaN {
+                markCoreMLANEUnavailableLocked(reason: "SenseVoiceSmall_int8 bucket-128 warmup produced NaN")
+            } else if let pipeline = loadedPipeline {
+                senseVoicePipeline = pipeline
+                if let handle = multilingualASRHandle {
+                    vf_multilingual_asr_destroy(handle)
+                    multilingualASRHandle = nil
+                }
+                publishRuntimeStatusLocked(.coremlANE)
+                logger.info("Loaded CoreML ANE SenseVoiceSmall INT8 and verified finite bucket-128 prediction")
+            }
+
+            for bucket in StreamingASRChunkBucket.allCases {
+                tryLoadStreamingBucketLocked(bucket)
+            }
+            for bucket in FinalASRWindowBucket.allCases {
+                tryLoadFinalBucketLocked(bucket)
+            }
+            for bucket in PolishTokenBucket.allCases {
+                tryLoadEditTaggerBucketLocked(bucket)
+                if hardwareProfile.supportsTier3SpeculativeSLM {
+                    tryLoadPolishSLMBucketLocked(bucket)
+                }
+            }
+
+            warmupPhaseBox.withLock { $0 = .finished }
+
+            if senseVoicePipeline == nil && streamingASRModels.isEmpty && finalASRModels.isEmpty {
+                if ensureMultilingualASRLocked() != nil {
+                    publishRuntimeStatusLocked(.ncnnSIMD)
+                } else if resolveOnDeviceRecognizerLocked() != nil {
+                    publishRuntimeStatusLocked(.speechFrameworkFallback)
+                } else {
+                    publishRuntimeStatusLocked(.ncnnSIMD)
+                }
+            }
+        }
+    }
+
+    // FluidAudio SenseVoice hardware law: SenseVoiceSmall_int8.mlmodelc produces 0 NaN on the Apple Neural Engine and all-NaN when CoreML spills to CPU/GPU; executing one real bucket-128 prediction both pre-warms aned and proves ANE execution without hitting DefaultShapes [1, 1800, 560].
+    private static func loadAndVerifySenseVoiceCoreMLPipeline(
+        at dir: URL,
+        logger: Logger
+    ) -> SenseVoicePipelineLoadResult {
+        let cpuConfig = MLModelConfiguration()
+        cpuConfig.computeUnits = .cpuOnly
         let aneConfig = MLModelConfiguration()
         aneConfig.computeUnits = .cpuAndNeuralEngine
 
-        let planCounts: (aneOpCount: Int, totalOpCount: Int)
-        if let cached = cachedComputePlanCounts {
-            planCounts = cached
-        } else {
-            planCounts = Self.inspectANEComputePlanBlocking(contentsOf: encoderURL, configuration: aneConfig)
-            cachedComputePlanCounts = planCounts
-        }
-
-        // FluidAudio SenseVoice erratum: FP16 activations in SenseVoiceSmall_int8.mlmodelc overflow to NaN if CoreML falls back to CPU/GPU when no Neural Engine is present.
-        guard planCounts.aneOpCount > 0 else {
-            markCoreMLANEUnavailableLocked(
-                reason: "MLComputePlan scheduled 0/\(planCounts.totalOpCount) operations on Neural Engine"
-            )
-            return nil
-        }
-
-        let cpuConfig = MLModelConfiguration()
-        cpuConfig.computeUnits = .cpuOnly
         let preprocURL = dir.appendingPathComponent("SenseVoicePreprocessor.mlmodelc", isDirectory: true)
+        let encoderURL = dir.appendingPathComponent("SenseVoiceSmall_int8.mlmodelc", isDirectory: true)
         let vocabURL = dir.appendingPathComponent("vocab.json", isDirectory: false)
 
         do {
             let preproc = try MLModel(contentsOf: preprocURL, configuration: cpuConfig)
             let encoder = try MLModel(contentsOf: encoderURL, configuration: aneConfig)
-            let vocab = try Self.loadSenseVoiceVocabulary(from: vocabURL)
-            let buckets = Self.extractEncoderBuckets(from: encoder)
-            let pipeline = SenseVoiceCoreMLPipeline(
-                directory: dir,
-                preprocessor: preproc,
-                encoderInt8: encoder,
-                vocabulary: vocab,
-                encoderBuckets: buckets,
-                aneOpCount: planCounts.aneOpCount,
-                totalOpCount: planCounts.totalOpCount
+            let vocab = try loadSenseVoiceVocabulary(from: vocabURL)
+            let buckets = extractEncoderBuckets(from: encoder)
+            let warmupBucket = buckets.first(where: { $0 >= senseVoiceWarmupBucketFrames })
+                ?? buckets.first
+                ?? senseVoiceWarmupBucketFrames
+
+            let warmupSamples = [Float](repeating: 0.0, count: senseVoiceMinWaveformSamples)
+            let waveform = try makeScaledPreprocessorWaveform(samples16k: warmupSamples)
+            let preprocInput = try MLDictionaryFeatureProvider(
+                dictionary: ["waveform": MLFeatureValue(multiArray: waveform)]
             )
-            senseVoicePipeline = pipeline
-            if vadModel == nil && !vadCoreMLDisabled {
-                tryLoadVADLocked()
+            let preprocOutput = try preproc.prediction(from: preprocInput)
+            guard let features = preprocOutput.featureValue(for: "features")?.multiArrayValue,
+                  features.shape.count == 3,
+                  features.shape[1].intValue > 0
+            else {
+                logger.error("SenseVoicePreprocessor warmup prediction returned invalid features")
+                return .failed
             }
-            if let handle = multilingualASRHandle {
-                vf_multilingual_asr_destroy(handle)
-                multilingualASRHandle = nil
+
+            let validFrames = min(warmupBucket, features.shape[1].intValue)
+            let speech = try copyFeaturesToPaddedSpeechBucket(
+                features: features,
+                frameOffset: 0,
+                validFrames: validFrames,
+                bucketFrames: warmupBucket,
+                featureDim: senseVoiceFeatureDim
+            )
+            let encoderInput = try MLDictionaryFeatureProvider(dictionary: [
+                "speech": MLFeatureValue(multiArray: speech),
+                "speech_lengths": MLFeatureValue(multiArray: try makeInt32ScalarMultiArray(Int32(validFrames))),
+                "language": MLFeatureValue(multiArray: try makeInt32ScalarMultiArray(senseVoiceLanguageAutoID)),
+                "textnorm": MLFeatureValue(multiArray: try makeInt32ScalarMultiArray(senseVoiceTextNormWithITNID))
+            ])
+            let encoderOutput = try encoder.prediction(from: encoderInput)
+            guard let logits = encoderOutput.featureValue(for: "ctc_logits")?.multiArrayValue else {
+                logger.error("SenseVoiceSmall_int8 bucket-\(warmupBucket, privacy: .public) warmup returned no ctc_logits")
+                return .failed
             }
-            publishRuntimeStatusLocked(
-                .coremlANE(
-                    aneOpCount: planCounts.aneOpCount,
-                    totalOpCount: planCounts.totalOpCount
+
+            var scratchRow = [Float](repeating: 0.0, count: vocab.count)
+            switch argmaxSenseVoiceLogits(
+                logits: logits,
+                validFrames: validFrames + senseVoiceQueryTokenFrames,
+                vocabularyCount: vocab.count,
+                scratchRow: &scratchRow
+            ) {
+            case .ok:
+                return .ready(
+                    SenseVoiceCoreMLPipeline(
+                        directory: dir,
+                        preprocessor: preproc,
+                        encoderInt8: encoder,
+                        vocabulary: vocab,
+                        encoderBuckets: buckets
+                    )
                 )
-            )
-            logger.info("Loaded CoreML ANE SenseVoiceSmall INT8 (\(planCounts.aneOpCount, privacy: .public)/\(planCounts.totalOpCount, privacy: .public) ops on Neural Engine)")
-            return pipeline
+            case .nanOrInfiniteDetected:
+                return .nanDetected
+            case .invalidShape:
+                return .failed
+            }
         } catch {
             logger.error("Failed loading CoreML ANE SenseVoiceSmall pipeline: \(error.localizedDescription, privacy: .public)")
-            return nil
+            return .failed
         }
-        #else
-        return nil
-        #endif
     }
 
-    private static func inspectANEComputePlanBlocking(
-        contentsOf compiledModelURL: URL,
-        configuration: MLModelConfiguration
-    ) -> (aneOpCount: Int, totalOpCount: Int) {
-        guard hostHasNeuralEngineComputeDevice else {
-            return (0, 0)
+    private static func loadAndSelfTestUnifiedSileroVAD(
+        at url: URL,
+        computeUnits: MLComputeUnits,
+        logger: Logger
+    ) -> MLModel? {
+        let config = MLModelConfiguration()
+        config.computeUnits = computeUnits
+        guard let model = try? MLModel(contentsOf: url, configuration: config),
+              model.modelDescription.inputDescriptionsByName["audio_input"] != nil,
+              let audioInput = try? makeZeroed2DFloat32Array(cols: sileroVADUnifiedInputSamples),
+              var hidden = try? makeZeroed2DFloat32Array(cols: sileroVADStateDim),
+              var cell = try? makeZeroed2DFloat32Array(cols: sileroVADStateDim)
+        else {
+            logger.warning("Failed loading \(sileroVADUnifiedBundleName, privacy: .public); using fallback VAD")
+            return nil
         }
-        let semaphore = DispatchSemaphore(value: 0)
-        let box = ComputePlanResultBox()
-        let units = configuration.computeUnits
-        Task.detached(priority: .userInitiated) {
-            if let result = try? await Self.inspectANEComputePlan(
-                contentsOf: compiledModelURL,
-                computeUnits: units
-            ) {
-                box.store(result)
+
+        for windowIndex in 0..<2 {
+            guard let provider = try? MLDictionaryFeatureProvider(dictionary: [
+                "audio_input": MLFeatureValue(multiArray: audioInput),
+                "hidden_state": MLFeatureValue(multiArray: hidden),
+                "cell_state": MLFeatureValue(multiArray: cell)
+            ]),
+            let out = try? model.prediction(from: provider),
+            let vadOut = out.featureValue(for: "vad_output")?.multiArrayValue,
+            vadOut.count > 0,
+            let nextHidden = out.featureValue(for: "new_hidden_state")?.multiArrayValue,
+            let nextCell = out.featureValue(for: "new_cell_state")?.multiArrayValue
+            else {
+                logger.warning("Unified Silero VAD load-time self-test failed on window \(windowIndex, privacy: .public)")
+                return nil
             }
-            semaphore.signal()
+            let rawUnion = vadOut[0].floatValue
+            let calibrated = calibrateUnifiedSileroVADProbability(rawUnion)
+            guard rawUnion.isFinite, rawUnion >= 0.0, rawUnion <= 1.0, calibrated < sileroVADSelfTestMaxSilenceProb else {
+                logger.warning("Unified Silero VAD failed silence self-test (raw=\(rawUnion, privacy: .public), calibrated=\(calibrated, privacy: .public))")
+                return nil
+            }
+            hidden = nextHidden
+            cell = nextCell
         }
-        _ = semaphore.wait(timeout: .now() + .seconds(30))
-        return box.load()
+
+        return model
+    }
+
+    private static func makeZeroed2DFloat32Array(cols: Int) throws -> MLMultiArray {
+        let array = try MLMultiArray(shape: [1, NSNumber(value: cols)], dataType: .float32)
+        zero2DFloat32Array(array)
+        return array
+    }
+
+    private static func zero2DFloat32Array(_ array: MLMultiArray) {
+        guard array.shape.count == 2 else { return }
+        let cols = array.shape[1].intValue
+        guard cols > 0 else { return }
+        let s1 = array.strides[1].intValue
+        let ptr = array.dataPointer.assumingMemoryBound(to: Float.self)
+        if s1 == 1 {
+            memset(ptr, 0, cols * MemoryLayout<Float>.size)
+        } else {
+            for idx in 0..<cols {
+                ptr[idx * s1] = 0.0
+            }
+        }
     }
 
     private func transcribeSenseVoiceCoreMLUtteranceLocked(
@@ -1599,7 +1845,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
         }
 
         let buckets = pipeline.encoderBuckets
-        let maxBucket = buckets.last ?? 1_800
+        let maxBucket = buckets.last ?? Self.senseVoiceMaxANEBucketFrames
         var decodedSegments: [String] = []
         var frameOffset = 0
 
@@ -1896,13 +2142,17 @@ public final class CoreMLANERunner: @unchecked Sendable {
 
     private func releaseLoadedResourcesLocked(reason: String) {
         vadModel = nil
-        vadInputBuffer = nil
+        vadAudioInput4160 = nil
+        vadHiddenState = nil
+        vadCellState = nil
+        resetStatefulVADLocked()
         senseVoicePipeline = nil
         streamingASRModels.removeAll()
         finalASRModels.removeAll()
         editTaggerModels.removeAll()
         polishSLMModels.removeAll()
         pingPongPools.removeAll()
+        warmupPhaseBox.withLock { $0 = .notStarted }
         if let handle = multilingualASRHandle {
             vf_multilingual_asr_destroy(handle)
             multilingualASRHandle = nil
@@ -1915,22 +2165,30 @@ public final class CoreMLANERunner: @unchecked Sendable {
         logger.notice("Evicted CoreML ANE clean model pages on OS memory pressure (\(reason, privacy: .public))")
     }
 
-    private func loadModelsLocked() {
-        _ = ensureSenseVoiceCoreMLLocked()
-        if !vadCoreMLDisabled {
-            tryLoadVADLocked()
+    private func resetStatefulVADLocked() {
+        vadContext64 = [Float](repeating: 0.0, count: Self.sileroVADContextSamples)
+        vadPending4096.removeAll(keepingCapacity: true)
+        if let hidden = vadHiddenState {
+            Self.zero2DFloat32Array(hidden)
         }
-        for bucket in StreamingASRChunkBucket.allCases {
-            tryLoadStreamingBucketLocked(bucket)
+        if let cell = vadCellState {
+            Self.zero2DFloat32Array(cell)
         }
-        for bucket in FinalASRWindowBucket.allCases {
-            tryLoadFinalBucketLocked(bucket)
-        }
-        for bucket in PolishTokenBucket.allCases {
-            tryLoadEditTaggerBucketLocked(bucket)
-            if hardwareProfile.supportsTier3SpeculativeSLM {
-                tryLoadPolishSLMBucketLocked(bucket)
+        lastCoreMLVADFrameProb = 0.0
+        hasEvaluatedCoreMLVADWindow = false
+    }
+
+    private func appendPendingSamplesDuringWarmupLocked(_ samples16k: [Float]) {
+        vadPending4096.append(contentsOf: samples16k)
+        if vadPending4096.count > Self.sileroVADChunkSamples {
+            let overflow = vadPending4096.count - Self.sileroVADChunkSamples
+            if overflow >= Self.sileroVADContextSamples {
+                vadContext64 = Array(vadPending4096[(overflow - Self.sileroVADContextSamples)..<overflow])
+            } else {
+                let keepFromPrev = Self.sileroVADContextSamples - overflow
+                vadContext64 = Array(vadContext64.suffix(keepFromPrev)) + Array(vadPending4096.prefix(overflow))
             }
+            vadPending4096.removeFirst(overflow)
         }
     }
 
@@ -1957,15 +2215,21 @@ public final class CoreMLANERunner: @unchecked Sendable {
 
     private func tryLoadVADLocked() {
         guard vadModel == nil, !vadCoreMLDisabled else { return }
-        #if arch(arm64)
-        if let sileroANE = loadCompiledModelLocked(
-            named: "silero_vad.mlmodelc",
-            computeUnits: .cpuAndNeuralEngine
-        ) {
-            vadModel = sileroANE
+        let dir = activeModelDirectoryLocked()
+        let unifiedURL = dir.appendingPathComponent(Self.sileroVADUnifiedBundleName, isDirectory: true)
+        if FileManager.default.fileExists(atPath: unifiedURL.path) {
+            let units: MLComputeUnits = Self.hostHasNeuralEngineComputeDevice ? .cpuAndNeuralEngine : .cpuOnly
+            if let verified = Self.loadAndSelfTestUnifiedSileroVAD(
+                at: unifiedURL,
+                computeUnits: units,
+                logger: logger
+            ) {
+                vadModel = verified
+                return
+            }
+            vadCoreMLDisabled = true
             return
         }
-        #endif
         vadModel = loadCompiledModelLocked(named: "SileroVAD.mlmodelc")
     }
 
@@ -2030,87 +2294,129 @@ public final class CoreMLANERunner: @unchecked Sendable {
 
     private func runCoreMLVADLocked(
         model: MLModel,
-        pcm: UnsafeBufferPointer<Float>,
-        sampleRateHz: UInt32
+        samples16k: [Float],
+        rawPCM: UnsafeBufferPointer<Float>,
+        sampleRateHz: UInt32,
+        isBelowSilenceGate: Bool
     ) -> Float? {
-        if model.modelDescription.inputDescriptionsByName["audio_chunk"] != nil {
-            let samples16k = resampleTo16kHzIfNeeded(pcm: pcm, sampleRateHz: sampleRateHz)
-            guard !samples16k.isEmpty else { return 0.0 }
-            let inputArray: MLMultiArray
-            if let cached = vadInputBuffer {
-                inputArray = cached
-            } else if let allocated = try? MLMultiArray(
-                shape: [1, NSNumber(value: Self.sileroVADWindowSamples)],
-                dataType: .float32
-            ) {
-                vadInputBuffer = allocated
-                inputArray = allocated
-            } else {
-                return nil
-            }
+        if model.modelDescription.inputDescriptionsByName["audio_input"] != nil {
+            vadPending4096.append(contentsOf: samples16k)
 
-            let stride1 = inputArray.strides[1].intValue
-            let dst = inputArray.dataPointer.assumingMemoryBound(to: Float.self)
-            var maxProb: Float = 0.0
-            var evaluatedAny = false
-            var offset = 0
+            while vadPending4096.count >= Self.sileroVADChunkSamples {
+                let audioArray: MLMultiArray
+                if let cached = vadAudioInput4160 {
+                    audioArray = cached
+                } else if let allocated = try? Self.makeZeroed2DFloat32Array(cols: Self.sileroVADUnifiedInputSamples) {
+                    vadAudioInput4160 = allocated
+                    audioArray = allocated
+                } else {
+                    return nil
+                }
 
-            while offset < samples16k.count {
-                let copyCount = min(Self.sileroVADWindowSamples, samples16k.count - offset)
+                let hiddenArray: MLMultiArray
+                if let cached = vadHiddenState {
+                    hiddenArray = cached
+                } else if let allocated = try? Self.makeZeroed2DFloat32Array(cols: Self.sileroVADStateDim) {
+                    vadHiddenState = allocated
+                    hiddenArray = allocated
+                } else {
+                    return nil
+                }
+
+                let cellArray: MLMultiArray
+                if let cached = vadCellState {
+                    cellArray = cached
+                } else if let allocated = try? Self.makeZeroed2DFloat32Array(cols: Self.sileroVADStateDim) {
+                    vadCellState = allocated
+                    cellArray = allocated
+                } else {
+                    return nil
+                }
+
+                let stride1 = audioArray.strides[1].intValue
+                let dst = audioArray.dataPointer.assumingMemoryBound(to: Float.self)
                 if stride1 == 1 {
-                    samples16k.withUnsafeBufferPointer { src in
-                        if let base = src.baseAddress {
-                            memcpy(dst, base.advanced(by: offset), copyCount * MemoryLayout<Float>.size)
+                    vadContext64.withUnsafeBufferPointer { ctxBuf in
+                        if let ctxBase = ctxBuf.baseAddress {
+                            memcpy(dst, ctxBase, Self.sileroVADContextSamples * MemoryLayout<Float>.size)
                         }
                     }
-                    if copyCount < Self.sileroVADWindowSamples {
-                        memset(
-                            dst.advanced(by: copyCount),
-                            0,
-                            (Self.sileroVADWindowSamples - copyCount) * MemoryLayout<Float>.size
-                        )
+                    vadPending4096.withUnsafeBufferPointer { pendBuf in
+                        if let pendBase = pendBuf.baseAddress {
+                            memcpy(
+                                dst.advanced(by: Self.sileroVADContextSamples),
+                                pendBase,
+                                Self.sileroVADChunkSamples * MemoryLayout<Float>.size
+                            )
+                        }
                     }
                 } else {
-                    for i in 0..<copyCount {
-                        dst[i * stride1] = samples16k[offset + i]
+                    for idx in 0..<Self.sileroVADContextSamples {
+                        dst[idx * stride1] = vadContext64[idx]
                     }
-                    for i in copyCount..<Self.sileroVADWindowSamples {
-                        dst[i * stride1] = 0.0
+                    for idx in 0..<Self.sileroVADChunkSamples {
+                        dst[(Self.sileroVADContextSamples + idx) * stride1] = vadPending4096[idx]
                     }
                 }
 
-                guard let provider = try? MLDictionaryFeatureProvider(
-                    dictionary: ["audio_chunk": MLFeatureValue(multiArray: inputArray)]
-                ),
+                let tailStart = Self.sileroVADChunkSamples - Self.sileroVADContextSamples
+                vadContext64 = Array(vadPending4096[tailStart..<Self.sileroVADChunkSamples])
+                vadPending4096.removeFirst(Self.sileroVADChunkSamples)
+
+                guard let provider = try? MLDictionaryFeatureProvider(dictionary: [
+                    "audio_input": MLFeatureValue(multiArray: audioArray),
+                    "hidden_state": MLFeatureValue(multiArray: hiddenArray),
+                    "cell_state": MLFeatureValue(multiArray: cellArray)
+                ]),
                 let out = try? model.prediction(from: provider),
-                let probArray = out.featureValue(for: "vad_probability")?.multiArrayValue,
-                probArray.count > 0
+                let probArray = out.featureValue(for: "vad_output")?.multiArrayValue,
+                probArray.count > 0,
+                let nextHidden = out.featureValue(for: "new_hidden_state")?.multiArrayValue,
+                let nextCell = out.featureValue(for: "new_cell_state")?.multiArrayValue
                 else {
+                    vadModel = nil
+                    vadAudioInput4160 = nil
+                    vadHiddenState = nil
+                    vadCellState = nil
+                    vadCoreMLDisabled = true
+                    logger.warning("Unified Silero VAD prediction failed; switching to fallback VAD")
                     return nil
                 }
 
-                let prob = probArray[0].floatValue
-                guard prob.isFinite else {
+                let rawUnionProb = probArray[0].floatValue
+                guard rawUnionProb.isFinite else {
                     vadModel = nil
-                    vadInputBuffer = nil
+                    vadAudioInput4160 = nil
+                    vadHiddenState = nil
+                    vadCellState = nil
                     vadCoreMLDisabled = true
-                    logger.warning("silero_vad.mlmodelc returned non-finite probability; switching to fallback VAD")
+                    logger.warning("Unified Silero VAD returned non-finite probability; switching to fallback VAD")
                     return nil
                 }
-                evaluatedAny = true
-                if prob > maxProb {
-                    maxProb = prob
-                }
-                offset += Self.sileroVADWindowSamples
+
+                vadHiddenState = nextHidden
+                vadCellState = nextCell
+                lastCoreMLVADFrameProb = Self.calibrateUnifiedSileroVADProbability(rawUnionProb)
+                hasEvaluatedCoreMLVADWindow = true
             }
-            return evaluatedAny ? maxProb : nil
+
+            if isBelowSilenceGate {
+                return 0.0
+            }
+            if hasEvaluatedCoreMLVADWindow {
+                return lastCoreMLVADFrameProb
+            }
+            return computeSpectralEnergyVADLocked(pcm: rawPCM, sampleRateHz: sampleRateHz)
         }
 
-        guard let slot = try? acquireDMASlotLocked(channels: 1, logicalSequence: pcm.count) else {
+        if isBelowSilenceGate {
+            return 0.0
+        }
+        guard let slot = try? acquireDMASlotLocked(channels: 1, logicalSequence: rawPCM.count) else {
             return nil
         }
-        try? slot.writeChannelMajorFP16(activeSequence: pcm.count) { _, seq in
-            pcm[seq]
+        try? slot.writeChannelMajorFP16(activeSequence: rawPCM.count) { _, seq in
+            rawPCM[seq]
         }
         guard let provider = try? MLDictionaryFeatureProvider(
             dictionary: ["pcm_bc1s": MLFeatureValue(multiArray: slot.multiArray)]

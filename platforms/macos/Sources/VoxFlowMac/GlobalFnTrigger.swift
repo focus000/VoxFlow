@@ -97,8 +97,7 @@ public enum MacTriggerShortcut: Codable, Equatable, Hashable, Sendable {
 
     /// Accessibility button title shown when `AXIsProcessTrusted()` is false.
     public var enableAccessibilityButtonTitle: String {
-        let keyName = (self == .fnHold) ? "Fn" : shortLabel
-        return "Enable Global \(keyName) Shortcut"
+        "Enable Auto-Paste (Accessibility)"
     }
 
     /// True when the shortcut uses `.keyDown`/`.keyUp` events that should be swallowed in focused apps.
@@ -108,6 +107,38 @@ public enum MacTriggerShortcut: Codable, Equatable, Hashable, Sendable {
             return false
         case .f5, .optionSpace, .customKey:
             return true
+        }
+    }
+
+    /// Required primary modifiers (`.command`, `.option`, `.control`, `.shift`) for modifier+key shortcuts.
+    public var requiredNonFunctionModifiers: NSEvent.ModifierFlags {
+        switch self {
+        case .fnHold, .f5, .rightOption, .rightCommand:
+            return []
+        case .optionSpace:
+            return [.option]
+        case .customKey(_, let rawMods, _):
+            return NSEvent.ModifierFlags(rawValue: rawMods).intersection(Self.relevantModifierMask)
+        }
+    }
+
+    /// Carbon `(keyCode, modifiers)` descriptor for `RegisterEventHotKey`, or `nil` for modifier-only triggers.
+    public var carbonHotKeyDescriptor: (keyCode: UInt32, modifiers: UInt32)? {
+        switch self {
+        case .fnHold, .rightOption, .rightCommand:
+            return nil
+        case .f5:
+            return (UInt32(kVK_F5), 0)
+        case .optionSpace:
+            return (UInt32(kVK_Space), UInt32(optionKey))
+        case .customKey(let keyCode, let rawMods, _):
+            let flags = NSEvent.ModifierFlags(rawValue: rawMods).intersection(Self.relevantModifierMask)
+            var carbonMods: UInt32 = 0
+            if flags.contains(.command) { carbonMods |= UInt32(cmdKey) }
+            if flags.contains(.option) { carbonMods |= UInt32(optionKey) }
+            if flags.contains(.control) { carbonMods |= UInt32(controlKey) }
+            if flags.contains(.shift) { carbonMods |= UInt32(shiftKey) }
+            return (UInt32(keyCode), carbonMods)
         }
     }
 
@@ -348,6 +379,10 @@ private final class TriggerCleanupBox: @unchecked Sendable {
     private var tapPort: CFMachPort?
     private var tapRunLoopSource: CFRunLoopSource?
     private var tapTargetBox: EventTapTargetBox?
+    private var carbonHandlerRef: EventHandlerRef?
+    private var carbonTriggerHotKeyRef: EventHotKeyRef?
+    private var carbonEscapeHotKeyRef: EventHotKeyRef?
+    private var carbonTargetBox: EventTapTargetBox?
     private var fnHoldWorkItem: DispatchWorkItem?
     private var trustPollTimer: DispatchSourceTimer?
 
@@ -355,6 +390,24 @@ private final class TriggerCleanupBox: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return tapPort != nil
+    }
+
+    var hasActiveCarbonHandler: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return carbonHandlerRef != nil
+    }
+
+    var hasActiveCarbonTriggerHotKey: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return carbonTriggerHotKeyRef != nil
+    }
+
+    var hasActiveCarbonEscapeHotKey: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return carbonEscapeHotKeyRef != nil
     }
 
     func currentTapPort() -> CFMachPort? {
@@ -395,6 +448,40 @@ private final class TriggerCleanupBox: @unchecked Sendable {
         }
     }
 
+    func setCarbonEventHandler(
+        handler: EventHandlerRef?,
+        targetBox: EventTapTargetBox?
+    ) {
+        lock.lock()
+        let oldHandler = carbonHandlerRef
+        carbonHandlerRef = handler
+        if let oldHandler {
+            _ = RemoveEventHandler(oldHandler)
+        }
+        carbonTargetBox = targetBox
+        lock.unlock()
+    }
+
+    func setCarbonTriggerHotKey(_ hotKey: EventHotKeyRef?) {
+        lock.lock()
+        let oldHotKey = carbonTriggerHotKeyRef
+        carbonTriggerHotKeyRef = hotKey
+        lock.unlock()
+        if let oldHotKey {
+            _ = UnregisterEventHotKey(oldHotKey)
+        }
+    }
+
+    func setCarbonEscapeHotKey(_ hotKey: EventHotKeyRef?) {
+        lock.lock()
+        let oldHotKey = carbonEscapeHotKeyRef
+        carbonEscapeHotKeyRef = hotKey
+        lock.unlock()
+        if let oldHotKey {
+            _ = UnregisterEventHotKey(oldHotKey)
+        }
+    }
+
     func setFnHoldWorkItem(_ item: DispatchWorkItem?) {
         lock.lock()
         let old = fnHoldWorkItem
@@ -414,6 +501,9 @@ private final class TriggerCleanupBox: @unchecked Sendable {
     func stopAll() {
         setFnHoldWorkItem(nil)
         setTrustPollTimer(nil)
+        setCarbonEscapeHotKey(nil)
+        setCarbonTriggerHotKey(nil)
+        setCarbonEventHandler(handler: nil, targetBox: nil)
         setEventTap(port: nil, source: nil, targetBox: nil)
         setMonitors([])
     }
@@ -426,14 +516,18 @@ private enum TriggerPressPhase: Equatable {
     case activeHold(downAt: MonotonicMillis, sourceKeyCode: UInt16, wasDoubleTap: Bool)
 }
 
-/// Global and local macOS trigger monitor supporting `250 ms` conflict-free `.fnHold`, `0 ms` `.f5` (`kVK_F5 = 96`), right modifiers, custom shortcuts, and non-blocking `@MainActor` `CGEventTap` key swallowing.
+/// Global and local macOS trigger monitor using Carbon `RegisterEventHotKey` (zero Accessibility TCC requirement) for `.f5`, `.optionSpace`, and `.customKey`, plus `.flagsChanged` monitoring for `250 ms` conflict-free `.fnHold` and right modifiers.
 @MainActor
 public final class GlobalFnTrigger {
     public static let doubleTapWindowMillis: UInt64 = 300
     public static let fnHoldThresholdMillis: UInt64 = 250
     public static let pttHysteresisMillis: UInt64 = 220
+    public static let carbonHotKeySignature: OSType = 0x5658_464C
+    public static let carbonTriggerHotKeyID: UInt32 = 1
+    public static let carbonEscapeHotKeyID: UInt32 = 2
 
     private static let syntheticDirectSourceKeyCode: UInt16 = UInt16.max
+    private static let carbonHotKeySourceKeyCode: UInt16 = UInt16.max - 1
 
     private let cleanup = TriggerCleanupBox()
 
@@ -458,11 +552,20 @@ public final class GlobalFnTrigger {
         }
     }
 
+    /// Registers temporary global `Esc` (`kVK_Escape`) via Carbon `RegisterEventHotKey` only while an active dictation session is open so `Stop Dictation (Esc)` works without Accessibility trust.
+    public var isSessionCancelHotKeyArmed: Bool = false {
+        didSet {
+            guard isSessionCancelHotKeyArmed != oldValue else { return }
+            updateCarbonEscapeHotKeyRegistration()
+        }
+    }
+
     private var isStarted: Bool = false
     private var phase: TriggerPressPhase = .idle
     private var holdGeneration: UInt64 = 0
     private var lastTapReleaseMillis: MonotonicMillis = MonotonicMillis(0)
     private var pendingRecordedModifierKeyCode: Int?
+    private var pendingReleasedKeyCodeToSwallow: UInt16?
 
     private var lastDeduplicatedType: NSEvent.EventType?
     private var lastDeduplicatedKeyCode: UInt16 = 0
@@ -490,6 +593,11 @@ public final class GlobalFnTrigger {
         cleanup.hasActiveEventTap
     }
 
+    /// True when Carbon `RegisterEventHotKey` is actively registered for the current non-modifier trigger shortcut.
+    public var isCarbonHotKeyActive: Bool {
+        cleanup.hasActiveCarbonTriggerHotKey
+    }
+
     public func start() {
         isStarted = true
         refreshMonitoringBackend()
@@ -504,7 +612,35 @@ public final class GlobalFnTrigger {
     /// Processes a direct `0 ms` physical trigger press/release edge idempotently.
     public func handlePhysicalTriggerEdge(pressed: Bool, at now: MonotonicMillis = .now()) {
         if pressed {
+            pendingReleasedKeyCodeToSwallow = nil
             fireInstantPress(sourceKeyCode: Self.syntheticDirectSourceKeyCode, at: now)
+        } else {
+            fireInstantRelease(matchingSourceKeyCode: nil, at: now)
+        }
+    }
+
+    /// Processes a Carbon `kEventHotKeyPressed` or `kEventHotKeyReleased` notification (`id = 1` trigger shortcut, `id = 2` active-session Escape).
+    public func handleCarbonHotKeyEvent(
+        hotKeyID: UInt32 = GlobalFnTrigger.carbonTriggerHotKeyID,
+        pressed: Bool,
+        at now: MonotonicMillis = .now()
+    ) {
+        if hotKeyID == Self.carbonEscapeHotKeyID {
+            if pressed {
+                _ = onEscapePressed?(now)
+            }
+            return
+        }
+        guard hotKeyID == Self.carbonTriggerHotKeyID, !isRecordingCustomShortcut else {
+            return
+        }
+        if pressed {
+            if case .pendingFnHold = phase {
+                cleanup.setFnHoldWorkItem(nil)
+                phase = .idle
+            }
+            pendingReleasedKeyCodeToSwallow = nil
+            fireInstantPress(sourceKeyCode: Self.carbonHotKeySourceKeyCode, at: now)
         } else {
             fireInstantRelease(matchingSourceKeyCode: nil, at: now)
         }
@@ -525,7 +661,7 @@ public final class GlobalFnTrigger {
         return true
     }
 
-    /// Processes a `.flagsChanged` modifier event for `.fnHold`, `.rightOption`, `.rightCommand`, and chord cancellation.
+    /// Processes a `.flagsChanged` modifier event for `.fnHold`, `.rightOption`, `.rightCommand`, modifier-before-key release, and chord cancellation.
     public func handleFlagsChanged(
         keyCode: UInt16,
         modifiers: NSEvent.ModifierFlags,
@@ -569,8 +705,24 @@ public final class GlobalFnTrigger {
                 fireInstantRelease(matchingSourceKeyCode: keyCode, at: now)
             }
 
-        case .f5, .optionSpace, .customKey:
+        case .f5:
             break
+
+        case .optionSpace, .customKey:
+            let requiredMods = shortcut.requiredNonFunctionModifiers
+            if !requiredMods.isEmpty,
+               case let .activeHold(_, activeCode, _) = phase
+            {
+                let cleanMods = modifiers.intersection(MacTriggerShortcut.relevantModifierMask)
+                if !cleanMods.isSuperset(of: requiredMods) {
+                    if activeCode != Self.syntheticDirectSourceKeyCode
+                        && activeCode != Self.carbonHotKeySourceKeyCode
+                    {
+                        pendingReleasedKeyCodeToSwallow = activeCode
+                    }
+                    fireInstantRelease(matchingSourceKeyCode: nil, at: now)
+                }
+            }
         }
     }
 
@@ -606,6 +758,7 @@ public final class GlobalFnTrigger {
 
         if isKeyDown {
             if shortcut.matchesKeyDown(keyCode: keyCode, modifiers: modifiers) {
+                pendingReleasedKeyCodeToSwallow = nil
                 if !isRepeat {
                     fireInstantPress(sourceKeyCode: keyCode, at: now)
                 }
@@ -616,6 +769,10 @@ public final class GlobalFnTrigger {
             }
             return processSpecialSessionKeyDown(keyCode: Int(keyCode), modifiers: modifiers, at: now)
         } else {
+            if pendingReleasedKeyCodeToSwallow == keyCode {
+                pendingReleasedKeyCodeToSwallow = nil
+                return true
+            }
             if case let .activeHold(_, activeCode, _) = phase, activeCode == keyCode {
                 fireInstantRelease(matchingSourceKeyCode: keyCode, at: now)
                 return true
@@ -661,6 +818,7 @@ public final class GlobalFnTrigger {
             return lastDeduplicatedConsumed
         }
 
+        let carbonOwnsTriggerKey = cleanup.hasActiveCarbonTriggerHotKey && !isRecordingCustomShortcut
         let consumed: Bool
         switch evType {
         case .flagsChanged:
@@ -672,21 +830,37 @@ public final class GlobalFnTrigger {
             )
             consumed = false
         case .keyDown:
-            consumed = handleKeyEvent(
-                isKeyDown: true,
-                keyCode: keyCode,
-                modifiers: modifierFlags,
-                isRepeat: isRepeat,
-                at: .now()
-            )
+            if carbonOwnsTriggerKey {
+                if Int(keyCode) == kVK_Escape && cleanup.hasActiveCarbonEscapeHotKey {
+                    consumed = false
+                } else {
+                    consumed = processSpecialSessionKeyDown(
+                        keyCode: Int(keyCode),
+                        modifiers: modifierFlags,
+                        at: .now()
+                    )
+                }
+            } else {
+                consumed = handleKeyEvent(
+                    isKeyDown: true,
+                    keyCode: keyCode,
+                    modifiers: modifierFlags,
+                    isRepeat: isRepeat,
+                    at: .now()
+                )
+            }
         case .keyUp:
-            consumed = handleKeyEvent(
-                isKeyDown: false,
-                keyCode: keyCode,
-                modifiers: modifierFlags,
-                isRepeat: false,
-                at: .now()
-            )
+            if carbonOwnsTriggerKey {
+                consumed = false
+            } else {
+                consumed = handleKeyEvent(
+                    isKeyDown: false,
+                    keyCode: keyCode,
+                    modifiers: modifierFlags,
+                    isRepeat: false,
+                    at: .now()
+                )
+            }
         default:
             consumed = false
         }
@@ -848,12 +1022,20 @@ public final class GlobalFnTrigger {
         cleanup.setFnHoldWorkItem(nil)
         phase = .idle
         lastTapReleaseMillis = MonotonicMillis(0)
+        pendingReleasedKeyCodeToSwallow = nil
     }
 
     public func refreshMonitoringBackend() {
         guard isStarted else { return }
-        let wantsEventTap = shortcut.usesNonModifierKeyEvents || isRecordingCustomShortcut
-        if wantsEventTap && AXIsProcessTrusted() {
+
+        ensureCarbonEventHandlerInstalled()
+        updateCarbonTriggerHotKeyRegistration()
+        updateCarbonEscapeHotKeyRegistration()
+
+        let needsCGEventTap = isRecordingCustomShortcut
+            || (shortcut.usesNonModifierKeyEvents && !cleanup.hasActiveCarbonTriggerHotKey)
+
+        if needsCGEventTap && AXIsProcessTrusted() {
             if installCGEventTap() {
                 cleanup.setMonitors([])
                 cleanup.setTrustPollTimer(nil)
@@ -864,10 +1046,140 @@ public final class GlobalFnTrigger {
         cleanup.setEventTap(port: nil, source: nil, targetBox: nil)
         installNSEventMonitors()
 
-        if wantsEventTap {
+        if needsCGEventTap {
             startAccessibilityUpgradePollIfNeeded()
         } else {
             cleanup.setTrustPollTimer(nil)
+        }
+    }
+
+    // Carbon RegisterEventHotKey operates via WindowServer without AXIsProcessTrusted(), surviving ad-hoc CDHash upgrades while swallowing trigger keys and delivering exact press/release edges.
+    private func ensureCarbonEventHandlerInstalled() {
+        if cleanup.hasActiveCarbonHandler {
+            return
+        }
+        guard let appTarget = GetEventDispatcherTarget() else {
+            return
+        }
+        let targetBox = EventTapTargetBox(trigger: self)
+        var eventTypes: [EventTypeSpec] = [
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased))
+        ]
+
+        let callback: EventHandlerUPP = { _, event, userInfo in
+            guard let event, let userInfo else {
+                return OSStatus(eventNotHandledErr)
+            }
+            var hotKeyID = EventHotKeyID()
+            let paramStatus = GetEventParameter(
+                event,
+                EventParamName(kEventParamDirectObject),
+                EventParamType(typeEventHotKeyID),
+                nil,
+                MemoryLayout<EventHotKeyID>.size,
+                nil,
+                &hotKeyID
+            )
+            guard paramStatus == noErr,
+                  hotKeyID.signature == GlobalFnTrigger.carbonHotKeySignature
+            else {
+                return OSStatus(eventNotHandledErr)
+            }
+            let kind = GetEventKind(event)
+            let isPressed: Bool
+            if kind == UInt32(kEventHotKeyPressed) {
+                isPressed = true
+            } else if kind == UInt32(kEventHotKeyReleased) {
+                isPressed = false
+            } else {
+                return OSStatus(eventNotHandledErr)
+            }
+            let targetID = hotKeyID.id
+            let box = Unmanaged<EventTapTargetBox>.fromOpaque(userInfo).takeUnretainedValue()
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    box.trigger?.handleCarbonHotKeyEvent(hotKeyID: targetID, pressed: isPressed, at: .now())
+                }
+            } else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        box.trigger?.handleCarbonHotKeyEvent(hotKeyID: targetID, pressed: isPressed, at: .now())
+                    }
+                }
+            }
+            return noErr
+        }
+
+        var handlerRef: EventHandlerRef?
+        let installStatus = InstallEventHandler(
+            appTarget,
+            callback,
+            eventTypes.count,
+            &eventTypes,
+            Unmanaged.passUnretained(targetBox).toOpaque(),
+            &handlerRef
+        )
+        if installStatus == noErr, let handlerRef {
+            cleanup.setCarbonEventHandler(handler: handlerRef, targetBox: targetBox)
+        }
+    }
+
+    private func updateCarbonTriggerHotKeyRegistration() {
+        cleanup.setCarbonTriggerHotKey(nil)
+        guard isStarted,
+              !isRecordingCustomShortcut,
+              let descriptor = shortcut.carbonHotKeyDescriptor,
+              let appTarget = GetEventDispatcherTarget()
+        else {
+            return
+        }
+        var hotKeyRef: EventHotKeyRef?
+        let hotKeyID = EventHotKeyID(
+            signature: Self.carbonHotKeySignature,
+            id: Self.carbonTriggerHotKeyID
+        )
+        let status = RegisterEventHotKey(
+            descriptor.keyCode,
+            descriptor.modifiers,
+            hotKeyID,
+            appTarget,
+            0,
+            &hotKeyRef
+        )
+        if status == noErr, let hotKeyRef {
+            cleanup.setCarbonTriggerHotKey(hotKeyRef)
+        }
+    }
+
+    private func updateCarbonEscapeHotKeyRegistration() {
+        guard isStarted,
+              !isRecordingCustomShortcut,
+              isSessionCancelHotKeyArmed,
+              let appTarget = GetEventDispatcherTarget()
+        else {
+            cleanup.setCarbonEscapeHotKey(nil)
+            return
+        }
+        if cleanup.hasActiveCarbonEscapeHotKey {
+            return
+        }
+        ensureCarbonEventHandlerInstalled()
+        var escapeRef: EventHotKeyRef?
+        let hotKeyID = EventHotKeyID(
+            signature: Self.carbonHotKeySignature,
+            id: Self.carbonEscapeHotKeyID
+        )
+        let status = RegisterEventHotKey(
+            UInt32(kVK_Escape),
+            0,
+            hotKeyID,
+            appTarget,
+            0,
+            &escapeRef
+        )
+        if status == noErr, let escapeRef {
+            cleanup.setCarbonEscapeHotKey(escapeRef)
         }
     }
 

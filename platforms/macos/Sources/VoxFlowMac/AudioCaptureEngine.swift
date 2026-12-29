@@ -195,6 +195,8 @@ public final class AudioCaptureEngine {
 
     private var activeInputDeviceID: AudioDeviceID = kAudioObjectUnknown
     private var isStreamCapturing: Bool = false
+    private var isAwaitingMicrophoneAuthorization: Bool = false
+    private var isWantingCaptureAfterAuthorization: Bool = false
     private var lastFrameUptimeNanos: UInt64 = 0
 
     public var isCapturing: Bool {
@@ -203,6 +205,7 @@ public final class AudioCaptureEngine {
 
     public var onPCMFrames: (@Sendable (_ samples: [Float], _ sampleRateHz: UInt32) -> Void)?
     public var onMicDisconnected: (@MainActor () -> Void)?
+    public var onPermissionStateChanged: (@MainActor () -> Void)?
 
     public init(enableHardwareCapture: Bool = true) {
         self.isHardwareCaptureEnabled = enableHardwareCapture
@@ -226,7 +229,9 @@ public final class AudioCaptureEngine {
         case .authorized:
             return true
         case .notDetermined:
-            return await AVCaptureDevice.requestAccess(for: .audio)
+            let granted = await AVCaptureDevice.requestAccess(for: .audio)
+            onPermissionStateChanged?()
+            return granted
         case .denied, .restricted:
             return false
         @unknown default:
@@ -234,13 +239,77 @@ public final class AudioCaptureEngine {
         }
     }
 
-    /// Starts 16 kHz mono Float32 microphone capture immediately (`0 ms` trigger path).
+    /// Deep-links macOS System Settings directly to Privacy & Security -> Microphone when previously denied.
+    public func openSystemMicrophonePrivacySettings() {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") else {
+            return
+        }
+        NSWorkspace.shared.open(url)
+    }
+
+    /// Requests microphone access when undetermined, or opens System Settings -> Privacy & Security -> Microphone when denied.
+    public func requestOrOpenMicrophoneAccess() async -> Bool {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            return true
+        case .notDetermined:
+            return await requestMicrophonePermission()
+        case .denied, .restricted:
+            openSystemMicrophonePrivacySettings()
+            return false
+        @unknown default:
+            return false
+        }
+    }
+
+    /// Starts 16 kHz mono Float32 microphone capture immediately (`0 ms` trigger path), requesting undetermined TCC access asynchronously or throwing on denied access.
     public func startCapture() throws {
         guard !isStreamCapturing else { return }
         if !isHardwareCaptureEnabled {
             isStreamCapturing = true
             return
         }
+
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            break
+        case .notDetermined:
+            isWantingCaptureAfterAuthorization = true
+            guard !isAwaitingMicrophoneAuthorization else { return }
+            isAwaitingMicrophoneAuthorization = true
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.isAwaitingMicrophoneAuthorization = false
+                        let shouldStart = self.isWantingCaptureAfterAuthorization
+                        self.isWantingCaptureAfterAuthorization = false
+                        self.onPermissionStateChanged?()
+                        if granted {
+                            if shouldStart && !self.isStreamCapturing {
+                                do {
+                                    try self.startCapture()
+                                } catch {
+                                    self.onMicDisconnected?()
+                                }
+                            }
+                        } else if shouldStart {
+                            self.onMicDisconnected?()
+                        }
+                    }
+                }
+            }
+            return
+        case .denied, .restricted:
+            throw NSError(
+                domain: "com.voxflow.audio",
+                code: -6,
+                userInfo: [NSLocalizedDescriptionKey: "Microphone permission denied in System Settings -> Privacy & Security -> Microphone"]
+            )
+        @unknown default:
+            break
+        }
+
         releaseBluetoothSilentHold()
 
         // Leave DefaultInput unbound on AVAudioEngine so macOS CoreAudio avoids the 3.1s USB mic config-change silence bug.
@@ -337,6 +406,7 @@ public final class AudioCaptureEngine {
 
     /// Stops hardware microphone capture so the macOS orange mic privacy dot extinguishes immediately (`MicClosedWhenIdle`).
     public func stopCapture() {
+        isWantingCaptureAfterAuthorization = false
         guard isStreamCapturing else { return }
         isStreamCapturing = false
         cleanup.setWatchdogTimer(nil)
