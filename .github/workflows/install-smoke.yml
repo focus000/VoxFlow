@@ -100,9 +100,9 @@ jobs:
 
       - name: Verify installed CoreML ANE bundle via CoreML.framework MLComputePlan, Preprocessor, and Silero VAD
         run: |
-          curl -fL --retry 3 -o /tmp/zh.wav https://huggingface.co/csukuangfj/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/test_wavs/zh.wav
+          curl -fL --retry 3 -o /tmp/lei-jun-test.wav https://github.com/k2-fsa/sherpa-ncnn/releases/download/models/lei-jun-test.wav
           swiftc -parse-as-library -O platforms/macos/Tools/verify_coreml_ane_bundle.swift -o /tmp/verify_coreml_ane_bundle
-          /tmp/verify_coreml_ane_bundle "${HOME}/Library/Application Support/VoxFlow/CoreMLModels" /tmp/zh.wav | tee /tmp/vf-coreml-verify.log
+          /tmp/verify_coreml_ane_bundle "${HOME}/Library/Application Support/VoxFlow/CoreMLModels" /tmp/lei-jun-test.wav | tee /tmp/vf-coreml-verify.log
           python3 - /tmp/vf-coreml-verify.log <<'PY'
           import re, sys
           log = open(sys.argv[1], "r", encoding="utf-8").read()
@@ -141,10 +141,10 @@ jobs:
           test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/vocab.json"
           test ! -d "${HOME}/Library/Application Support/VoxFlow/models"
 
-          curl -fL --retry 3 -o /tmp/zh.wav https://huggingface.co/csukuangfj/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/test_wavs/zh.wav
-          curl -fL --retry 3 -o /tmp/Obama.wav https://huggingface.co/datasets/csukuangfj/sherpa-onnx-test-data/resolve/main/Obama.wav
+          curl -fL --retry 3 -o /tmp/lei-jun-test.wav https://github.com/k2-fsa/sherpa-ncnn/releases/download/models/lei-jun-test.wav
+          curl -fL --retry 3 -o /tmp/Obama.wav https://github.com/k2-fsa/sherpa-ncnn/releases/download/models/Obama.wav
           swiftc -parse-as-library -O platforms/macos/Tools/verify_coreml_ane_bundle.swift -o /tmp/verify_coreml_ane_bundle
-          /tmp/verify_coreml_ane_bundle "${HOME}/Library/Application Support/VoxFlow/CoreMLModels" /tmp/zh.wav /tmp/Obama.wav
+          /tmp/verify_coreml_ane_bundle "${HOME}/Library/Application Support/VoxFlow/CoreMLModels" /tmp/lei-jun-test.wav /tmp/Obama.wav
 
   linux:
     name: Ubuntu 24.04 install.sh (.deb and tarball)

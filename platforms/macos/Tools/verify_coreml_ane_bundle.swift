@@ -394,7 +394,14 @@ struct VerifyCoreMLANEBundleCLI {
         var speechProbSummary = ""
         var cachedZhSamples: [Float]?
         if args.count >= 3 {
-            let zhSamples = try loadMono16kWAV(URL(fileURLWithPath: args[2]))
+            let zhAll = try loadMono16kWAV(URL(fileURLWithPath: args[2]))
+            let zhSamples: [Float]
+            if zhAll.count > 16_000 * 15 {
+                let start = min(29 * 16_000, max(0, zhAll.count - 6 * 16_000))
+                zhSamples = Array(zhAll[start..<min(start + 6 * 16_000, zhAll.count)])
+            } else {
+                zhSamples = zhAll
+            }
             cachedZhSamples = zhSamples
             let speechEval = try await evaluateUnifiedVADStreamMaxProb(samples: zhSamples, vadModel: vadModel)
             guard speechEval.maxCalibrated > 0.50 else {
