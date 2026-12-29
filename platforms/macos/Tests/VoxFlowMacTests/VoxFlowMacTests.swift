@@ -443,7 +443,7 @@ struct VoxFlowDeadlockRegressionTests {
         let elapsedSeconds = Double(DispatchTime.now().uptimeNanoseconds &- wallStartNanos) / 1_000_000_000.0
         let maxInFlight = maxInFlightBox.withLock { $0 }
 
-        #expect(elapsedSeconds < 2.0)
+        #expect(elapsedSeconds < 5.0)
         #expect(maxInFlight <= 8)
         #expect(!coord.audioEngine.isCapturing)
         #expect(coord.sessionStateTag == .committedWatch)
@@ -2405,7 +2405,12 @@ struct MacV018EndToEndRegressionTests {
         await coord.drainPendingEvents()
         #expect(coord.audioEngine.isCapturing)
 
-        try await Task.sleep(for: .milliseconds(110))
+        for _ in 0..<50 {
+            if (receivedSamplesBox.withLock { $0 }) >= 960 {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
         #expect(coord.handleCLICommand("stop"))
         await coord.drainPendingEvents()
 

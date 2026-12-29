@@ -918,8 +918,8 @@ public final class AudioCaptureEngine {
         let chunkFrames = 960
         let totalFrames = min(left48k.count, right48k.count)
 
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now(), repeating: .milliseconds(20))
+        let timer = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
+        timer.schedule(deadline: .now(), repeating: .milliseconds(20), leeway: .milliseconds(1))
         timer.setEventHandler {
             guard let pcmBuf = AVAudioPCMBuffer(
                 pcmFormat: stateBox.format,

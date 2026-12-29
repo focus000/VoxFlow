@@ -243,6 +243,8 @@ jobs:
 
       - name: Cache Cargo build artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       - name: Configure Apple Developer ID signing keychain (or clean ad-hoc fallback)
         env:
