@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use voxflow_asr::{NcnnSileroVad, NcnnSpeechEngine};
 use voxflow_audio::{read_wav_16khz_mono, VoxtConditioningChain};
+use voxflow_bean::{BeanController, BeanDriveOutcome};
+use voxflow_core::VoxOrchestrator;
 use voxflow_ctx::classify_context;
 use voxflow_dict::UserLexicon;
 use voxflow_hw::{
@@ -11,10 +13,11 @@ use voxflow_hw::{
     RuntimeProfileExt,
 };
 use voxflow_types::{
-    Millis, PolishBackend, PolishRequest, RawTranscript, SampleRateHz, SessionId, SpeechEngine,
-    SurroundingContext, VoxResult,
+    BeanPhaseTag, Millis, PolishBackend, PolishRequest, RawTranscript, SampleRateHz, SessionId,
+    SpeechEngine, SurroundingContext, VoxResult,
 };
 
+use crate::ble_winrt::{WinBleEvent, WinBleTransport};
 use crate::context_inject_win32::build_windows_signals;
 use crate::ipc_protocol::named_pipe_path_for_session;
 
@@ -196,9 +199,252 @@ pub fn try_load_ncnn_engines(
     (vad, asr)
 }
 
+/// Non-focus-stealing Windows tray balloon toast emitted on Anker Recording Bean phase transitions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BeanBalloonNotice {
+    pub title: &'static str,
+    pub body: String,
+}
+
+/// Per-tick snapshot returned by [`BeanDaemonCoordinator::tick`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BeanTickReport {
+    pub outcome: BeanDriveOutcome,
+    pub bypass_local_wasapi: bool,
+    pub balloon_notice: Option<BeanBalloonNotice>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoticeTrackerState {
+    Disconnected,
+    PromptedCaseButton,
+    PromptedAuthLocked,
+    ConnectedActive,
+}
+
+/// Cross-platform coordinator bridging [`BeanController`], a [`WinBleTransport`], [`VoxOrchestrator`],
+/// tray menu actions, `0 ms` WASAPI fallback gating, and pairing transition balloon notices.
+pub struct BeanDaemonCoordinator<T: WinBleTransport> {
+    controller: BeanController,
+    transport: T,
+    notice_state: NoticeTrackerState,
+}
+
+impl<T: WinBleTransport> BeanDaemonCoordinator<T> {
+    /// Creates a coordinator and immediately flushes any auto-reconnect `StartScan` command queued at startup.
+    pub fn new(mut controller: BeanController, mut transport: T) -> Self {
+        flush_transport_cmds(&mut controller, &mut transport);
+        Self {
+            controller,
+            transport,
+            notice_state: NoticeTrackerState::Disconnected,
+        }
+    }
+
+    /// Borrows the underlying [`BeanController`].
+    pub const fn controller(&self) -> &BeanController {
+        &self.controller
+    }
+
+    /// Mutably borrows the underlying [`WinBleTransport`].
+    pub fn transport_mut(&mut self) -> &mut T {
+        &mut self.transport
+    }
+
+    /// Starts an 8-second one-click BLE scan when `Unpaired`, or cancels and clears
+    /// `bean_pairing_v1.json` in all other phases.
+    pub fn handle_pair_or_unpair_action(
+        &mut self,
+        now_ms: Millis,
+    ) -> VoxResult<Option<BeanBalloonNotice>> {
+        if self.controller.phase_tag() == BeanPhaseTag::Unpaired {
+            self.controller.pair_one_click(now_ms);
+            self.notice_state = NoticeTrackerState::Disconnected;
+            flush_transport_cmds(&mut self.controller, &mut self.transport);
+            Ok(Some(BeanBalloonNotice {
+                title: "Searching for Anker Bean",
+                body: "Scanning nearby Bluetooth LE devices for Anker Soundcore Work.".to_owned(),
+            }))
+        } else {
+            self.controller.unpair(now_ms)?;
+            self.notice_state = NoticeTrackerState::Disconnected;
+            flush_transport_cmds(&mut self.controller, &mut self.transport);
+            Ok(None)
+        }
+    }
+
+    /// Toggles `Anker Bean Clamshell Hot-Mic` (`HotMicStandby`) and flushes any GATT start/pause frame.
+    pub fn handle_toggle_hot_mic(&mut self, now_ms: Millis) -> VoxResult<bool> {
+        let next = !self.controller.status_snapshot().hot_mic_standby;
+        self.controller.set_hot_mic_standby(next, now_ms)?;
+        flush_transport_cmds(&mut self.controller, &mut self.transport);
+        Ok(next)
+    }
+
+    /// Imports `d3200-auth.json` / `BeanBindingCredentials` JSON text and resumes authentication.
+    pub fn handle_import_credentials_json(
+        &mut self,
+        json_utf8: &str,
+        now_ms: Millis,
+    ) -> VoxResult<()> {
+        self.controller.import_credentials_json(json_utf8, now_ms)?;
+        self.notice_state = NoticeTrackerState::Disconnected;
+        flush_transport_cmds(&mut self.controller, &mut self.transport);
+        Ok(())
+    }
+
+    /// Pumps inbound [`WinBleEvent`] items, drives [`BeanController::drive_orchestrator`], forwards
+    /// physical button start/commit and stream-loss events, flushes outbound [`voxflow_bean::BeanTransportCmd`]s,
+    /// and computes `0 ms` WASAPI bypass plus transition notices.
+    pub fn tick(
+        &mut self,
+        orchestrator: &mut VoxOrchestrator,
+        host_wants_bean_capture: bool,
+        now_ms: Millis,
+    ) -> BeanTickReport {
+        while let Some(event) = self.transport.poll_event() {
+            match event {
+                WinBleEvent::Discovered {
+                    peripheral_id,
+                    local_name,
+                    rssi,
+                    service_matched,
+                    manufacturer_bytes,
+                } => {
+                    self.controller.on_discovered(
+                        &peripheral_id,
+                        local_name.as_deref(),
+                        rssi,
+                        service_matched,
+                        &manufacturer_bytes,
+                        now_ms,
+                    );
+                }
+                WinBleEvent::Connected {
+                    peripheral_id,
+                    max_write_len,
+                } => {
+                    self.controller
+                        .on_connected(&peripheral_id, max_write_len, now_ms);
+                }
+                WinBleEvent::MtuUpdated { max_write_len } => {
+                    self.controller.on_mtu_updated(max_write_len, now_ms);
+                }
+                WinBleEvent::Disconnected => {
+                    self.controller.on_disconnected(now_ms);
+                }
+                WinBleEvent::GattNotify { data } => {
+                    self.controller.on_gatt_notify(&data, now_ms);
+                }
+            }
+        }
+
+        let mut outcome =
+            self.controller
+                .drive_orchestrator(orchestrator, host_wants_bean_capture, now_ms);
+
+        if outcome.button_start_requested {
+            let _ = orchestrator.trigger_down_auto(now_ms);
+            let _ = orchestrator.trigger_up(now_ms);
+            let latched =
+                self.controller
+                    .drive_orchestrator(orchestrator, orchestrator.is_mic_active(), now_ms);
+            outcome.phase = latched.phase;
+            outcome.bean_capturing_audio |= latched.bean_capturing_audio;
+            outcome.button_commit_requested |= latched.button_commit_requested;
+            outcome.stream_lost |= latched.stream_lost;
+            outcome.status_text = latched.status_text;
+        }
+
+        if outcome.button_commit_requested {
+            let _ = orchestrator.enter_pressed(now_ms);
+        }
+
+        if outcome.stream_lost {
+            let _ = orchestrator.mic_disconnected(now_ms);
+        }
+
+        flush_transport_cmds(&mut self.controller, &mut self.transport);
+
+        let bypass_local_wasapi =
+            self.controller.is_ready_for_capture() || outcome.bean_capturing_audio;
+        let balloon_notice = self.transition_balloon_notice(&outcome);
+
+        BeanTickReport {
+            outcome,
+            bypass_local_wasapi,
+            balloon_notice,
+        }
+    }
+
+    fn transition_balloon_notice(
+        &mut self,
+        outcome: &BeanDriveOutcome,
+    ) -> Option<BeanBalloonNotice> {
+        match outcome.phase {
+            BeanPhaseTag::ReadyIdle
+            | BeanPhaseTag::StartingStream
+            | BeanPhaseTag::StreamingLive
+            | BeanPhaseTag::DrainingTail => {
+                if self.notice_state != NoticeTrackerState::ConnectedActive {
+                    self.notice_state = NoticeTrackerState::ConnectedActive;
+                    let body = match outcome.bean_battery_pct {
+                        Some(pct) => format!(
+                            "Anker Soundcore Work connected ({pct}% battery). Ready for dictation."
+                        ),
+                        None => "Anker Soundcore Work connected and ready for dictation.".to_owned(),
+                    };
+                    Some(BeanBalloonNotice {
+                        title: "Anker Recording Bean Ready",
+                        body,
+                    })
+                } else {
+                    None
+                }
+            }
+            BeanPhaseTag::AwaitingCaseButton => {
+                if self.notice_state != NoticeTrackerState::PromptedCaseButton {
+                    self.notice_state = NoticeTrackerState::PromptedCaseButton;
+                    Some(BeanBalloonNotice {
+                        title: "Confirm Anker Bean Pairing",
+                        body: "Press the Soundcore Work case button to confirm pairing.".to_owned(),
+                    })
+                } else {
+                    None
+                }
+            }
+            BeanPhaseTag::AuthLocked => {
+                if self.notice_state != NoticeTrackerState::PromptedAuthLocked {
+                    self.notice_state = NoticeTrackerState::PromptedAuthLocked;
+                    Some(BeanBalloonNotice {
+                        title: "Anker Bean Locked",
+                        body: "Copy d3200-auth.json to clipboard and choose Import Bean Key JSON from Clipboard.".to_owned(),
+                    })
+                } else {
+                    None
+                }
+            }
+            BeanPhaseTag::Unpaired
+            | BeanPhaseTag::Scanning
+            | BeanPhaseTag::Connecting
+            | BeanPhaseTag::Handshaking => {
+                self.notice_state = NoticeTrackerState::Disconnected;
+                None
+            }
+        }
+    }
+}
+
+fn flush_transport_cmds<T: WinBleTransport>(controller: &mut BeanController, transport: &mut T) {
+    while let Some(cmd) = controller.poll_transport_cmd() {
+        transport.send_cmd(cmd);
+    }
+}
+
 #[cfg(windows)]
 pub mod win32_app {
     use super::*;
+    use crate::ble_winrt::WinRtBleGattAdapter;
     use crate::context_inject_win32::win32_runtime::{
         Win32ContextProvider, WindowsThreeTierInjector,
     };
@@ -211,12 +457,13 @@ pub mod win32_app {
     use crate::tray_win32::win32_tray::{
         query_windows_theme_preferences, Win32TrayController, WM_TRAY_CALLBACK,
     };
-    use crate::tray_win32::TrayAction;
+    use crate::tray_win32::{TrayAction, TrayBeanMenuState};
     use crate::win32_abi::*;
     use core::mem::{size_of, zeroed};
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
     use voxflow_audio::AudioCaptureEngine;
+    use voxflow_bean::BeanPairingStore;
     use voxflow_core::{
         CommitObservation, HudViewModel, OrchestratorObserver, TriggerMode, VoxOrchestrator,
         VoxSessionState,
@@ -396,6 +643,17 @@ pub mod win32_app {
         })?;
         tray.maybe_show_first_launch_welcome(&data_dir);
 
+        let bean_store = BeanPairingStore::in_dir(&data_dir);
+        let bean_ctrl = match BeanController::try_new(bean_store.clone()) {
+            Ok(ctrl) => ctrl,
+            Err(_) => {
+                let _ = bean_store.clear();
+                BeanController::try_new(bean_store)?
+            }
+        };
+        let mut bean_runtime = BeanDaemonCoordinator::new(bean_ctrl, WinRtBleGattAdapter::spawn());
+        let mut was_bypassing_wasapi = bean_runtime.controller().is_ready_for_capture();
+
         let (_kbd_hook, hook_rx) =
             Win32GlobalKeyboardHook::spawn().map_err(|detail| VoxError::InvalidValue {
                 field: "WH_KEYBOARD_LL",
@@ -422,6 +680,7 @@ pub mod win32_app {
             }
 
             let now_ms = Millis::new(unsafe { GetTickCount64() });
+            let bean_ready = bean_runtime.controller().is_ready_for_capture();
 
             while let Ok(sample) = hook_rx.try_recv() {
                 let (is_active, is_latched) = session_activity_flags(orchestrator.state());
@@ -432,7 +691,7 @@ pub mod win32_app {
                     is_active,
                     is_latched,
                 ) {
-                    apply_trigger_action(&mut orchestrator, &audio, action);
+                    apply_trigger_action(&mut orchestrator, &audio, bean_ready, action);
                 }
             }
 
@@ -459,7 +718,7 @@ pub mod win32_app {
                                 is_active,
                                 is_latched,
                             ) {
-                                apply_trigger_action(&mut orchestrator, &audio, action);
+                                apply_trigger_action(&mut orchestrator, &audio, bean_ready, action);
                             }
                         }
                     }
@@ -479,16 +738,28 @@ pub mod win32_app {
                         ..
                     }
                 );
+                let bean_snap = bean_runtime.controller().status_snapshot();
+                let bean_menu = TrayBeanMenuState {
+                    phase: bean_snap.phase,
+                    battery_pct: bean_snap.bean_battery_pct,
+                    case_battery_pct: bean_snap.case_battery_pct,
+                    hot_mic_standby: bean_snap.hot_mic_standby,
+                    status_line: &bean_snap.status_text,
+                };
                 if let Some(choice) = tray.show_context_menu(
                     hf_on,
                     orchestrator.recent_history().len(),
                     lexicon.entries().len(),
+                    &bean_menu,
                 ) {
                     match choice {
                         TrayAction::ToggleHandsFree => {
                             if hf_on {
                                 let _ = orchestrator.cancel(now_ms);
                             } else {
+                                if !bean_runtime.controller().is_ready_for_capture() {
+                                    audio.front_end().arm_capture();
+                                }
                                 let _ = orchestrator.trigger_down_auto(now_ms);
                                 let _ = orchestrator.trigger_double_tap(now_ms);
                             }
@@ -501,38 +772,105 @@ pub mod win32_app {
                             );
                             tray.show_balloon_notice("VoxFlow Session Summary", &body);
                         }
+                        TrayAction::PairOrUnpairBean => {
+                            match bean_runtime.handle_pair_or_unpair_action(now_ms) {
+                                Ok(Some(notice)) => {
+                                    tray.show_balloon_notice(notice.title, &notice.body);
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    tray.show_balloon_notice("Anker Bean Pairing Error", &err.to_string());
+                                }
+                            }
+                        }
+                        TrayAction::ToggleBeanHotMic => {
+                            match bean_runtime.handle_toggle_hot_mic(now_ms) {
+                                Ok(enabled) => {
+                                    let body = if enabled {
+                                        "Clamshell Hot-Mic standby enabled for 0 ms pre-roll capture."
+                                    } else {
+                                        "Clamshell Hot-Mic standby disabled."
+                                    };
+                                    tray.show_balloon_notice("Anker Recording Bean", body);
+                                }
+                                Err(err) => {
+                                    tray.show_balloon_notice("Anker Recording Bean", &err.to_string());
+                                }
+                            }
+                        }
+                        TrayAction::ImportBeanKeyFromClipboard => {
+                            match read_plain_unicode_clipboard() {
+                                Ok(json_text) => {
+                                    match bean_runtime.handle_import_credentials_json(&json_text, now_ms) {
+                                        Ok(()) => {
+                                            tray.show_balloon_notice(
+                                                "Anker Bean Key Imported",
+                                                "Authenticating with Anker Soundcore Work.",
+                                            );
+                                        }
+                                        Err(err) => {
+                                            tray.show_balloon_notice(
+                                                "Invalid Bean Key JSON",
+                                                &err.to_string(),
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(detail) => {
+                                    tray.show_balloon_notice("Clipboard Read Failed", &detail);
+                                }
+                            }
+                        }
                         TrayAction::Quit => {
                             QUIT_REQUESTED.store(true, Ordering::Release);
                         }
                     }
                 }
             } else if tray_ev == WM_LBUTTONDBLCLK {
+                if !bean_runtime.controller().is_ready_for_capture() {
+                    audio.front_end().arm_capture();
+                }
                 let _ = orchestrator.trigger_down_auto(now_ms);
                 let _ = orchestrator.trigger_double_tap(now_ms);
             }
 
-            if audio.front_end().is_device_lost() && orchestrator.is_mic_active() {
-                let _ = orchestrator.mic_disconnected(now_ms);
+            let host_wants_bean_capture = orchestrator.is_mic_active();
+            let bean_tick =
+                bean_runtime.tick(&mut orchestrator, host_wants_bean_capture, now_ms);
+            if let Some(notice) = bean_tick.balloon_notice {
+                tray.show_balloon_notice(notice.title, &notice.body);
             }
 
-            loop {
-                let popped = audio.front_end().ring.pop_samples(&mut pcm_scratch);
-                if popped == 0 {
-                    break;
+            if bean_tick.bypass_local_wasapi {
+                while audio.front_end().ring.pop_samples(&mut pcm_scratch) > 0 {}
+            } else {
+                if was_bypassing_wasapi && orchestrator.is_mic_active() {
+                    audio.front_end().arm_capture();
                 }
-                let _ = orchestrator.push_audio(
-                    &pcm_scratch[..popped],
-                    SampleRateHz::PCM_16KHZ,
-                    now_ms,
-                );
-            }
+                if audio.front_end().is_device_lost() && orchestrator.is_mic_active() {
+                    let _ = orchestrator.mic_disconnected(now_ms);
+                }
 
-            if orchestrator.is_mic_active() {
-                let bars = audio
-                    .front_end()
-                    .step_waveform_bars((TICK_INTERVAL_MS as f32) / 1_000.0);
-                orchestrator.set_custom_meter_bars(Some(bars));
+                loop {
+                    let popped = audio.front_end().ring.pop_samples(&mut pcm_scratch);
+                    if popped == 0 {
+                        break;
+                    }
+                    let _ = orchestrator.push_audio(
+                        &pcm_scratch[..popped],
+                        SampleRateHz::PCM_16KHZ,
+                        now_ms,
+                    );
+                }
+
+                if orchestrator.is_mic_active() {
+                    let bars = audio
+                        .front_end()
+                        .step_waveform_bars((TICK_INTERVAL_MS as f32) / 1_000.0);
+                    orchestrator.set_custom_meter_bars(Some(bars));
+                }
             }
+            was_bypassing_wasapi = bean_tick.bypass_local_wasapi;
             let _ = orchestrator.tick_timer(now_ms);
 
             while let Some(obs) = orchestrator.pop_observation() {
@@ -584,11 +922,14 @@ pub mod win32_app {
     fn apply_trigger_action(
         orchestrator: &mut VoxOrchestrator,
         audio: &AudioCaptureEngine,
+        bean_capturing_ready: bool,
         action: TriggerAction,
     ) {
         match action {
             TriggerAction::TriggerDown { at } => {
-                audio.front_end().arm_capture();
+                if !bean_capturing_ready {
+                    audio.front_end().arm_capture();
+                }
                 let _ = orchestrator.trigger_down_auto(at);
             }
             TriggerAction::TriggerUp { at } => {
@@ -602,6 +943,54 @@ pub mod win32_app {
             }
             TriggerAction::CommitEnter { at } => {
                 let _ = orchestrator.enter_pressed(at);
+            }
+        }
+    }
+
+    fn read_plain_unicode_clipboard() -> Result<String, String> {
+        unsafe {
+            let mut opened = false;
+            for _ in 0..8 {
+                if OpenClipboard(core::ptr::null_mut()) != FALSE {
+                    opened = true;
+                    break;
+                }
+                Sleep(8);
+            }
+            if !opened {
+                return Err("Clipboard is busy in another application.".to_owned());
+            }
+
+            let hdata = GetClipboardData(CF_UNICODETEXT);
+            if hdata.is_null() {
+                let _ = CloseClipboard();
+                return Err("Clipboard does not contain UTF-16 text.".to_owned());
+            }
+
+            let byte_len = GlobalSize(hdata);
+            if byte_len < size_of::<u16>() || byte_len > 1_048_576 {
+                let _ = CloseClipboard();
+                return Err("Clipboard text payload is empty or exceeds 1 MiB.".to_owned());
+            }
+
+            let raw_ptr = GlobalLock(hdata);
+            if raw_ptr.is_null() {
+                let _ = CloseClipboard();
+                return Err("GlobalLock failed while reading clipboard.".to_owned());
+            }
+
+            let u16_units = core::slice::from_raw_parts(
+                raw_ptr.cast::<u16>(),
+                byte_len / size_of::<u16>(),
+            );
+            let text = from_wide_slice(u16_units);
+            let _ = GlobalUnlock(hdata);
+            let _ = CloseClipboard();
+
+            if text.trim().is_empty() {
+                Err("Clipboard text is empty.".to_owned())
+            } else {
+                Ok(text)
             }
         }
     }

@@ -1,4 +1,5 @@
 use voxflow_core::HudSignalKind;
+use voxflow_types::BeanPhaseTag;
 
 use crate::hud_win32::CapsuleCanvas;
 use crate::tokens_win32::{PremulArgb32, Win32Tokens};
@@ -6,6 +7,9 @@ use crate::tokens_win32::{PremulArgb32, Win32Tokens};
 pub const TRAY_CMD_TOGGLE_HANDS_FREE: u32 = 1001;
 pub const TRAY_CMD_SHOW_SUMMARY: u32 = 1002;
 pub const TRAY_CMD_QUIT: u32 = 1003;
+pub const TRAY_CMD_PAIR_OR_UNPAIR_BEAN: u32 = 1004;
+pub const TRAY_CMD_TOGGLE_BEAN_HOT_MIC: u32 = 1005;
+pub const TRAY_CMD_IMPORT_BEAN_KEY: u32 = 1006;
 
 /// Live Windows 10/11 theme and accessibility preferences read from Registry and `SystemParametersInfoW`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -69,23 +73,181 @@ pub fn render_tray_icon_32x32(
     canvas.pixels
 }
 
-/// Minimalist 3-item system tray command selected by the user.
+/// System tray menu command selected by the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     ToggleHandsFree,
     ShowSummaryToast,
+    PairOrUnpairBean,
+    ToggleBeanHotMic,
+    ImportBeanKeyFromClipboard,
     Quit,
 }
 
 impl TrayAction {
+    /// Maps a Win32 menu command identifier returned by `TrackPopupMenuEx` to a [`TrayAction`].
     pub const fn from_menu_id(cmd_id: u32) -> Option<Self> {
         match cmd_id {
             TRAY_CMD_TOGGLE_HANDS_FREE => Some(Self::ToggleHandsFree),
             TRAY_CMD_SHOW_SUMMARY => Some(Self::ShowSummaryToast),
+            TRAY_CMD_PAIR_OR_UNPAIR_BEAN => Some(Self::PairOrUnpairBean),
+            TRAY_CMD_TOGGLE_BEAN_HOT_MIC => Some(Self::ToggleBeanHotMic),
+            TRAY_CMD_IMPORT_BEAN_KEY => Some(Self::ImportBeanKeyFromClipboard),
             TRAY_CMD_QUIT => Some(Self::Quit),
             _ => None,
         }
     }
+}
+
+/// Lightweight Anker Recording Bean view state passed into the Windows system tray context menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrayBeanMenuState<'a> {
+    pub phase: BeanPhaseTag,
+    pub battery_pct: Option<u8>,
+    pub case_battery_pct: Option<u8>,
+    pub hot_mic_standby: bool,
+    pub status_line: &'a str,
+}
+
+/// Cross-platform tray popup menu row consumed by Win32 `AppendMenuW` and unit tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrayMenuEntry {
+    Item {
+        id: u32,
+        label: String,
+        checked: bool,
+        enabled: bool,
+    },
+    Separator,
+}
+
+/// Formats the connected Anker Recording Bean unpair menu label with live battery telemetry.
+pub fn format_connected_bean_unpair_label(
+    battery_pct: Option<u8>,
+    case_battery_pct: Option<u8>,
+) -> String {
+    match (battery_pct, case_battery_pct) {
+        (Some(bean_pct), Some(case_pct)) => {
+            format!("Anker Bean ({bean_pct}%, Case {case_pct}%) - Unpair")
+        }
+        (Some(bean_pct), None) => format!("Anker Bean ({bean_pct}%) - Unpair"),
+        (None, Some(case_pct)) => format!("Anker Bean (Case {case_pct}%) - Unpair"),
+        (None, None) => "Anker Bean - Unpair".to_owned(),
+    }
+}
+
+/// Builds the ordered Windows system tray popup menu entries for the active session and Bean phase.
+pub fn build_tray_menu_entries(
+    hands_free_active: bool,
+    recent_count: usize,
+    lexicon_count: usize,
+    bean: &TrayBeanMenuState<'_>,
+) -> Vec<TrayMenuEntry> {
+    let mut entries = Vec::with_capacity(8);
+    entries.push(TrayMenuEntry::Item {
+        id: TRAY_CMD_TOGGLE_HANDS_FREE,
+        label: "Toggle Hands-Free Dictation (Double-Tap Right Alt)".to_owned(),
+        checked: hands_free_active,
+        enabled: true,
+    });
+    entries.push(TrayMenuEntry::Item {
+        id: TRAY_CMD_SHOW_SUMMARY,
+        label: format!("Recent Transcripts ({recent_count}) & Learned Words ({lexicon_count})"),
+        checked: false,
+        enabled: true,
+    });
+    entries.push(TrayMenuEntry::Separator);
+
+    match bean.phase {
+        BeanPhaseTag::Unpaired => {
+            let trimmed = bean.status_line.trim();
+            if !trimmed.is_empty() && trimmed != "Not paired" {
+                entries.push(TrayMenuEntry::Item {
+                    id: 0,
+                    label: trimmed.to_owned(),
+                    checked: false,
+                    enabled: false,
+                });
+            }
+            entries.push(TrayMenuEntry::Item {
+                id: TRAY_CMD_PAIR_OR_UNPAIR_BEAN,
+                label: "Pair Anker Recording Bean".to_owned(),
+                checked: false,
+                enabled: true,
+            });
+        }
+        BeanPhaseTag::Scanning
+        | BeanPhaseTag::Connecting
+        | BeanPhaseTag::Handshaking
+        | BeanPhaseTag::AwaitingCaseButton => {
+            let status = if bean.status_line.trim().is_empty() {
+                "Connecting to Soundcore Work"
+            } else {
+                bean.status_line.trim()
+            };
+            entries.push(TrayMenuEntry::Item {
+                id: 0,
+                label: status.to_owned(),
+                checked: false,
+                enabled: false,
+            });
+            entries.push(TrayMenuEntry::Item {
+                id: TRAY_CMD_PAIR_OR_UNPAIR_BEAN,
+                label: "Cancel Bean Pairing".to_owned(),
+                checked: false,
+                enabled: true,
+            });
+        }
+        BeanPhaseTag::ReadyIdle
+        | BeanPhaseTag::StartingStream
+        | BeanPhaseTag::StreamingLive
+        | BeanPhaseTag::DrainingTail => {
+            entries.push(TrayMenuEntry::Item {
+                id: TRAY_CMD_PAIR_OR_UNPAIR_BEAN,
+                label: format_connected_bean_unpair_label(bean.battery_pct, bean.case_battery_pct),
+                checked: false,
+                enabled: true,
+            });
+            entries.push(TrayMenuEntry::Item {
+                id: TRAY_CMD_TOGGLE_BEAN_HOT_MIC,
+                label: "Anker Bean Clamshell Hot-Mic".to_owned(),
+                checked: bean.hot_mic_standby,
+                enabled: true,
+            });
+        }
+        BeanPhaseTag::AuthLocked => {
+            let trimmed = bean.status_line.trim();
+            if !trimmed.is_empty() {
+                entries.push(TrayMenuEntry::Item {
+                    id: 0,
+                    label: trimmed.to_owned(),
+                    checked: false,
+                    enabled: false,
+                });
+            }
+            entries.push(TrayMenuEntry::Item {
+                id: TRAY_CMD_IMPORT_BEAN_KEY,
+                label: "Import Bean Key JSON from Clipboard".to_owned(),
+                checked: false,
+                enabled: true,
+            });
+            entries.push(TrayMenuEntry::Item {
+                id: TRAY_CMD_PAIR_OR_UNPAIR_BEAN,
+                label: "Unpair Anker Recording Bean".to_owned(),
+                checked: false,
+                enabled: true,
+            });
+        }
+    }
+
+    entries.push(TrayMenuEntry::Separator);
+    entries.push(TrayMenuEntry::Item {
+        id: TRAY_CMD_QUIT,
+        label: "Quit VoxFlow".to_owned(),
+        checked: false,
+        enabled: true,
+    });
+    entries
 }
 
 #[cfg(windows)]
@@ -274,12 +436,13 @@ pub mod win32_tray {
             );
         }
 
-        /// Displays the minimalist 3-item native Win32 context menu at the cursor.
+        /// Displays the native Win32 context menu at the cursor including Anker Recording Bean controls.
         pub fn show_context_menu(
             &self,
             hands_free_active: bool,
             recent_count: usize,
             lexicon_count: usize,
+            bean: &TrayBeanMenuState<'_>,
         ) -> Option<TrayAction> {
             unsafe {
                 let hmenu = CreatePopupMenu();
@@ -287,30 +450,35 @@ pub mod win32_tray {
                     return None;
                 }
 
-                let hf_flags = MF_STRING | if hands_free_active { MF_CHECKED } else { 0 };
-                let hf_label = to_wide_nul("Toggle Hands-Free Dictation (Double-Tap Right Alt)");
-                let summary_label = to_wide_nul(&format!(
-                    "Recent Transcripts ({recent_count}) & Learned Words ({lexicon_count})"
-                ));
-                let quit_label = to_wide_nul("Quit VoxFlow");
-
-                let _ = AppendMenuW(
-                    hmenu,
-                    hf_flags,
-                    TRAY_CMD_TOGGLE_HANDS_FREE as usize,
-                    hf_label.as_ptr(),
-                );
-                let _ = AppendMenuW(
-                    hmenu,
-                    MF_STRING,
-                    TRAY_CMD_SHOW_SUMMARY as usize,
-                    summary_label.as_ptr(),
-                );
-                let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, core::ptr::null());
-                let _ = AppendMenuW(hmenu, MF_STRING, TRAY_CMD_QUIT as usize, quit_label.as_ptr());
+                let entries =
+                    build_tray_menu_entries(hands_free_active, recent_count, lexicon_count, bean);
+                for entry in &entries {
+                    match entry {
+                        TrayMenuEntry::Separator => {
+                            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, core::ptr::null());
+                        }
+                        TrayMenuEntry::Item {
+                            id,
+                            label,
+                            checked,
+                            enabled,
+                        } => {
+                            let mut flags = MF_STRING;
+                            if *checked {
+                                flags |= MF_CHECKED;
+                            }
+                            if !*enabled {
+                                flags |= MF_GRAYED | MF_DISABLED;
+                            }
+                            let wide = to_wide_nul(label);
+                            let _ = AppendMenuW(hmenu, flags, *id as usize, wide.as_ptr());
+                        }
+                    }
+                }
 
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
+                // Win32 TrackPopupMenuEx requires the owner HWND to hold foreground status so clicking outside dismisses the popup.
                 let _ = SetForegroundWindow(self.owner_hwnd);
                 let cmd = TrackPopupMenuEx(
                     hmenu,
