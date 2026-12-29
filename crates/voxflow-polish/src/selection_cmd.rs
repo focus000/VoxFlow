@@ -83,10 +83,29 @@ pub fn strip_meta_commentary(raw: &str) -> String {
             break;
         }
     }
+    if let Some(open) = s.find("<think>") {
+        s.truncate(open);
+        s = s.trim().to_owned();
+    }
+
+    while let (Some(open), Some(close)) = (s.find("<instruction>"), s.find("</instruction>")) {
+        if open < close {
+            let mut candidate = s.clone();
+            candidate.replace_range(open..close + "</instruction>".len(), "");
+            let trimmed = candidate.trim();
+            if !trimmed.is_empty() {
+                s = trimmed.to_owned();
+                continue;
+            }
+        }
+        break;
+    }
 
     for tag in &[
         "<selected_text>",
         "</selected_text>",
+        "<instruction>",
+        "</instruction>",
         "<transcript>",
         "</transcript>",
         "<output>",
@@ -164,4 +183,18 @@ fn format_as_markdown_bullets(items: &[String], target_count: Option<usize>) -> 
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_meta_commentary;
+
+    #[test]
+    fn strip_meta_commentary_removes_instruction_tags_and_unclosed_trailing_think() {
+        let wrapped = "<think>drafting</think><instruction>make polite</instruction><output>Please update the API spec today.</output><think>truncated";
+        assert_eq!(
+            strip_meta_commentary(wrapped),
+            "Please update the API spec today."
+        );
+    }
 }

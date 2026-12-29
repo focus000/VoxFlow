@@ -6,7 +6,6 @@ import Foundation
 import RustCoreBridge
 import os
 
-/// Snapshot of a single `NSPasteboardItem` saved prior to a guarded fallback paste transaction.
 private struct SavedPasteboardItem: Sendable {
     let payloadsByType: [(NSPasteboard.PasteboardType, Data)]
 }
@@ -15,7 +14,7 @@ private struct SavedPasteboardItem: Sendable {
 @MainActor
 public final class AXContextInjector {
     public static let pasteMutexDurationSeconds: TimeInterval = 0.500
-    public static let clipboardRestoreDelaySeconds: TimeInterval = 0.180
+    public static let clipboardRestoreDelaySeconds: TimeInterval = 0.300
     public static let axMessagingTimeoutSeconds: Float = 0.08
 
     internal var simulateSelfPIDFrontmost: Bool = false
@@ -90,7 +89,6 @@ public final class AXContextInjector {
 
     /// Prompts macOS System Settings -> Privacy & Security -> Accessibility and deep-links to the Accessibility pane when untrusted.
     public func requestAccessibilityPrompt() {
-        // kAXTrustedCheckOptionPrompt CFString key triggers the system Accessibility trust sheet.
         let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
         let trusted = AXIsProcessTrustedWithOptions(options)
         if !trusted,
@@ -351,6 +349,42 @@ public final class AXContextInjector {
         return String(value.suffix(maxCharacters))
     }
 
+    nonisolated private static func shouldBypassDirectAXInsertion(bundleID: String) -> Bool {
+        let low = bundleID.lowercased()
+        if low.isEmpty {
+            return false
+        }
+        let nonNativePrefixes = [
+            "com.apple.terminal",
+            "com.googlecode.iterm2",
+            "com.mitchellh.ghostty",
+            "dev.warp.",
+            "net.kovidgoyal.kitty",
+            "org.alacritty",
+            "io.alacritty",
+            "com.github.wez.wezterm",
+            "com.microsoft.vscode",
+            "com.todesktop.",
+            "dev.zed.zed",
+            "com.jetbrains.",
+            "com.sublimetext.",
+            "com.tinyspeck.slackmacgap",
+            "com.tencent.xinwechat",
+            "ru.keepcoder.telegram",
+            "com.hnc.discord",
+            "com.bytedance.feishu",
+            "com.google.chrome",
+            "company.thebrowser.browser",
+            "org.mozilla.firefox",
+            "com.microsoft.edgemac",
+            "com.apple.safari",
+            "md.obsidian",
+            "notion.id",
+            "com.linear"
+        ]
+        return nonNativePrefixes.contains { low.hasPrefix($0) }
+    }
+
     /// Tier-2 direct Accessibility commit via `kAXSelectedTextAttribute` (zero `NSPasteboard` touch).
     public func tryCommitViaAccessibility(_ text: String) -> Bool {
         if isSelfProcessFocused {
@@ -361,8 +395,19 @@ public final class AXContextInjector {
             return false
         }
         guard isAccessibilityTrusted else { return false }
+        let frontBundle = simulatedFrontApp?.bundleIdentifier
+            ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            ?? ""
+        if Self.shouldBypassDirectAXInsertion(bundleID: frontBundle) {
+            return false
+        }
         let systemWide = makeTimedSystemWideElement()
         guard let focusedElement = copyExternalFocusedElement(from: systemWide) else {
+            return false
+        }
+        if let role = copyAXStringAttribute(focusedElement, attribute: kAXRoleAttribute),
+           role == "AXWebArea"
+        {
             return false
         }
         var isSettable = DarwinBoolean(false)
@@ -374,12 +419,24 @@ public final class AXContextInjector {
         guard checkErr == .success, isSettable.boolValue else {
             return false
         }
+        let preValue = copyAXStringAttribute(focusedElement, attribute: kAXValueAttribute)
+        let preRange = copyAXSelectedRange(focusedElement)
         let writeErr = AXUIElementSetAttributeValue(
             focusedElement,
             kAXSelectedTextAttribute as CFString,
             text as CFTypeRef
         )
-        return writeErr == .success
+        guard writeErr == .success else {
+            return false
+        }
+        if !text.isEmpty, (preValue != nil || preRange != nil) {
+            let postValue = copyAXStringAttribute(focusedElement, attribute: kAXValueAttribute)
+            let postRange = copyAXSelectedRange(focusedElement)
+            if postValue == preValue && postRange == preRange {
+                return false
+            }
+        }
+        return true
     }
 
     /// Tier-3 `NSPasteboard.general.changeCount`-guarded `500 ms`-mutex fallback paste (`break-ui` #14).
@@ -399,7 +456,17 @@ public final class AXContextInjector {
         let snapshot = snapshotPasteboard(pasteboard)
 
         pasteboard.clearContents()
-        guard pasteboard.setString(text, forType: .string) else {
+        let item = NSPasteboardItem()
+        guard item.setString(text, forType: .string) else {
+            pasteMutexLockedUntil = MonotonicMillis(0)
+            return false
+        }
+        if synthesizeCommandV {
+            let emptyMarker = Data()
+            item.setData(emptyMarker, forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+            item.setData(emptyMarker, forType: NSPasteboard.PasteboardType("org.nspasteboard.AutoGeneratedType"))
+        }
+        guard pasteboard.writeObjects([item]) else {
             pasteMutexLockedUntil = MonotonicMillis(0)
             return false
         }
@@ -439,7 +506,6 @@ public final class AXContextInjector {
         }
     }
 
-    // NSPasteboard.changeCount increments on every external Cmd+C; aborting restore when changeCount != expectedChangeCount preserves concurrent user copies (break-ui #14).
     private func restorePasteboardIfUnchanged(
         _ pasteboard: NSPasteboard,
         expectedChangeCount: Int,
@@ -462,7 +528,7 @@ public final class AXContextInjector {
     }
 
     private func postCommandVKeyEvents() -> Bool {
-        guard let source = CGEventSource(stateID: .combinedSessionState),
+        guard let source = CGEventSource(stateID: .privateState),
               let keyDown = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
               let keyUp = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false)
         else {

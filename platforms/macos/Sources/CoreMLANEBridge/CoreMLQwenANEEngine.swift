@@ -387,7 +387,7 @@ public final class QwenBPETokenizer: Sendable {
 
 /// Stateful macOS 15+ Apple Neural Engine runner for `anemll-Qwen-Qwen3-0.6B-ctx512_0.3.4` (`LUT6` multifunction `prefill` + `infer` with frozen 64-token `MLState` system-prompt snapshots).
 @available(macOS 15.0, *)
-public final class CoreMLQwenANEEngine {
+public final class CoreMLQwenANEEngine: @unchecked Sendable {
     public static let subdirectoryName = "qwen3-0.6b-ane"
     public static let contextLength = 512
     public static let prefillBatchSize = 64

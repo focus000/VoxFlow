@@ -198,15 +198,48 @@ else
     printf '%s installed at %s\n' "${MODELS_LABEL}" "${MODELS_DST}"
 fi
 
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+
 if [[ "${MODE}" == "system" ]]; then
     printf 'Installing VoxFlow into /Applications/VoxFlow.app and /Library/Input Methods/VoxFlow.app...\n'
     if [[ "$(id -u)" -eq 0 ]]; then
         /usr/sbin/installer -pkg "${PKG_PATH}" -target /
+    elif [[ ! -t 0 ]] && ( : </dev/tty ) 2>/dev/null; then
+        sudo /usr/sbin/installer -pkg "${PKG_PATH}" -target / </dev/tty
     else
         sudo /usr/sbin/installer -pkg "${PKG_PATH}" -target /
     fi
+    for stale in "${HOME}/Applications/VoxFlow.app" "${HOME}/Library/Input Methods/VoxFlow.app"; do
+        if [[ -d "${stale}" ]]; then
+            [[ -x "${LSREGISTER}" ]] && "${LSREGISTER}" -u "${stale}" >/dev/null 2>&1 || true
+            rm -rf "${stale}"
+        fi
+    done
+    [[ -x "${LSREGISTER}" ]] && "${LSREGISTER}" -u "/Library/Input Methods/VoxFlow.app" >/dev/null 2>&1 || true
+    [[ -x "${LSREGISTER}" ]] && "${LSREGISTER}" -f "/Applications/VoxFlow.app" >/dev/null 2>&1 || true
     TARGET_APP="/Library/Input Methods/VoxFlow.app"
+    LAUNCHER_DISPLAY="/Applications/VoxFlow.app"
 else
+    killall VoxFlowMac 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        pgrep -x VoxFlowMac >/dev/null 2>&1 || break
+        sleep 0.1
+    done
+    killall -9 VoxFlowMac 2>/dev/null || true
+
+    for sys_stale in "/Applications/VoxFlow.app" "/Library/Input Methods/VoxFlow.app"; do
+        if [[ -d "${sys_stale}" ]]; then
+            [[ -x "${LSREGISTER}" ]] && "${LSREGISTER}" -u "${sys_stale}" >/dev/null 2>&1 || true
+            if [[ "$(id -u)" -eq 0 ]] || sudo -n true >/dev/null 2>&1; then
+                sudo rm -rf "${sys_stale}" 2>/dev/null || true
+                sudo pkgutil --forget com.voxflow.inputmethod.macos.pkg >/dev/null 2>&1 || true
+            elif [[ -t 0 || -t 1 ]] && (: </dev/tty) 2>/dev/null; then
+                sudo rm -rf "${sys_stale}" </dev/tty 2>/dev/null || true
+                sudo pkgutil --forget com.voxflow.inputmethod.macos.pkg </dev/tty >/dev/null 2>&1 || true
+            fi
+        fi
+    done
+
     EXPAND_DIR="${WORK_DIR}/expanded"
     pkgutil --expand-full "${PKG_PATH}" "${EXPAND_DIR}"
     PAYLOAD_IME="${EXPAND_DIR}/VoxFlowComponent.pkg/Payload/Library/Input Methods/VoxFlow.app"
@@ -221,9 +254,11 @@ else
     xattr -dr com.apple.quarantine "${TMP_APP}" 2>/dev/null || true
     rm -rf "${TARGET_APP}"
     mv "${TMP_APP}" "${TARGET_APP}"
+    [[ -x "${LSREGISTER}" ]] && "${LSREGISTER}" -u "${TARGET_APP}" >/dev/null 2>&1 || true
 
+    USER_APPS="${HOME}/Applications"
+    LAUNCHER_DISPLAY="${USER_APPS}/VoxFlow.app"
     if [[ -d "${PAYLOAD_LAUNCHER}" ]]; then
-        USER_APPS="${HOME}/Applications"
         USER_LAUNCHER="${USER_APPS}/VoxFlow.app"
         TMP_LAUNCHER="${USER_APPS}/.VoxFlow.app.tmp.$$"
         mkdir -p "${USER_APPS}"
@@ -232,18 +267,19 @@ else
         xattr -dr com.apple.quarantine "${TMP_LAUNCHER}" 2>/dev/null || true
         rm -rf "${USER_LAUNCHER}"
         mv "${TMP_LAUNCHER}" "${USER_LAUNCHER}"
+        [[ -x "${LSREGISTER}" ]] && "${LSREGISTER}" -f "${USER_LAUNCHER}" >/dev/null 2>&1 || true
     fi
 
     if [[ -x "${TARGET_APP}/Contents/MacOS/voxflow-register-ime" ]]; then
         "${TARGET_APP}/Contents/MacOS/voxflow-register-ime" "${TARGET_APP}" || true
     fi
-    killall VoxFlowMac 2>/dev/null || true
-    sleep 0.2
     if /usr/bin/codesign -dv "${TARGET_APP}" 2>&1 | /usr/bin/grep -q "TeamIdentifier=not set"; then
         /usr/bin/tccutil reset Accessibility com.voxflow.inputmethod.macos 2>/dev/null || true
     fi
-    /usr/bin/open -a "${TARGET_APP}" --args --open-welcome 2>/dev/null || true
+    if [[ -x "${TARGET_APP}/Contents/MacOS/VoxFlowMac" ]]; then
+        "${TARGET_APP}/Contents/MacOS/VoxFlowMac" --open-welcome </dev/null >/dev/null 2>&1 &
+    fi
 fi
 
-printf 'VoxFlow %s installed at %s and visible in Launchpad (/Applications/VoxFlow.app).\n' "${VERSION}" "${TARGET_APP}"
-printf 'Grant Microphone & On-Device Speech in the Welcome window, then hold Fn in any text field to speak.\n'
+printf 'VoxFlow %s installed at %s and visible in Launchpad (%s).\n' "${VERSION}" "${TARGET_APP}" "${LAUNCHER_DISPLAY}"
+printf 'Grant Microphone & Accessibility in the Welcome window, then hold Option+Space (or Right Option / Fn Hold) in any text field to speak.\n'

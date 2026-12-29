@@ -1,6 +1,8 @@
+@preconcurrency import AVFoundation
 import AppKit
 @preconcurrency import Carbon.HIToolbox
 import CommonCrypto
+import CoreAudio
 @preconcurrency import CoreML
 import CoreMLANEBridge
 import CryptoKit
@@ -256,9 +258,11 @@ struct VoxFlowMacUITests {
     @Test("AppKit Welcome NSWindow opens reliably on launch or Launchpad click and closes cleanly")
     func welcomeWindowOpensAndClosesReliably() {
         #expect(VoxFlowCoordinator.openWelcomeNotificationName.rawValue == "com.voxflow.macos.openWelcome")
+        #expect(VoxFlowCoordinator.appVersionDisplayString.hasPrefix("v"))
+        #expect(VoxFlowCoordinator.versionRank() >= 110)
         let coord = VoxFlowCoordinator()
         let win = coord.openWelcomeWindow()
-        #expect(win.title == "Welcome to VoxFlow")
+        #expect(win.title == "Welcome to VoxFlow \(VoxFlowCoordinator.appVersionDisplayString)")
         #expect(coord.showWelcomeCard)
         coord.closeWelcomeWindow()
         #expect(!coord.showWelcomeCard)
@@ -418,7 +422,7 @@ struct VoxFlowDeadlockRegressionTests {
             0.30 * sinf(Float(idx) * 0.18)
         }
         let onPCM = coord.audioEngine.onPCMFrames
-        let maxInFlightBox = OSAllocatedUnfairLock(initialState: 0)
+        let sawScheduledDrainBox = OSAllocatedUnfairLock(initialState: false)
 
         let wallStartNanos = DispatchTime.now().uptimeNanoseconds
 
@@ -426,7 +430,7 @@ struct VoxFlowDeadlockRegressionTests {
             onPCM: onPCM,
             speechPCM: speechPCM,
             coord: coord,
-            maxInFlightBox: maxInFlightBox
+            sawScheduledDrainBox: sawScheduledDrainBox
         )
 
         var syntheticClock = MonotonicMillis.now().rawValue + 1_000
@@ -492,10 +496,10 @@ struct VoxFlowDeadlockRegressionTests {
         await coord.drainPendingEvents()
 
         let elapsedSeconds = Double(DispatchTime.now().uptimeNanoseconds &- wallStartNanos) / 1_000_000_000.0
-        let maxInFlight = maxInFlightBox.withLock { $0 }
+        let sawScheduledDrain = sawScheduledDrainBox.withLock { $0 }
 
         #expect(elapsedSeconds < 2.0)
-        #expect(maxInFlight <= 8)
+        #expect(sawScheduledDrain)
         #expect(!coord.audioEngine.isCapturing)
         #expect(coord.sessionStateTag == .committedWatch)
         #expect(coord.welcomeSandboxText == "Send it tomorrow at 4:00 PM.")
@@ -516,7 +520,7 @@ struct VoxFlowDeadlockRegressionTests {
         onPCM: (@Sendable (_ samples: [Float], _ sampleRateHz: UInt32) -> Void)?,
         speechPCM: [Float],
         coord: VoxFlowCoordinator,
-        maxInFlightBox: OSAllocatedUnfairLock<Int>
+        sawScheduledDrainBox: OSAllocatedUnfairLock<Bool>
     ) -> DispatchGroup {
         let group = DispatchGroup()
         for _ in 0..<4 {
@@ -524,11 +528,8 @@ struct VoxFlowDeadlockRegressionTests {
             DispatchQueue.global(qos: .userInteractive).async {
                 for _ in 0..<200 {
                     onPCM?(speechPCM, 16_000)
-                    let observed = coord.inFlightPCMChunkCount
-                    maxInFlightBox.withLock { currentMax in
-                        if observed > currentMax {
-                            currentMax = observed
-                        }
+                    if coord.isPCMDrainScheduled {
+                        sawScheduledDrainBox.withLock { $0 = true }
                     }
                 }
                 group.leave()
@@ -1007,7 +1008,7 @@ struct MacCoreMLANESenseVoiceTests {
             dir = parent
         }
 
-        return candidates.first(where: CoreMLANERunner.hasCompleteCoreMLBundle(at:))
+        return candidates.first(where: CoreMLANERunner.hasCompleteCoreMLAndQwenBundle(at:))
     }
 
     private static func loadMono16BitPCM16kHzWAV(_ url: URL) throws -> [Float] {
@@ -1323,7 +1324,7 @@ struct MacCoreMLANESenseVoiceTests {
             return
         }
 
-        #expect(CoreMLANERunner.hasCompleteCoreMLBundle(at: coremlRoot))
+        #expect(CoreMLANERunner.hasCompleteCoreMLAndQwenBundle(at: coremlRoot))
         let vocab = try CoreMLANERunner.loadSenseVoiceVocabulary(
             from: coremlRoot.appendingPathComponent("vocab.json", isDirectory: false)
         )
@@ -1621,7 +1622,7 @@ struct MacV017LiveRegressionTests {
             )
         }
         candidates.append(URL(fileURLWithPath: "/Library/Application Support/VoxFlow/CoreMLModels", isDirectory: true))
-        return candidates.first(where: CoreMLANERunner.hasCompleteCoreMLBundle(at:))
+        return candidates.first(where: CoreMLANERunner.hasCompleteCoreMLAndQwenBundle(at:))
     }
 
     private static func loadMono16BitPCM16kHzWAV(_ url: URL) throws -> [Float] {
@@ -2605,5 +2606,194 @@ struct MacAnkerBeanIntegrationTests {
         await coord.drainPendingEvents()
         #expect(coord.beanStatus.phase == .unpaired)
         #expect(!beanSession.hasPersistedBeanPairing)
+    }
+}
+
+@Suite("v0.1.10 MacBook Pro Multi-Channel Audio, Dedup Versioning & CoreML Upgrade Regression Tests")
+struct MacBookProDeduplicationAndSpeechRegressionTests {
+    @Test("MBP Multi-Channel Mic Array: discrete 2ch/3ch/4ch 48kHz AVAudioPCMBuffer never collapses to 0.0 silence even when ch0 is silent")
+    func multiChannelDiscreteBufferDownmixesAndResamplesTo16kHzSpeech() throws {
+        let frames48k: AVAudioFrameCount = 4_800
+        let discreteTag = kAudioChannelLayoutTag_DiscreteInOrder | UInt32(3)
+        guard let discreteLayout = AVAudioChannelLayout(layoutTag: discreteTag) else {
+            Issue.record("Failed to construct 3-channel discrete AVAudioChannelLayout")
+            return
+        }
+        let discreteFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 48_000.0,
+            interleaved: false,
+            channelLayout: discreteLayout
+        )
+        guard let buffer3ch = AVAudioPCMBuffer(pcmFormat: discreteFormat, frameCapacity: frames48k),
+              let chPtrs = buffer3ch.floatChannelData
+        else {
+            Issue.record("Failed to allocate 3-channel 48kHz AVAudioPCMBuffer")
+            return
+        }
+        buffer3ch.frameLength = frames48k
+
+        for i in 0..<Int(frames48k) {
+            let t = Float(i) / 48_000.0
+            let voiceWave = 0.24 * sinf(2.0 * Float.pi * 440.0 * t)
+            chPtrs[0][i] = 0.0
+            chPtrs[1][i] = voiceWave
+            chPtrs[2][i] = voiceWave
+        }
+
+        let resampled = AudioCaptureEngine.downmixAndResampleTo16kHzMono(from: buffer3ch)
+        #expect(resampled.count >= 1_550 && resampled.count <= 1_650)
+
+        let tailSlice = resampled.suffix(1_200)
+        let energy = tailSlice.reduce(Float(0.0)) { $0 + $1 * $1 }
+        let rms = sqrtf(energy / Float(tailSlice.count))
+        #expect(rms > 0.10)
+    }
+
+    @Test("CoreML 3-Tier Upgrade Resolution: SenseVoice-only CoreMLModels directory (without qwen3-0.6b-ane) still resolves and loads ASR")
+    func senseVoiceOnlyUpgradeDirectoryResolvesCleanly() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("vf-coreml-upgrade-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let userAppSupport = tempRoot.appendingPathComponent("UserAppSupport", isDirectory: true)
+        let systemAppSupport = tempRoot.appendingPathComponent("SystemAppSupport", isDirectory: true)
+        let userCoreML = userAppSupport
+            .appendingPathComponent("VoxFlow", isDirectory: true)
+            .appendingPathComponent("CoreMLModels", isDirectory: true)
+        let systemCoreML = systemAppSupport
+            .appendingPathComponent("VoxFlow", isDirectory: true)
+            .appendingPathComponent("CoreMLModels", isDirectory: true)
+
+        try fm.createDirectory(at: userCoreML, withIntermediateDirectories: true)
+
+        let asrFiles = [
+            "SenseVoicePreprocessor.mlmodelc/coremldata.bin",
+            "SenseVoicePreprocessor.mlmodelc/model.mil",
+            "SenseVoicePreprocessor.mlmodelc/weights/weight.bin",
+            "SenseVoiceSmall_int8.mlmodelc/coremldata.bin",
+            "SenseVoiceSmall_int8.mlmodelc/model.mil",
+            "SenseVoiceSmall_int8.mlmodelc/weights/weight.bin",
+            "vocab.json"
+        ]
+        for rel in asrFiles {
+            let fileURL = systemCoreML.appendingPathComponent(rel, isDirectory: false)
+            try fm.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("stub".utf8).write(to: fileURL)
+        }
+
+        #expect(!CoreMLANERunner.hasCompleteCoreMLAndQwenBundle(at: systemCoreML))
+        #expect(CoreMLANERunner.hasCompleteSenseVoiceCoreMLBundle(at: systemCoreML))
+
+        let resolved = CoreMLANERunner.resolveCoreMLModelsDirectory(
+            explicitDirectory: nil,
+            environment: [:],
+            userApplicationSupportDirectory: userAppSupport,
+            systemApplicationSupportDirectory: systemAppSupport,
+            bundleResourceURL: nil
+        )
+        #expect(resolved.standardizedFileURL.path == systemCoreML.standardizedFileURL.path)
+        let downloadingStatus = ANERuntimeStatus(backendKind: .downloadingModels, chipGeneration: .m4)
+        #expect(downloadingStatus.menuBarSummary == "Engine: Downloading Local Speech Models…")
+    }
+
+    @Test("Electron / Cursor / WeChat AX Bypass & Monotonic v0.1.10 Version Rank")
+    @MainActor
+    func electronAxBypassAndVersionRank() {
+        #expect(VoxFlowCoordinator.appVersionDisplayString == "v0.1.10")
+        #expect(VoxFlowCoordinator.versionRank() == 110)
+
+        let injector = AXContextInjector()
+        for bundleID in [
+            "com.todesktop.230313mzl4w4u92",
+            "com.microsoft.VSCode",
+            "com.tencent.xinWeChat",
+            "com.google.Chrome",
+            "com.mitchellh.ghostty"
+        ] {
+            injector.simulatedFrontApp = (
+                localizedName: "TestApp",
+                bundleIdentifier: bundleID,
+                processIdentifier: 88_888
+            )
+            #expect(!injector.tryCommitViaAccessibility("hello from MBP"))
+        }
+    }
+
+    @Test("CoreML Mirror Auto-Fetch SHA-256 Integrity: accepts verified SHA-256 payload and rejects tampered payload")
+    func coreMLMirrorDownloaderVerifiesSHA256AndRejectsTamperedPayloads() async throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("vf-mirror-sha256-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let mirrorRoot = tempRoot.appendingPathComponent("mirror", isDirectory: true)
+        let targetGood = tempRoot.appendingPathComponent("targetGood", isDirectory: true)
+        let targetBad = tempRoot.appendingPathComponent("targetBad", isDirectory: true)
+
+        let payload = Data("verified-coreml-payload-bytes".utf8)
+        let expectedHex = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        let repoPath = "FluidInference/sensevoice-small-coreml/resolve/main"
+        let relPath = "SenseVoicePreprocessor.mlmodelc/coremldata.bin"
+
+        let servedFile = mirrorRoot
+            .appendingPathComponent(repoPath, isDirectory: true)
+            .appendingPathComponent(relPath, isDirectory: false)
+        try fm.createDirectory(at: servedFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try payload.write(to: servedFile)
+
+        let log = Logger(subsystem: "com.voxflow.tests", category: "MirrorSHA256")
+        let goodSpec = VoxFlowCoordinator.CoreMLRemoteFileSpec(
+            remoteRepo: repoPath,
+            relPath: relPath,
+            minBytes: 8,
+            sha256: expectedHex
+        )
+        let ok = await VoxFlowCoordinator.downloadCoreMLASRFilesFromHuggingFaceMirrors(
+            targetDir: targetGood,
+            mirrorBases: [mirrorRoot.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))],
+            fileSpecs: [goodSpec],
+            requireCompleteBundleCheck: false,
+            logger: log
+        )
+        #expect(ok)
+        let written = try Data(contentsOf: targetGood.appendingPathComponent(relPath, isDirectory: false))
+        #expect(written == payload)
+
+        try Data("tampered-coreml-payload-bytes!".utf8).write(to: servedFile)
+        let rejected = await VoxFlowCoordinator.downloadCoreMLASRFilesFromHuggingFaceMirrors(
+            targetDir: targetBad,
+            mirrorBases: [mirrorRoot.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))],
+            fileSpecs: [goodSpec],
+            requireCompleteBundleCheck: false,
+            logger: log
+        )
+        #expect(!rejected)
+        #expect(!fm.fileExists(atPath: targetBad.appendingPathComponent(relPath, isDirectory: false).path))
+        #expect(VoxFlowCoordinator.coreMLASRRemoteFileSpecs.count == 14)
+        #expect(VoxFlowCoordinator.coreMLASRRemoteFileSpecs.allSatisfy { $0.sha256.count == 64 })
+    }
+
+    @Test("Cold ANE Warmup Non-Blocking Finalize: transcribeFinalUtterance never blocks while startAsyncWarmup is compiling without ncnn models")
+    func coldWarmingUpPhaseNeverBlocksFinalUtteranceOnLoaderQueue() throws {
+        let fm = FileManager.default
+        let emptyModelsDir = fm.temporaryDirectory.appendingPathComponent("vf-empty-coreml-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: emptyModelsDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: emptyModelsDir) }
+
+        let runner = CoreMLANERunner(
+            modelDirectory: emptyModelsDir,
+            ncnnModelsDirectory: emptyModelsDir,
+            environment: [:]
+        )
+        runner.markWarmupInProgressIfNeeded()
+        runner.resetStream()
+        let samples: [Float] = (0..<1_600).map { 0.22 * sinf(Float($0) * 0.14) }
+        _ = samples.withUnsafeBufferPointer { buf in
+            runner.pushStreamingPCM(pcm: buf, sampleRateHz: 16_000)
+        }
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        _ = runner.transcribeFinalUtterance()
+        let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds &- t0) / 1_000_000.0
+        #expect(elapsedMs < 1_000.0)
     }
 }

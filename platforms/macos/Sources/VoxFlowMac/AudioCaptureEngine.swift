@@ -5,7 +5,6 @@ import CoreAudio
 import Foundation
 import os
 
-/// Cascaded 4th-order Butterworth 80 Hz high-pass filter (two RBJ biquads in Transposed Direct Form II).
 struct Butterworth80HzHighPassFilter: Sendable {
     private var z1Stage1: Double = 0.0
     private var z2Stage1: Double = 0.0
@@ -158,26 +157,109 @@ private final class AudioCleanupBox: @unchecked Sendable {
 }
 
 private final class RealtimeTapContext: @unchecked Sendable {
-    let converter: AVAudioConverter?
     let targetFormat: AVAudioFormat
-    let hwSampleRate: Double
     let frameTracker: AtomicTimestampBox
     let pcmCallback: (@Sendable (_ samples: [Float], _ sampleRateHz: UInt32) -> Void)?
+    private let converterLock = NSLock()
+    private var cachedSourceSampleRate: Double = 0.0
+    private var cachedMonoFormat: AVAudioFormat?
+    private var cachedConverter: AVAudioConverter?
     var highPass: Butterworth80HzHighPassFilter
 
     init(
-        converter: AVAudioConverter?,
         targetFormat: AVAudioFormat,
-        hwSampleRate: Double,
         frameTracker: AtomicTimestampBox,
         pcmCallback: (@Sendable (_ samples: [Float], _ sampleRateHz: UInt32) -> Void)?
     ) {
-        self.converter = converter
         self.targetFormat = targetFormat
-        self.hwSampleRate = hwSampleRate
         self.frameTracker = frameTracker
         self.pcmCallback = pcmCallback
         self.highPass = Butterworth80HzHighPassFilter(sampleRate: 16_000.0)
+    }
+
+    func convertMonoTo16kHz(monoSamples: [Float], sourceSampleRate: Double) -> [Float] {
+        guard !monoSamples.isEmpty, sourceSampleRate > 0 else { return [] }
+        if abs(sourceSampleRate - 16_000.0) < 1.0 {
+            return monoSamples
+        }
+
+        converterLock.lock()
+        if abs(sourceSampleRate - cachedSourceSampleRate) >= 1.0 || cachedMonoFormat == nil {
+            cachedSourceSampleRate = sourceSampleRate
+            if let monoFmt = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: sourceSampleRate,
+                channels: 1,
+                interleaved: false
+            ) {
+                cachedMonoFormat = monoFmt
+                cachedConverter = AVAudioConverter(from: monoFmt, to: targetFormat)
+            } else {
+                cachedMonoFormat = nil
+                cachedConverter = nil
+            }
+        }
+        let monoFmt = cachedMonoFormat
+        let converter = cachedConverter
+        converterLock.unlock()
+
+        if let monoFmt, let converter {
+            let ratio = 16_000.0 / sourceSampleRate
+            let outCapacity = AVAudioFrameCount(max(64, Int(Double(monoSamples.count) * ratio) + 256))
+            if let convertedBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCapacity) {
+                final class InputCursorBox: @unchecked Sendable {
+                    var offset: Int = 0
+                }
+                let cursorBox = InputCursorBox()
+                var convError: NSError?
+                converter.convert(to: convertedBuf, error: &convError) { reqPackets, outStatus in
+                    let remaining = monoSamples.count - cursorBox.offset
+                    guard remaining > 0 else {
+                        outStatus.pointee = .noDataNow
+                        return nil
+                    }
+                    let take = min(max(1, Int(reqPackets)), remaining)
+                    guard let sliceBuf = AVAudioPCMBuffer(
+                        pcmFormat: monoFmt,
+                        frameCapacity: AVAudioFrameCount(take)
+                    ),
+                        let dstMono = sliceBuf.floatChannelData?[0]
+                    else {
+                        outStatus.pointee = .noDataNow
+                        return nil
+                    }
+                    sliceBuf.frameLength = AVAudioFrameCount(take)
+                    let sliceStart = cursorBox.offset
+                    cursorBox.offset += take
+                    monoSamples.withUnsafeBufferPointer { src in
+                        if let base = src.baseAddress {
+                            dstMono.update(from: base + sliceStart, count: take)
+                        }
+                    }
+                    outStatus.pointee = .haveData
+                    return sliceBuf
+                }
+                if convError == nil,
+                   let chData = convertedBuf.floatChannelData?[0],
+                   convertedBuf.frameLength > 0
+                {
+                    return Array(UnsafeBufferPointer(start: chData, count: Int(convertedBuf.frameLength)))
+                }
+            }
+        }
+
+        let ratio = 16_000.0 / sourceSampleRate
+        let outCount = max(1, Int((Double(monoSamples.count) * ratio).rounded()))
+        var fallback = [Float](repeating: 0.0, count: outCount)
+        let lastIdx = monoSamples.count - 1
+        for i in 0..<outCount {
+            let pos = Double(i) / ratio
+            let lo = min(lastIdx, max(0, Int(pos)))
+            let hi = min(lastIdx, lo + 1)
+            let frac = Float(pos - Double(lo))
+            fallback[i] = monoSamples[lo] * (1.0 - frac) + monoSamples[hi] * frac
+        }
+        return fallback
     }
 }
 
@@ -190,7 +272,7 @@ public final class AudioCaptureEngine {
     public let isHardwareCaptureEnabled: Bool
 
     private let logger = Logger(subsystem: "com.voxflow.inputmethod.macos", category: "AudioCapture")
-    private let audioEngine = AVAudioEngine()
+    private var audioEngine = AVAudioEngine()
     private let processingQueue = DispatchQueue(label: "com.voxflow.audio.capture", qos: .userInteractive)
     private let cleanup = AudioCleanupBox()
 
@@ -206,6 +288,7 @@ public final class AudioCaptureEngine {
 
     public var onPCMFrames: (@Sendable (_ samples: [Float], _ sampleRateHz: UInt32) -> Void)?
     public var onMicDisconnected: (@MainActor () -> Void)?
+    public var onMicrophonePermissionDenied: (@MainActor () -> Void)?
     public var onPermissionStateChanged: (@MainActor () -> Void)?
 
     public init(enableHardwareCapture: Bool = true) {
@@ -287,6 +370,7 @@ public final class AudioCaptureEngine {
                         self.isWantingCaptureAfterAuthorization = false
                         self.onPermissionStateChanged?()
                         if granted {
+                            self.rebuildFreshAudioEngine()
                             if shouldStart && !self.isStreamCapturing {
                                 do {
                                     try self.startCapture()
@@ -295,7 +379,11 @@ public final class AudioCaptureEngine {
                                 }
                             }
                         } else if shouldStart {
-                            self.onMicDisconnected?()
+                            if let deniedHandler = self.onMicrophonePermissionDenied {
+                                deniedHandler()
+                            } else {
+                                self.onMicDisconnected?()
+                            }
                         }
                     }
                 }
@@ -369,22 +457,19 @@ public final class AudioCaptureEngine {
             )
         }
 
-        let converter = AVAudioConverter(from: hwFormat, to: targetFormat)
         let frameTracker = AtomicTimestampBox()
         frameTracker.touch()
         self.lastFrameUptimeNanos = frameTracker.read()
         self.activeInputDeviceID = selectedDeviceID
 
         let tapContext = RealtimeTapContext(
-            converter: converter,
             targetFormat: targetFormat,
-            hwSampleRate: hwFormat.sampleRate,
             frameTracker: frameTracker,
             pcmCallback: self.onPCMFrames
         )
 
         inputNode.removeTap(onBus: 0)
-        Self.installRealtimeInputTap(on: inputNode, format: hwFormat, context: tapContext)
+        Self.installRealtimeInputTap(on: inputNode, context: tapContext)
 
         audioEngine.prepare()
         try audioEngine.start()
@@ -392,45 +477,134 @@ public final class AudioCaptureEngine {
         armCaptureWatchdog(frameTracker: frameTracker)
     }
 
+    nonisolated internal static func extractMonoFloat32(from buffer: AVAudioPCMBuffer) -> [Float] {
+        let frames = Int(buffer.frameLength)
+        let chCount = Int(buffer.format.channelCount)
+        guard frames > 0, chCount > 0 else { return [] }
+
+        if !buffer.format.isInterleaved, let chPtrs = buffer.floatChannelData {
+            if chCount == 1 {
+                return Array(UnsafeBufferPointer(start: chPtrs[0], count: frames))
+            }
+            var activeChannels: [Int] = []
+            activeChannels.reserveCapacity(chCount)
+            for ch in 0..<chCount {
+                let ptr = chPtrs[ch]
+                var energySum: Float = 0.0
+                for i in 0..<frames {
+                    let s = ptr[i]
+                    if s.isFinite {
+                        energySum += s * s
+                    }
+                }
+                let rms = sqrtf(energySum / Float(frames))
+                if rms > 1.0e-5 {
+                    activeChannels.append(ch)
+                }
+            }
+            if activeChannels.count <= 1 {
+                let chosen = activeChannels.first ?? 0
+                return Array(UnsafeBufferPointer(start: chPtrs[chosen], count: frames))
+            }
+            var mono = [Float](repeating: 0.0, count: frames)
+            let inv = 1.0 / Float(activeChannels.count)
+            for ch in activeChannels {
+                let ptr = chPtrs[ch]
+                for i in 0..<frames {
+                    let s = ptr[i]
+                    if s.isFinite {
+                        mono[i] += s * inv
+                    }
+                }
+            }
+            return mono
+        }
+
+        if buffer.format.isInterleaved, let interleaved = buffer.floatChannelData?[0] {
+            if chCount == 1 {
+                return Array(UnsafeBufferPointer(start: interleaved, count: frames))
+            }
+            var activeChannels: [Int] = []
+            for ch in 0..<chCount {
+                var energySum: Float = 0.0
+                for i in 0..<frames {
+                    let s = interleaved[i * chCount + ch]
+                    if s.isFinite {
+                        energySum += s * s
+                    }
+                }
+                if sqrtf(energySum / Float(frames)) > 1.0e-5 {
+                    activeChannels.append(ch)
+                }
+            }
+            let chosenChannels = activeChannels.isEmpty ? [0] : activeChannels
+            let inv = 1.0 / Float(chosenChannels.count)
+            var mono = [Float](repeating: 0.0, count: frames)
+            for i in 0..<frames {
+                var sum: Float = 0.0
+                for ch in chosenChannels {
+                    let s = interleaved[i * chCount + ch]
+                    if s.isFinite {
+                        sum += s
+                    }
+                }
+                mono[i] = sum * inv
+            }
+            return mono
+        }
+
+        if let i16Ptrs = buffer.int16ChannelData {
+            let stride = buffer.format.isInterleaved ? chCount : 1
+            let ptr = i16Ptrs[0]
+            var mono = [Float](repeating: 0.0, count: frames)
+            for i in 0..<frames {
+                mono[i] = Float(ptr[i * stride]) / 32_768.0
+            }
+            return mono
+        }
+
+        return []
+    }
+
+    nonisolated internal static func downmixAndResampleTo16kHzMono(from buffer: AVAudioPCMBuffer) -> [Float] {
+        guard let targetFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 16_000.0,
+            channels: 1,
+            interleaved: false
+        ) else {
+            return []
+        }
+        let mono = extractMonoFloat32(from: buffer)
+        guard !mono.isEmpty else { return [] }
+        let context = RealtimeTapContext(
+            targetFormat: targetFormat,
+            frameTracker: AtomicTimestampBox(),
+            pcmCallback: nil
+        )
+        var samples16k = context.convertMonoTo16kHz(
+            monoSamples: mono,
+            sourceSampleRate: buffer.format.sampleRate
+        )
+        guard !samples16k.isEmpty else { return [] }
+        var highPass = Butterworth80HzHighPassFilter(sampleRate: 16_000.0)
+        highPass.processInPlace(&samples16k)
+        return samples16k
+    }
+
     // Install AVAudioNodeTapBlock from a nonisolated static context so Swift 6.0 never injects a MainActor runtime check onto CoreAudio's realtime IO thread.
     nonisolated private static func installRealtimeInputTap(
         on inputNode: AVAudioInputNode,
-        format hwFormat: AVAudioFormat,
         context: RealtimeTapContext
     ) {
-        inputNode.installTap(onBus: 0, bufferSize: 512, format: hwFormat) { buffer, _ in
+        inputNode.installTap(onBus: 0, bufferSize: 1_024, format: nil) { buffer, _ in
             context.frameTracker.touch()
-            var samples16k: [Float] = []
-
-            if let converter = context.converter {
-                let ratio = 16_000.0 / context.hwSampleRate
-                let outCapacity = AVAudioFrameCount(max(64, Int(Double(buffer.frameLength) * ratio) + 32))
-                if let convertedBuf = AVAudioPCMBuffer(pcmFormat: context.targetFormat, frameCapacity: outCapacity) {
-                    final class InputConsumedBox: @unchecked Sendable {
-                        var consumed = false
-                    }
-                    let stateBox = InputConsumedBox()
-                    var convError: NSError?
-                    converter.convert(to: convertedBuf, error: &convError) { _, outStatus in
-                        if stateBox.consumed {
-                            outStatus.pointee = .noDataNow
-                            return nil
-                        }
-                        stateBox.consumed = true
-                        outStatus.pointee = .haveData
-                        return buffer
-                    }
-                    if convError == nil,
-                       let chData = convertedBuf.floatChannelData?[0],
-                       convertedBuf.frameLength > 0
-                    {
-                        samples16k = Array(UnsafeBufferPointer(start: chData, count: Int(convertedBuf.frameLength)))
-                    }
-                }
-            } else if let chData = buffer.floatChannelData?[0], buffer.frameLength > 0 {
-                samples16k = Array(UnsafeBufferPointer(start: chData, count: Int(buffer.frameLength)))
-            }
-
+            let mono = extractMonoFloat32(from: buffer)
+            guard !mono.isEmpty else { return }
+            var samples16k = context.convertMonoTo16kHz(
+                monoSamples: mono,
+                sourceSampleRate: buffer.format.sampleRate
+            )
             guard !samples16k.isEmpty else { return }
             context.highPass.processInPlace(&samples16k)
             context.pcmCallback?(samples16k, 16_000)
@@ -455,6 +629,18 @@ public final class AudioCaptureEngine {
         }
     }
 
+    private func rebuildFreshAudioEngine() {
+        if isHardwareCaptureEnabled {
+            audioEngine.inputNode.removeTap(onBus: 0)
+            audioEngine.stop()
+            audioEngine.reset()
+        }
+        audioEngine = AVAudioEngine()
+        if isHardwareCaptureEnabled {
+            installConfigurationChangeObserver()
+        }
+    }
+
     private func installConfigurationChangeObserver() {
         let observer = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
@@ -462,14 +648,27 @@ public final class AudioCaptureEngine {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.isStreamCapturing else { return }
-                let currentDefault = Self.defaultInputAudioDeviceID()
-                let deviceAlive = Self.isAudioDeviceAlive(self.activeInputDeviceID)
-                if !deviceAlive || currentDefault == kAudioObjectUnknown || currentDefault != self.activeInputDeviceID {
-                    self.logger.warning("Active microphone disconnected mid-utterance; rescuing captured speech")
-                    self.stopCapture()
-                    self.onMicDisconnected?()
+                guard let self else { return }
+                if !self.isStreamCapturing {
+                    self.rebuildFreshAudioEngine()
+                    return
                 }
+                let currentDefault = Self.defaultInputAudioDeviceID()
+                let hasAliveDefault = currentDefault != kAudioObjectUnknown && Self.isAudioDeviceAlive(currentDefault)
+                self.isStreamCapturing = false
+                self.cleanup.setWatchdogTimer(nil)
+                self.rebuildFreshAudioEngine()
+                if hasAliveDefault {
+                    do {
+                        try self.startCapture()
+                        self.logger.info("Recovered AVAudioEngine capture seamlessly across audio configuration change")
+                        return
+                    } catch {
+                        self.logger.warning("Audio configuration recovery failed: \(error.localizedDescription, privacy: .public)")
+                    }
+                }
+                self.logger.warning("Active microphone disconnected mid-utterance; rescuing captured speech")
+                self.onMicDisconnected?()
             }
         }
         cleanup.setConfigObserver(observer)
@@ -504,7 +703,17 @@ public final class AudioCaptureEngine {
             DispatchQueue.main.async { [weak engine] in
                 MainActor.assumeIsolated {
                     guard let engine, engine.isStreamCapturing else { return }
-                    if !isAudioDeviceAlive(engine.activeInputDeviceID) {
+                    let currentDefault = defaultInputAudioDeviceID()
+                    let defaultAlive = currentDefault != kAudioObjectUnknown && isAudioDeviceAlive(currentDefault)
+                    if !engine.audioEngine.isRunning && defaultAlive {
+                        engine.isStreamCapturing = false
+                        engine.cleanup.setWatchdogTimer(nil)
+                        engine.rebuildFreshAudioEngine()
+                        if (try? engine.startCapture()) != nil {
+                            return
+                        }
+                    }
+                    if !engine.audioEngine.isRunning || !isAudioDeviceAlive(engine.activeInputDeviceID) {
                         engine.stopCapture()
                         engine.onMicDisconnected?()
                     }

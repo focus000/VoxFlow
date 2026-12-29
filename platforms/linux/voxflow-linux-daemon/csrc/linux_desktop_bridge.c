@@ -656,7 +656,7 @@ static void popup_sni_tray_menu(gint popup_x, gint popup_y) {
     }
 
     GtkWidget *menu = gtk_menu_new();
-    gtk_menu_set_take_focus(GTK_MENU(menu), FALSE);
+    gtk_menu_shell_set_take_focus(GTK_MENU_SHELL(menu), FALSE);
 
     char header_buf[192];
     const char *status_line = g_desktop.bean_status_utf8[0] != '\0'

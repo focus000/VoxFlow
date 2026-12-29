@@ -16,6 +16,13 @@ LAUNCHER_OUT="${LAUNCHER_DIR}/VoxFlow.app"
 INSTALL_IMK=0
 BUNDLE_VERSION="${VOXFLOW_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' "${REPO_ROOT}/Cargo.toml" | head -n 1)}"
 BUNDLE_VERSION="${BUNDLE_VERSION#v}"
+IFS='.' read -r VF_MAJ VF_MIN VF_PAT <<< "${BUNDLE_VERSION%%-*}"
+if [[ "${VF_MAJ:-}" =~ ^[0-9]+$ && "${VF_MIN:-}" =~ ^[0-9]+$ && "${VF_PAT:-}" =~ ^[0-9]+$ ]]; then
+    BUNDLE_BUILD_NUMBER=$((10#${VF_MAJ} * 10000 + 10#${VF_MIN} * 100 + 10#${VF_PAT}))
+else
+    BUNDLE_BUILD_NUMBER=110
+fi
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
 for arg in "$@"; do
     case "${arg}" in
@@ -35,6 +42,7 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
 fi
 
 mkdir -p "${UNIVERSAL_LIB_DIR}" "${LAUNCHER_DIR}"
+: > "${BUILD_DIR}/.metadata_never_index"
 
 export MACOSX_DEPLOYMENT_TARGET="15.0"
 
@@ -89,9 +97,15 @@ lipo -info "${STAGING_LAUNCHER}/Contents/MacOS/VoxFlowLauncher"
 
 cp -f "${SCRIPT_DIR}/Resources/Info.plist" "${STAGING_APP}/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${BUNDLE_VERSION}" "${STAGING_APP}/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUNDLE_BUILD_NUMBER}" "${STAGING_APP}/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleGetInfoString VoxFlow v${BUNDLE_VERSION}" "${STAGING_APP}/Contents/Info.plist" 2>/dev/null || \
+    /usr/libexec/PlistBuddy -c "Add :CFBundleGetInfoString string VoxFlow v${BUNDLE_VERSION}" "${STAGING_APP}/Contents/Info.plist"
 
 cp -f "${SCRIPT_DIR}/Resources/Launcher-Info.plist" "${STAGING_LAUNCHER}/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${BUNDLE_VERSION}" "${STAGING_LAUNCHER}/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUNDLE_BUILD_NUMBER}" "${STAGING_LAUNCHER}/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleGetInfoString VoxFlow v${BUNDLE_VERSION}" "${STAGING_LAUNCHER}/Contents/Info.plist" 2>/dev/null || \
+    /usr/libexec/PlistBuddy -c "Add :CFBundleGetInfoString string VoxFlow v${BUNDLE_VERSION}" "${STAGING_LAUNCHER}/Contents/Info.plist"
 
 cp -f "${REPO_ROOT}/ui/tokens/apple-tokens.json" "${STAGING_APP}/Contents/Resources/apple-tokens.json"
 printf 'APPL????' > "${STAGING_APP}/Contents/PkgInfo"
@@ -133,10 +147,24 @@ codesign --verify --deep --strict --verbose=2 "${STAGING_LAUNCHER}"
 rm -rf "${APP_OUT}" "${LAUNCHER_OUT}"
 mv "${STAGING_APP}" "${APP_OUT}"
 mv "${STAGING_LAUNCHER}" "${LAUNCHER_OUT}"
+if [[ -x "${LSREGISTER}" ]]; then
+    "${LSREGISTER}" -u "${APP_OUT}" "${LAUNCHER_OUT}" >/dev/null 2>&1 || true
+fi
 printf 'Built universal Input Method bundle: %s\n' "${APP_OUT}"
 printf 'Built universal Launchpad companion bundle: %s\n' "${LAUNCHER_OUT}"
 
 if [[ "${INSTALL_IMK}" -eq 1 ]]; then
+    killall VoxFlowMac 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        pgrep -x VoxFlowMac >/dev/null 2>&1 || break
+        sleep 0.1
+    done
+    killall -9 VoxFlowMac 2>/dev/null || true
+
+    if [[ -x "${LSREGISTER}" ]]; then
+        "${LSREGISTER}" -u "/Applications/VoxFlow.app" "/Library/Input Methods/VoxFlow.app" >/dev/null 2>&1 || true
+    fi
+
     DEST_DIR="${HOME}/Library/Input Methods"
     DEST_APP="${DEST_DIR}/VoxFlow.app"
     TMP_DEST="${DEST_DIR}/.VoxFlow.app.install.$$"
@@ -156,6 +184,11 @@ if [[ "${INSTALL_IMK}" -eq 1 ]]; then
     xattr -dr com.apple.quarantine "${TMP_LAUNCHER}" 2>/dev/null || true
     rm -rf "${USER_LAUNCHER_APP}"
     mv "${TMP_LAUNCHER}" "${USER_LAUNCHER_APP}"
+
+    if [[ -x "${LSREGISTER}" ]]; then
+        "${LSREGISTER}" -u "${DEST_APP}" >/dev/null 2>&1 || true
+        "${LSREGISTER}" -f "${USER_LAUNCHER_APP}" >/dev/null 2>&1 || true
+    fi
 
     USER_SUPPORT_DIR="${HOME}/Library/Application Support/VoxFlow"
     if [[ "$(uname -m)" == "arm64" && -d "${REPO_ROOT}/models/coreml-ane/SenseVoiceSmall_int8.mlmodelc" && ( ! -d "${USER_SUPPORT_DIR}/CoreMLModels/SenseVoiceSmall_int8.mlmodelc" || ! -d "${USER_SUPPORT_DIR}/CoreMLModels/qwen3-0.6b-ane/qwen_FFN_PF_lut6_chunk_01of01.mlmodelc" ) ]]; then
@@ -179,8 +212,9 @@ if [[ "${INSTALL_IMK}" -eq 1 ]]; then
     fi
 
     "${DEST_APP}/Contents/MacOS/voxflow-register-ime" "${DEST_APP}" || true
-    killall VoxFlowMac 2>/dev/null || true
-    sleep 0.2
-    /usr/bin/open -a "${DEST_APP}" --args --open-welcome 2>/dev/null || true
+    if /usr/bin/codesign -dv "${DEST_APP}" 2>&1 | /usr/bin/grep -q "TeamIdentifier=not set"; then
+        /usr/bin/tccutil reset Accessibility com.voxflow.inputmethod.macos 2>/dev/null || true
+    fi
+    "${DEST_APP}/Contents/MacOS/VoxFlowMac" --open-welcome </dev/null >/dev/null 2>&1 &
     printf 'Installed Input Method (%s) and Launchpad app (%s)\n' "${DEST_APP}" "${USER_LAUNCHER_APP}"
 fi

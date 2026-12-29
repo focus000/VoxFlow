@@ -2,6 +2,7 @@ import AppKit
 @preconcurrency import ApplicationServices
 @preconcurrency import Carbon.HIToolbox
 import Foundation
+import IOKit.hidsystem
 import RustCoreBridge
 
 /// User-selectable macOS global dictation trigger shortcut persisted in `UserDefaults`.
@@ -752,6 +753,17 @@ public final class GlobalFnTrigger {
             return true
         }
 
+        if shortcut == .fnHold && (keyCode == 179 || Int(keyCode) == kVK_Function) {
+            if isKeyDown {
+                if !isRepeat {
+                    handleFnHoldModifierEdge(pressed: true, at: now)
+                }
+            } else {
+                handleFnHoldModifierEdge(pressed: false, at: now)
+            }
+            return false
+        }
+
         if isKeyDown, case .pendingFnHold = phase {
             cleanup.setFnHoldWorkItem(nil)
             phase = .fnChordSuppressed
@@ -1151,19 +1163,7 @@ public final class GlobalFnTrigger {
         if status == noErr, let hotKeyRef {
             cleanup.setCarbonTriggerHotKey(hotKeyRef)
         } else if status == OSStatus(eventHotKeyExistsErr), shortcut == .optionSpace {
-            var f5Ref: EventHotKeyRef?
-            let f5Status = RegisterEventHotKey(
-                UInt32(kVK_F5),
-                0,
-                hotKeyID,
-                appTarget,
-                0,
-                &f5Ref
-            )
-            if f5Status == noErr, let f5Ref {
-                cleanup.setCarbonTriggerHotKey(f5Ref)
-                onDefaultShortcutConflictFallback?(.f5)
-            }
+            onDefaultShortcutConflictFallback?(.rightOption)
         }
     }
 
@@ -1371,18 +1371,18 @@ public final class GlobalFnTrigger {
         return out
     }
 
-    // IOKit NX_DEVICELALTKEYMASK (0x20) / NX_DEVICERALTKEYMASK (0x40) disambiguate Left vs Right Option in flagsChanged.
     private static func isRightOptionActive(modifiers: NSEvent.ModifierFlags, rawDeviceFlags: UInt) -> Bool {
-        if (rawDeviceFlags & 0x60) != 0 {
-            return (rawDeviceFlags & 0x40) != 0
+        let deviceAltMask = UInt(NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK)
+        if (rawDeviceFlags & deviceAltMask) != 0 {
+            return (rawDeviceFlags & UInt(NX_DEVICERALTKEYMASK)) != 0
         }
         return modifiers.contains(.option)
     }
 
-    // IOKit NX_DEVICELCMDKEYMASK (0x08) / NX_DEVICERCMDKEYMASK (0x10) disambiguate Left vs Right Command in flagsChanged.
     private static func isRightCommandActive(modifiers: NSEvent.ModifierFlags, rawDeviceFlags: UInt) -> Bool {
-        if (rawDeviceFlags & 0x18) != 0 {
-            return (rawDeviceFlags & 0x10) != 0
+        let deviceCmdMask = UInt(NX_DEVICELCMDKEYMASK | NX_DEVICERCMDKEYMASK)
+        if (rawDeviceFlags & deviceCmdMask) != 0 {
+            return (rawDeviceFlags & UInt(NX_DEVICERCMDKEYMASK)) != 0
         }
         return modifiers.contains(.command)
     }

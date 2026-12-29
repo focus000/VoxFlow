@@ -84,6 +84,7 @@ private final class ActiveOnDeviceSpeechSession {
 
 /// Verified local speech execution backend currently servicing `CoreMLANERunner`.
 public enum ANEBackendKind: Sendable, Equatable {
+    case downloadingModels
     case warmingUpCoreMLANE
     case coremlANE
     case ncnnSIMD
@@ -108,6 +109,8 @@ public struct ANERuntimeStatus: Sendable, Equatable {
     /// Truthful single-line summary rendered in `VoxMenuBarDropdownView` and `ZeroConfigWelcomeCardView`.
     public var menuBarSummary: String {
         switch backendKind {
+        case .downloadingModels:
+            return "Engine: Downloading Local Speech Models…"
         case .warmingUpCoreMLANE:
             return "Engine: \(chipGeneration.rawValue) CoreML ANE · Preparing Neural Engine…"
         case .coremlANE:
@@ -220,6 +223,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
     public static let sileroVADUnifiedInputSamples = 4_160
     public static let sileroVADStateDim = 128
     public static let sileroVADSilenceRMSGate: Float = 0.0018
+    public static let senseVoiceMinSpeechRMSGate: Float = 0.00035
     public static let sileroVADSelfTestMaxSilenceProb: Float = 0.15
 
     public static let requiredCoreMLRelativeFiles: [String] = [
@@ -237,10 +241,13 @@ public final class CoreMLANERunner: @unchecked Sendable {
         "qwen3-0.6b-ane/vocab.json",
         "qwen3-0.6b-ane/merges.txt",
         "qwen3-0.6b-ane/qwen_embeddings.mlmodelc/coremldata.bin",
+        "qwen3-0.6b-ane/qwen_embeddings.mlmodelc/model.mil",
         "qwen3-0.6b-ane/qwen_embeddings.mlmodelc/weights/weight.bin",
         "qwen3-0.6b-ane/qwen_FFN_PF_lut6_chunk_01of01.mlmodelc/coremldata.bin",
+        "qwen3-0.6b-ane/qwen_FFN_PF_lut6_chunk_01of01.mlmodelc/model.mil",
         "qwen3-0.6b-ane/qwen_FFN_PF_lut6_chunk_01of01.mlmodelc/weights/weight.bin",
         "qwen3-0.6b-ane/qwen_lm_head_lut6.mlmodelc/coremldata.bin",
+        "qwen3-0.6b-ane/qwen_lm_head_lut6.mlmodelc/model.mil",
         "qwen3-0.6b-ane/qwen_lm_head_lut6.mlmodelc/weights/weight.bin"
     ]
 
@@ -267,10 +274,25 @@ public final class CoreMLANERunner: @unchecked Sendable {
         label: "com.voxflow.ane.loader",
         qos: .userInitiated
     )
+    private let slmLoaderQueue = DispatchQueue(
+        label: "com.voxflow.ane.slm-loader",
+        qos: .utility
+    )
+    private struct QwenSLMState: @unchecked Sendable {
+        var engine: AnyObject?
+        var loading: Bool = false
+        var failed: Bool = false
+    }
+
+    private struct QwenSLMHolder: @unchecked Sendable {
+        let engine: AnyObject?
+    }
+
     private let aneSerialQueue = DispatchQueue(
         label: "com.voxflow.ane.serial",
         qos: .userInteractive
     )
+    private let qwenStateBox = OSAllocatedUnfairLock(initialState: QwenSLMState())
     private let speechCallbackQueue: OperationQueue
     private let speechOverride: SpeechTranscriberOverride?
 
@@ -293,8 +315,6 @@ public final class CoreMLANERunner: @unchecked Sendable {
     private var finalASRModels: [FinalASRWindowBucket: MLModel] = [:]
     private var editTaggerModels: [PolishTokenBucket: MLModel] = [:]
     private var polishSLMModels: [PolishTokenBucket: MLModel] = [:]
-    private var qwenANEEngineBox: AnyObject?
-    private var qwenANELoadFailed: Bool = false
     private var multilingualASRHandle: OpaquePointer?
     private var cachedHotwordsJSON: String = ""
     private var fallbackSpeechRecognizer: SFSpeechRecognizer?
@@ -380,7 +400,10 @@ public final class CoreMLANERunner: @unchecked Sendable {
             candidates.append(bundled)
         }
 
-        for candidate in candidates where hasCompleteCoreMLBundle(at: candidate) {
+        for candidate in candidates where hasCompleteCoreMLAndQwenBundle(at: candidate) {
+            return candidate
+        }
+        for candidate in candidates where hasCompleteSenseVoiceCoreMLBundle(at: candidate) {
             return candidate
         }
         for candidate in candidates where FileManager.default.fileExists(atPath: candidate.path) {
@@ -389,8 +412,8 @@ public final class CoreMLANERunner: @unchecked Sendable {
         return userCoreMLDir
     }
 
-    /// Verifies that `SenseVoicePreprocessor.mlmodelc`, `SenseVoiceSmall_int8.mlmodelc`, `silero-vad-unified-256ms-v6.2.1.mlmodelc`, and `vocab.json` exist and are non-empty.
-    public static func hasCompleteCoreMLBundle(at directory: URL) -> Bool {
+    /// Verifies that `SenseVoiceSmall`, `Silero VAD`, and `Qwen3-0.6B-ANE` CoreML bundles exist and are non-empty.
+    public static func hasCompleteCoreMLAndQwenBundle(at directory: URL) -> Bool {
         let fm = FileManager.default
         for rel in requiredCoreMLRelativeFiles {
             let fileURL = directory.appendingPathComponent(rel, isDirectory: false)
@@ -706,6 +729,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
             lastSpeechSampleCount = 0
             segmentHasSpeechEnergy = false
             latestPartialText = ""
+            adaptiveNoiseFloorDB = min(adaptiveNoiseFloorDB, -48.0)
             resetStatefulVADLocked()
             speechOverride?.onReset()
             if let handle = multilingualASRHandle {
@@ -723,8 +747,8 @@ public final class CoreMLANERunner: @unchecked Sendable {
     public func pushStreamingPCM(pcm: UnsafeBufferPointer<Float>, sampleRateHz: UInt32) -> String {
         guard !pcm.isEmpty else { return "" }
         if speechOverride == nil && warmupPhaseBox.withLock({ $0 == .notStarted }) {
-            aneLoaderQueue.sync {
-                executeBackgroundLoadOnLoaderQueue()
+            aneLoaderQueue.async { [weak self] in
+                self?.executeBackgroundLoadOnLoaderQueue()
             }
         }
         return aneSerialQueue.sync {
@@ -739,6 +763,16 @@ public final class CoreMLANERunner: @unchecked Sendable {
 
             if senseVoicePipeline == nil && warmupPhaseBox.withLock({ $0 == .warmingUp }) {
                 accumulatedSegmentPCM.append(contentsOf: normalized)
+                if let handle = multilingualASRHandle ?? ensureMultilingualASRLocked() {
+                    let partial = pushToMultilingualASRLocked(
+                        handle: handle,
+                        pcm: pcm,
+                        sampleRateHz: sampleRateHz
+                    )
+                    if !partial.isEmpty {
+                        latestPartialText = partial
+                    }
+                }
                 return latestPartialText
             }
 
@@ -798,7 +832,10 @@ public final class CoreMLANERunner: @unchecked Sendable {
                     }
                     return latestPartialText
                 }
-                publishRuntimeStatusLocked(.speechFrameworkFallback)
+                accumulatedSegmentPCM.append(contentsOf: normalized)
+                if SFSpeechRecognizer.authorizationStatus() == .authorized {
+                    publishRuntimeStatusLocked(.speechFrameworkFallback)
+                }
                 return pushToOnDeviceSpeechFrameworkLocked(samples16k: normalized)
             }
 
@@ -837,8 +874,6 @@ public final class CoreMLANERunner: @unchecked Sendable {
                 aneLoaderQueue.sync {
                     executeBackgroundLoadOnLoaderQueue()
                 }
-            } else if phase == .warmingUp {
-                aneLoaderQueue.sync {}
             }
         }
         return aneSerialQueue.sync {
@@ -916,12 +951,54 @@ public final class CoreMLANERunner: @unchecked Sendable {
                 activeSpeechSession = nil
                 accumulatedSegmentPCM.removeAll(keepingCapacity: true)
                 session.request.endAudio()
-                session.hypothesisBox.waitForCompletion(timeoutMillis: 250)
+                session.hypothesisBox.waitForCompletion(timeoutMillis: 700)
                 let recognized = session.hypothesisBox.currentText().trimmingCharacters(in: .whitespacesAndNewlines)
                 session.task.cancel()
                 let resolved = recognized.isEmpty ? latestPartialText : recognized
                 latestPartialText = resolved
                 logger.debug("On-Device Speech.framework utterance completed (transcript=\(resolved, privacy: .private))")
+                return resolved
+            }
+
+            if !accumulatedSegmentPCM.isEmpty,
+               SFSpeechRecognizer.authorizationStatus() == .authorized,
+               let recognizer = resolveOnDeviceRecognizerLocked(),
+               let format = Self.pcm16kMonoFormat,
+               let pcmBuffer = AVAudioPCMBuffer(
+                   pcmFormat: format,
+                   frameCapacity: AVAudioFrameCount(accumulatedSegmentPCM.count)
+               ),
+               let channel0 = pcmBuffer.floatChannelData?[0]
+            {
+                publishRuntimeStatusLocked(.speechFrameworkFallback)
+                let count = accumulatedSegmentPCM.count
+                pcmBuffer.frameLength = AVAudioFrameCount(count)
+                accumulatedSegmentPCM.withUnsafeBufferPointer { src in
+                    if let base = src.baseAddress {
+                        channel0.update(from: base, count: count)
+                    }
+                }
+                accumulatedSegmentPCM.removeAll(keepingCapacity: true)
+                let request = SFSpeechAudioBufferRecognitionRequest()
+                request.shouldReportPartialResults = false
+                request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
+                request.taskHint = .dictation
+                let box = OnDeviceSpeechHypothesisBox()
+                let task = recognizer.recognitionTask(with: request) { result, error in
+                    if let result {
+                        box.update(transcript: result.bestTranscription.formattedString, isFinal: result.isFinal)
+                    }
+                    if error != nil {
+                        box.markFinished()
+                    }
+                }
+                request.append(pcmBuffer)
+                request.endAudio()
+                box.waitForCompletion(timeoutMillis: 900)
+                let recognized = box.currentText().trimmingCharacters(in: .whitespacesAndNewlines)
+                task.cancel()
+                let resolved = recognized.isEmpty ? latestPartialText : recognized
+                latestPartialText = resolved
                 return resolved
             }
 
@@ -974,32 +1051,34 @@ public final class CoreMLANERunner: @unchecked Sendable {
                 vf_should_invoke_slm_polish(ptr, buf.count, profileTag, isSecureField)
             }
         }
-        return aneSerialQueue.sync {
-            #if arch(arm64)
-            if #available(macOS 15.0, *),
-               shouldRunSLM,
-               hardwareProfile.supportsTier3SpeculativeSLM,
-               Self.hostHasNeuralEngineComputeDevice
-            {
-                if let qwenEngine = ensureQwenANEEngineLocked() {
-                    let maxTokens = (profile == .selectedTextCommand) ? 128 : 96
-                    let budgetMs: UInt64 = (profile == .selectedTextCommand) ? 3_500 : 2_000
-                    if let result = try? qwenEngine.rewrite(
-                        rawText: trimmedRaw,
-                        profile: profile,
-                        selectedText: selectedText,
-                        maxNewTokens: maxTokens,
-                        budgetMillis: budgetMs,
-                        useFrozenProfileState: true
-                    ),
-                    !result.text.isEmpty
-                    {
-                        return result.text
-                    }
+        #if arch(arm64)
+        if #available(macOS 15.0, *),
+           shouldRunSLM,
+           speechOverride == nil,
+           hardwareProfile.supportsTier3SpeculativeSLM,
+           Self.hostHasNeuralEngineComputeDevice
+        {
+            if let qwenEngine = resolveOrLoadQwenANEEngine(blockingForSelectionCommand: profile == .selectedTextCommand) {
+                let maxTokens = (profile == .selectedTextCommand) ? 128 : 96
+                let budgetMs: UInt64 = (profile == .selectedTextCommand) ? 3_500 : 2_000
+                if let result = try? qwenEngine.rewrite(
+                    rawText: trimmedRaw,
+                    profile: profile,
+                    selectedText: selectedText,
+                    maxNewTokens: maxTokens,
+                    budgetMillis: budgetMs,
+                    useFrozenProfileState: true
+                ),
+                !result.text.isEmpty
+                {
+                    return result.text
                 }
             }
-            #endif
+        }
+        #endif
+        guard shouldRunSLM else { return "" }
 
+        return aneSerialQueue.sync {
             let approxTokenCount = max(1, trimmedRaw.utf8.count / 3)
             let bucket = PolishTokenBucket.select(forTokenCount: min(approxTokenCount, PolishTokenBucket.tokens256.rawValue))
 
@@ -1039,33 +1118,70 @@ public final class CoreMLANERunner: @unchecked Sendable {
     }
 
     @available(macOS 15.0, *)
-    private func ensureQwenANEEngineLocked() -> CoreMLQwenANEEngine? {
-        guard speechOverride == nil else {
+    private func scheduleQwenANELoadIfAvailable(at directory: URL) {
+        guard speechOverride == nil,
+              hardwareProfile.supportsTier3SpeculativeSLM,
+              Self.hostHasNeuralEngineComputeDevice,
+              CoreMLQwenANEEngine.hasCompleteBundle(at: directory)
+        else {
+            return
+        }
+        let shouldStart = qwenStateBox.withLock { state -> Bool in
+            guard state.engine == nil, !state.loading, !state.failed else { return false }
+            state.loading = true
+            return true
+        }
+        guard shouldStart else { return }
+
+        let units = hardwareProfile.mlComputeUnits
+        let log = logger
+        slmLoaderQueue.async { [weak self] in
+            guard let self else { return }
+            do {
+                let loaded = try CoreMLQwenANEEngine(
+                    coremlRootDirectory: directory,
+                    computeUnits: units
+                )
+                self.qwenStateBox.withLock { state in
+                    state.engine = loaded
+                    state.loading = false
+                    state.failed = false
+                }
+                log.info("Loaded CoreML ANE Qwen3-0.6B-LUT6 SLM engine in background")
+            } catch {
+                self.qwenStateBox.withLock { state in
+                    state.loading = false
+                    state.failed = true
+                }
+                log.error("Failed loading CoreML ANE Qwen3-0.6B-LUT6: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+    }
+
+    @available(macOS 15.0, *)
+    private func resolveOrLoadQwenANEEngine(blockingForSelectionCommand: Bool) -> CoreMLQwenANEEngine? {
+        let current = qwenStateBox.withLock { $0 }
+        if let ready = current.engine as? CoreMLQwenANEEngine {
+            return ready
+        }
+        if current.failed {
             return nil
         }
-        if let existing = qwenANEEngineBox as? CoreMLQwenANEEngine {
-            return existing
-        }
-        guard !qwenANELoadFailed else {
-            return nil
-        }
-        let dir = activeModelDirectoryLocked()
+        let dir = aneSerialQueue.sync { activeModelDirectoryLocked() }
         guard CoreMLQwenANEEngine.hasCompleteBundle(at: dir) else {
             return nil
         }
-        do {
-            let loaded = try CoreMLQwenANEEngine(
-                coremlRootDirectory: dir,
-                computeUnits: hardwareProfile.mlComputeUnits
-            )
-            qwenANEEngineBox = loaded
-            logger.info("Loaded CoreML ANE Qwen3-0.6B-LUT6 SLM engine")
-            return loaded
-        } catch {
-            qwenANELoadFailed = true
-            logger.error("Failed loading CoreML ANE Qwen3-0.6B-LUT6: \(error.localizedDescription, privacy: .public)")
+        if !blockingForSelectionCommand {
+            scheduleQwenANELoadIfAvailable(at: dir)
             return nil
         }
+        if current.loading {
+            slmLoaderQueue.sync {}
+            return qwenStateBox.withLock { QwenSLMHolder(engine: $0.engine) }.engine as? CoreMLQwenANEEngine
+        }
+        scheduleQwenANELoadIfAvailable(at: dir)
+        slmLoaderQueue.sync {}
+        return qwenStateBox.withLock { QwenSLMHolder(engine: $0.engine) }.engine as? CoreMLQwenANEEngine
     }
 
     /// Builds a Kaldi-scaled (`x 32768.0`) `[1, N]` FP32 `MLMultiArray` padded to `SenseVoicePreprocessor` `RangeDims [3200, 480000]`.
@@ -1725,28 +1841,24 @@ public final class CoreMLANERunner: @unchecked Sendable {
                     tryLoadPolishSLMBucketLocked(bucket)
                 }
             }
-            #if arch(arm64)
-            if #available(macOS 15.0, *),
-               speechOverride == nil,
-               hardwareProfile.supportsTier3SpeculativeSLM,
-               Self.hostHasNeuralEngineComputeDevice
-            {
-                _ = ensureQwenANEEngineLocked()
-            }
-            #endif
-
             warmupPhaseBox.withLock { $0 = .finished }
 
             if senseVoicePipeline == nil && streamingASRModels.isEmpty && finalASRModels.isEmpty {
                 if ensureMultilingualASRLocked() != nil {
                     publishRuntimeStatusLocked(.ncnnSIMD)
-                } else if resolveOnDeviceRecognizerLocked() != nil {
+                } else if SFSpeechRecognizer.authorizationStatus() == .authorized && resolveOnDeviceRecognizerLocked() != nil {
                     publishRuntimeStatusLocked(.speechFrameworkFallback)
                 } else {
-                    publishRuntimeStatusLocked(.ncnnSIMD)
+                    publishRuntimeStatusLocked(.downloadingModels)
                 }
             }
         }
+
+        #if arch(arm64)
+        if #available(macOS 15.0, *) {
+            scheduleQwenANELoadIfAvailable(at: snapshot.dir)
+        }
+        #endif
     }
 
     // FluidAudio SenseVoice hardware law: SenseVoiceSmall_int8.mlmodelc produces 0 NaN on the Apple Neural Engine and all-NaN when CoreML spills to CPU/GPU; executing one real bucket-128 prediction both pre-warms aned and proves ANE execution without hitting DefaultShapes [1, 1800, 560].
@@ -1931,7 +2043,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
         _ samples: S
     ) -> Bool where S.Element == Float, S.Index == Int {
         guard !samples.isEmpty else { return false }
-        let thresholdSq = sileroVADSilenceRMSGate * sileroVADSilenceRMSGate
+        let thresholdSq = senseVoiceMinSpeechRMSGate * senseVoiceMinSpeechRMSGate
         let frameSize = sileroVADWindowSamples
         let contiguous = Array(samples)
         return contiguous.withUnsafeBufferPointer { buf -> Bool in
@@ -2289,11 +2401,18 @@ public final class CoreMLANERunner: @unchecked Sendable {
         finalASRModels.removeAll()
         editTaggerModels.removeAll()
         polishSLMModels.removeAll()
-        if #available(macOS 15.0, *), let qwen = qwenANEEngineBox as? CoreMLQwenANEEngine {
-            qwen.evictStates()
+        if #available(macOS 15.0, *) {
+            let previousQwen = qwenStateBox.withLock { state -> QwenSLMHolder in
+                let old = state.engine
+                state.engine = nil
+                state.loading = false
+                state.failed = false
+                return QwenSLMHolder(engine: old)
+            }
+            if let qwen = previousQwen.engine as? CoreMLQwenANEEngine {
+                qwen.evictStates()
+            }
         }
-        qwenANEEngineBox = nil
-        qwenANELoadFailed = false
         pingPongPools.removeAll()
         warmupPhaseBox.withLock { $0 = .notStarted }
         if let handle = multilingualASRHandle {
@@ -2548,6 +2667,12 @@ public final class CoreMLANERunner: @unchecked Sendable {
                 return 0.0
             }
             if hasEvaluatedCoreMLVADWindow {
+                if !vadPending4096.isEmpty {
+                    let spectralProb = computeSpectralEnergyVADLocked(pcm: rawPCM, sampleRateHz: sampleRateHz)
+                    if spectralProb >= 0.58 {
+                        return max(lastCoreMLVADFrameProb, spectralProb)
+                    }
+                }
                 return lastCoreMLVADFrameProb
             }
             return computeSpectralEnergyVADLocked(pcm: rawPCM, sampleRateHz: sampleRateHz)
@@ -2718,11 +2843,11 @@ public final class CoreMLANERunner: @unchecked Sendable {
         } else if dbFS < adaptiveNoiseFloorDB + 6.0 {
             adaptiveNoiseFloorDB = 0.995 * adaptiveNoiseFloorDB + 0.005 * dbFS
         }
-        adaptiveNoiseFloorDB = min(-32.0, max(-68.0, adaptiveNoiseFloorDB))
+        adaptiveNoiseFloorDB = min(-42.0, max(-68.0, adaptiveNoiseFloorDB))
 
         let snrDB = dbFS - adaptiveNoiseFloorDB
         let _ = sampleRateHz
-        let logistic = 1.0 / (1.0 + expf(-(snrDB - 8.5) * 0.55))
+        let logistic = 1.0 / (1.0 + expf(-(snrDB - 6.5) * 0.55))
         return min(1.0, max(0.0, logistic))
     }
 

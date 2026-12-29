@@ -211,25 +211,50 @@ private final class MainActorCallbackBridge: VoxClientCallbackSink, @unchecked S
     }
 }
 
-private struct PCMBackpressureGate: Sendable {
-    static let maxInFlightChunks = 8
-    private let inFlight = OSAllocatedUnfairLock(initialState: 0)
+private final class PCMSampleAccumulator: Sendable {
+    static let maxBufferedSamples = 480_000
+    private let state = OSAllocatedUnfairLock<
+        (samples: [Float], sampleRate: UInt32, drainScheduled: Bool)
+    >(initialState: ([], 16_000, false))
 
-    var currentCount: Int {
-        inFlight.withLock { $0 }
+    var isDrainScheduled: Bool {
+        state.withLock { $0.drainScheduled }
     }
 
-    func tryAcquire() -> Bool {
-        inFlight.withLock { count in
-            guard count < Self.maxInFlightChunks else { return false }
-            count += 1
+    func enqueue(samples newSamples: [Float], sampleRate: UInt32) -> Bool {
+        guard !newSamples.isEmpty else { return false }
+        return state.withLock { s in
+            if s.sampleRate != sampleRate && !s.samples.isEmpty {
+                s.samples.removeAll(keepingCapacity: true)
+            }
+            s.sampleRate = sampleRate
+            if s.samples.count + newSamples.count > Self.maxBufferedSamples {
+                let overflow = (s.samples.count + newSamples.count) - Self.maxBufferedSamples
+                if overflow >= s.samples.count {
+                    s.samples.removeAll(keepingCapacity: true)
+                } else {
+                    s.samples.removeFirst(overflow)
+                }
+            }
+            s.samples.append(contentsOf: newSamples)
+            if s.drainScheduled {
+                return false
+            }
+            s.drainScheduled = true
             return true
         }
     }
 
-    func release() {
-        inFlight.withLock { count in
-            count = max(0, count - 1)
+    func takeNextBatch() -> (samples: [Float], sampleRate: UInt32)? {
+        state.withLock { s in
+            if s.samples.isEmpty {
+                s.drainScheduled = false
+                return nil
+            }
+            let out = s.samples
+            let sr = s.sampleRate
+            s.samples.removeAll(keepingCapacity: true)
+            return (out, sr)
         }
     }
 }
@@ -237,6 +262,19 @@ private struct PCMBackpressureGate: Sendable {
 private struct BeanRoutingState: Sendable {
     var hostWantsBeanCapture: Bool = false
     var phase: BeanLifecyclePhase = .unpaired
+}
+
+@MainActor
+private final class WelcomeWindowLifecycleDelegate: NSObject, NSWindowDelegate {
+    weak var coordinator: VoxFlowCoordinator?
+
+    init(coordinator: VoxFlowCoordinator) {
+        self.coordinator = coordinator
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        coordinator?.handleWelcomeWindowWillClose()
+    }
 }
 
 private final class TickTimerCleanupBox: @unchecked Sendable {
@@ -264,6 +302,39 @@ private final class TickTimerCleanupBox: @unchecked Sendable {
 public final class VoxFlowCoordinator {
     public static let shared = VoxFlowCoordinator()
     public static let openWelcomeNotificationName = Notification.Name("com.voxflow.macos.openWelcome")
+
+    /// Semantic release version formatted as `vX.Y.Z` from `CFBundleShortVersionString` (falling back to `"v0.1.10"` in unbundled SPM tests).
+    public nonisolated static var appVersionDisplayString: String {
+        let raw = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !raw.isEmpty else { return "v0.1.10" }
+        return raw.hasPrefix("v") ? raw : "v\(raw)"
+    }
+
+    /// Monotonic integer build rank (`MAJOR * 10000 + MINOR * 100 + PATCH`) for version comparison across app bundles.
+    public nonisolated static func versionRank(for bundle: Bundle = .main) -> Int {
+        if let shortVer = (bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !shortVer.isEmpty
+        {
+            let clean = shortVer.hasPrefix("v") ? String(shortVer.dropFirst()) : shortVer
+            let core = clean.split(separator: "-").first.map(String.init) ?? clean
+            let parts = core.split(separator: ".").compactMap { Int($0) }
+            if parts.count >= 2 {
+                let maj = parts[0]
+                let min = parts[1]
+                let pat = parts.count >= 3 ? parts[2] : 0
+                return maj * 10_000 + min * 100 + pat
+            }
+        }
+        if let buildStr = (bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           let buildInt = Int(buildStr)
+        {
+            return buildInt
+        }
+        return 110
+    }
 
     nonisolated private static let modelAutoFetchGuard = OSAllocatedUnfairLock(initialState: false)
     nonisolated private static let requiredModelRelativeFiles: [String] = [
@@ -336,7 +407,7 @@ public final class VoxFlowCoordinator {
         qos: .userInteractive
     )
     @ObservationIgnored
-    private let pcmBackpressureGate = PCMBackpressureGate()
+    private let pcmAccumulator = PCMSampleAccumulator()
     @ObservationIgnored
     private let shadowStateBox = OSAllocatedUnfairLock(initialState: VoxSessionStateTag.idle)
     @ObservationIgnored
@@ -360,6 +431,8 @@ public final class VoxFlowCoordinator {
     private var isWantingMic: Bool = false
     @ObservationIgnored
     private var welcomeWindow: NSWindow?
+    @ObservationIgnored
+    private var welcomeWindowDelegate: WelcomeWindowLifecycleDelegate?
 
     public convenience init() {
         self.init(
@@ -453,9 +526,9 @@ public final class VoxFlowCoordinator {
         beanPumpTimerCleanup.replace(nil)
     }
 
-    /// Current number of PCM chunks queued onto `sessionQueue` (`0...8`).
-    public nonisolated var inFlightPCMChunkCount: Int {
-        pcmBackpressureGate.currentCount
+    /// True while a coalesced PCM batch drain is queued onto `sessionQueue`.
+    public nonisolated var isPCMDrainScheduled: Bool {
+        pcmAccumulator.isDrainScheduled
     }
 
     /// Latest `VoxSessionStateTag` published by `sessionQueue` without acquiring `VoxCoreSession`'s lock.
@@ -465,6 +538,9 @@ public final class VoxFlowCoordinator {
 
     /// True when `VoxFlow`'s own Welcome / Test Pad window is visible and focused in-process.
     public var isWelcomeSandboxActive: Bool {
+        if let win = welcomeWindow, win.isVisible && (win.isKeyWindow || win.isMainWindow || axInjector.isSelfProcessFocused) {
+            return true
+        }
         let windowOpen = (welcomeWindow?.isVisible == true) || showWelcomeCard
         return windowOpen && axInjector.isSelfProcessFocused
     }
@@ -486,6 +562,9 @@ public final class VoxFlowCoordinator {
         Task { @MainActor [weak self] in
             guard let self else { return }
             _ = await self.audioEngine.requestOrOpenMicrophoneAccess()
+            if !Self.hasInstalledCoreMLASRModels() && !Self.hasInstalledMultilingualModels() {
+                _ = await CoreMLANERunner.requestSpeechRecognitionPermission()
+            }
             self.refreshPermissionStatus()
         }
     }
@@ -577,24 +656,30 @@ public final class VoxFlowCoordinator {
                 backing: .buffered,
                 defer: false
             )
-            created.title = "Welcome to VoxFlow"
+            created.title = "Welcome to VoxFlow \(Self.appVersionDisplayString)"
             created.titleVisibility = .hidden
             created.titlebarAppearsTransparent = true
             created.isMovableByWindowBackground = true
             created.isReleasedWhenClosed = false
+            let delegate = WelcomeWindowLifecycleDelegate(coordinator: self)
+            created.delegate = delegate
+            self.welcomeWindowDelegate = delegate
             created.contentView = hostingView
             created.center()
             self.welcomeWindow = created
             window = created
         }
 
-        NSApplication.shared.activate(ignoringOtherApps: true)
+        if Bundle.main.bundleIdentifier == "com.voxflow.inputmethod.macos" {
+            NSApplication.shared.setActivationPolicy(.regular)
+        }
         if !window.isVisible {
             window.center()
         }
         window.level = .floating
         window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
+        NSApplication.shared.activate()
         Task { @MainActor [weak window] in
             try? await Task.sleep(for: .milliseconds(600))
             window?.level = .normal
@@ -607,6 +692,17 @@ public final class VoxFlowCoordinator {
         isRecordingShortcut = false
         showWelcomeCard = false
         welcomeWindow?.orderOut(nil)
+        if Bundle.main.bundleIdentifier == "com.voxflow.inputmethod.macos" {
+            NSApplication.shared.setActivationPolicy(.accessory)
+        }
+    }
+
+    fileprivate func handleWelcomeWindowWillClose() {
+        isRecordingShortcut = false
+        showWelcomeCard = false
+        if Bundle.main.bundleIdentifier == "com.voxflow.inputmethod.macos" {
+            NSApplication.shared.setActivationPolicy(.accessory)
+        }
     }
 
     public func completeWelcomeOnboarding() {
@@ -632,6 +728,7 @@ public final class VoxFlowCoordinator {
         let now = MonotonicMillis.now()
         let shadow = currentShadowState
         if shadow == .idle || shadow == .committedWatch {
+            beginHardwareCaptureImmediateIfAuthorized()
             let ctx = captureCurrentEditorContext()
             activeCaretScreenRect = ctx.caretScreenRect
             activeContextIsSecure = ctx.isSecureField
@@ -796,23 +893,35 @@ public final class VoxFlowCoordinator {
 
     fileprivate func applyClientCommitText(_ text: String, replaceSelection: Bool) -> Bool {
         logger.debug("Committing polished transcript (text=\(text, privacy: .private))")
-        if let imk = activeIMKController, imk.commitInlineText(text, replaceSelection: replaceSelection) {
+        if commitIntoWelcomeSandboxIfActive(text, replaceSelection: replaceSelection) {
             return true
         }
-        if commitIntoWelcomeSandboxIfActive(text, replaceSelection: replaceSelection) {
+        if let imk = activeIMKController,
+           imk.matchesFrontmostApplication(),
+           imk.commitInlineText(text, replaceSelection: replaceSelection)
+        {
             return true
         }
         if axInjector.tryCommitViaAccessibility(text) {
             return true
         }
-        return axInjector.commitViaGuardedPasteboard(text, synthesizeCommandV: true)
+        if axInjector.commitViaGuardedPasteboard(text, synthesizeCommandV: true) {
+            return true
+        }
+        if welcomeWindow?.isVisible == true && !axInjector.isAccessibilityTrusted {
+            return forceCommitIntoVisibleWelcomeSandbox(text, replaceSelection: replaceSelection)
+        }
+        return false
     }
 
     fileprivate func applyClientReplaceLastCommit(oldText: String, newText: String) -> Bool {
-        if let imk = activeIMKController, imk.replaceLastCommittedSpan(oldText: oldText, newText: newText) {
+        if replaceInWelcomeSandboxIfActive(oldText: oldText, newText: newText) {
             return true
         }
-        if replaceInWelcomeSandboxIfActive(oldText: oldText, newText: newText) {
+        if let imk = activeIMKController,
+           imk.matchesFrontmostApplication(),
+           imk.replaceLastCommittedSpan(oldText: oldText, newText: newText)
+        {
             return true
         }
         if !newText.isEmpty && axInjector.tryCommitViaAccessibility(newText) {
@@ -843,14 +952,23 @@ public final class VoxFlowCoordinator {
                 }
             } else if !isWantingMic {
                 isWantingMic = true
-                do {
-                    try audioEngine.startCapture()
-                } catch {
-                    isWantingMic = false
-                    logger.error("Microphone start failed: \(error.localizedDescription, privacy: .public)")
-                    let now = MonotonicMillis.now()
-                    enqueueSession { session in
-                        try? session.micDisconnected(at: now)
+                if !audioEngine.isCapturing {
+                    do {
+                        try audioEngine.startCapture()
+                    } catch let err as NSError {
+                        isWantingMic = false
+                        logger.error("Microphone start failed: \(err.localizedDescription, privacy: .public)")
+                        let now = MonotonicMillis.now()
+                        if err.domain == "com.voxflow.audio" && err.code == -6 {
+                            enqueueSession { session in
+                                try? session.cancel(at: now)
+                            }
+                            _ = openWelcomeWindow()
+                        } else {
+                            enqueueSession { session in
+                                try? session.micDisconnected(at: now)
+                            }
+                        }
                     }
                 }
             }
@@ -937,6 +1055,10 @@ public final class VoxFlowCoordinator {
 
     private func commitIntoWelcomeSandboxIfActive(_ text: String, replaceSelection: Bool) -> Bool {
         guard isWelcomeSandboxActive else { return false }
+        return forceCommitIntoVisibleWelcomeSandbox(text, replaceSelection: replaceSelection)
+    }
+
+    private func forceCommitIntoVisibleWelcomeSandbox(_ text: String, replaceSelection: Bool) -> Bool {
         if let textView = welcomeWindow?.firstResponder as? NSTextView, textView.isEditable {
             let range = replaceSelection ? textView.selectedRange() : NSRange(location: textView.selectedRange().location, length: 0)
             textView.insertText(text, replacementRange: range)
@@ -953,6 +1075,20 @@ public final class VoxFlowCoordinator {
             completeWelcomeOnboarding()
         }
         return true
+    }
+
+    private func beginHardwareCaptureImmediateIfAuthorized() {
+        guard !beanRoutingBox.withLock({ $0.phase.isReadyForCapture }) else { return }
+        guard audioEngine.isHardwareCaptureEnabled, !audioEngine.isCapturing else { return }
+        if audioEngine.isMicrophoneAuthorized {
+            try? audioEngine.startCapture()
+        }
+        let disableFetch = ProcessInfo.processInfo.environment["VOXFLOW_DISABLE_AUTO_MODEL_FETCH"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        if disableFetch.isEmpty || disableFetch == "0" || disableFetch == "false" {
+            Self.launchAutoModelFetchIfNeeded(runner: aneRunner, logger: logger)
+        }
     }
 
     private func replaceInWelcomeSandboxIfActive(oldText: String, newText: String) -> Bool {
@@ -974,7 +1110,7 @@ public final class VoxFlowCoordinator {
         audioEngine.onPCMFrames = Self.makePCMFrameCallback(
             session: coreSession,
             queue: sessionQueue,
-            gate: pcmBackpressureGate,
+            accumulator: pcmAccumulator,
             shadowBox: shadowStateBox,
             beanRoutingBox: beanRoutingBox
         )
@@ -1011,12 +1147,24 @@ public final class VoxFlowCoordinator {
             }
         }
 
+        audioEngine.onMicrophonePermissionDenied = { [weak self] in
+            guard let self else { return }
+            self.isWantingMic = false
+            self.refreshPermissionStatus()
+            let now = MonotonicMillis.now()
+            self.enqueueSession { session in
+                try? session.cancel(at: now)
+            }
+            _ = self.openWelcomeWindow()
+        }
+
         audioEngine.onPermissionStateChanged = { [weak self] in
             self?.refreshPermissionStatus()
         }
 
         globalTrigger.onTriggerDown = { [weak self] now in
             guard let self else { return }
+            self.beginHardwareCaptureImmediateIfAuthorized()
             let ctx = self.captureCurrentEditorContext()
             self.activeCaretScreenRect = ctx.caretScreenRect
             self.activeContextIsSecure = ctx.isSecureField
@@ -1035,6 +1183,9 @@ public final class VoxFlowCoordinator {
         globalTrigger.onDoubleTap = { [weak self] now in
             guard let self else { return }
             let shadow = self.currentShadowState
+            if shadow == .idle || shadow == .committedWatch {
+                self.beginHardwareCaptureImmediateIfAuthorized()
+            }
             let capturedCtx: EditorContextSnapshot? = (shadow == .idle || shadow == .committedWatch)
                 ? self.captureCurrentEditorContext()
                 : nil
@@ -1093,7 +1244,7 @@ public final class VoxFlowCoordinator {
         return true
     }
 
-    nonisolated private static func hasInstalledCoreMLModels() -> Bool {
+    nonisolated private static func coreMLCandidateDirectories() -> [URL] {
         var candidates: [URL] = []
         if let envPath = ProcessInfo.processInfo.environment["VOXFLOW_COREML_MODELS_DIR"], !envPath.isEmpty {
             candidates.append(URL(fileURLWithPath: envPath, isDirectory: true))
@@ -1109,7 +1260,15 @@ public final class VoxFlowCoordinator {
         if let bundled = Bundle.main.resourceURL?.appendingPathComponent("CoreMLModels", isDirectory: true) {
             candidates.append(bundled)
         }
-        return candidates.contains(where: CoreMLANERunner.hasCompleteCoreMLBundle(at:))
+        return candidates
+    }
+
+    nonisolated private static func hasInstalledCoreMLASRModels() -> Bool {
+        coreMLCandidateDirectories().contains(where: CoreMLANERunner.hasCompleteSenseVoiceCoreMLBundle(at:))
+    }
+
+    nonisolated private static func hasInstalledCoreMLModels() -> Bool {
+        coreMLCandidateDirectories().contains(where: CoreMLANERunner.hasCompleteCoreMLAndQwenBundle(at:))
     }
 
     nonisolated private static func hasInstalledMultilingualModels() -> Bool {
@@ -1181,6 +1340,7 @@ public final class VoxFlowCoordinator {
                 let coremlTargetDir = userSupport
                     .appendingPathComponent("VoxFlow", isDirectory: true)
                     .appendingPathComponent("CoreMLModels", isDirectory: true)
+                var fetchedFullBundle = false
                 for tag in candidateTags {
                     if await downloadAndInstallModelsArchive(
                         repo: repo,
@@ -1188,11 +1348,17 @@ public final class VoxFlowCoordinator {
                         assetPrefix: "voxflow-models-coreml-ane",
                         targetDir: coremlTargetDir,
                         nestedSubdirectoryNames: ["coreml-ane", "CoreMLModels"],
-                        isComplete: CoreMLANERunner.hasCompleteCoreMLBundle(at:),
+                        isComplete: CoreMLANERunner.hasCompleteCoreMLAndQwenBundle(at:),
                         logger: logger
                     ) {
+                        fetchedFullBundle = true
                         await runner.warmupModels()
                         break
+                    }
+                }
+                if !fetchedFullBundle && !hasInstalledCoreMLASRModels() {
+                    if await downloadCoreMLASRFilesFromHuggingFaceMirrors(targetDir: coremlTargetDir, logger: logger) {
+                        await runner.warmupModels()
                     }
                 }
             }
@@ -1351,10 +1517,165 @@ public final class VoxFlowCoordinator {
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
+    internal struct CoreMLRemoteFileSpec: Sendable {
+        let remoteRepo: String
+        let relPath: String
+        let minBytes: Int64
+        let sha256: String
+    }
+
+    nonisolated internal static let coreMLASRRemoteFileSpecs: [CoreMLRemoteFileSpec] = [
+        CoreMLRemoteFileSpec(
+            remoteRepo: "FluidInference/sensevoice-small-coreml/resolve/main",
+            relPath: "SenseVoicePreprocessor.mlmodelc/coremldata.bin",
+            minBytes: 200,
+            sha256: "e64cc73b2a9b01bad799a23874bc20dba3cf3342c23e3f60012c3e884f682944"
+        ),
+        CoreMLRemoteFileSpec(
+            remoteRepo: "FluidInference/sensevoice-small-coreml/resolve/main",
+            relPath: "SenseVoicePreprocessor.mlmodelc/model.mil",
+            minBytes: 10_000,
+            sha256: "1b9b18be0a35b11165269b1ca071a30af736deb314d8bd82d9540c769137a70e"
+        ),
+        CoreMLRemoteFileSpec(
+            remoteRepo: "FluidInference/sensevoice-small-coreml/resolve/main",
+            relPath: "SenseVoicePreprocessor.mlmodelc/weights/weight.bin",
+            minBytes: 2_500_000,
+            sha256: "69c630a115da5e4db36ec41662f0b776c0ef33ec6776d86f8cdaaba022518396"
+        ),
+        CoreMLRemoteFileSpec(
+            remoteRepo: "FluidInference/sensevoice-small-coreml/resolve/main",
+            relPath: "SenseVoicePreprocessor.mlmodelc/analytics/coremldata.bin",
+            minBytes: 100,
+            sha256: "5bdb0b132e48c7e852ec18eeba7e217b6cb7153e6a939ce76b5ed17242e956dd"
+        ),
+        CoreMLRemoteFileSpec(
+            remoteRepo: "FluidInference/sensevoice-small-coreml/resolve/main",
+            relPath: "SenseVoiceSmall_int8.mlmodelc/coremldata.bin",
+            minBytes: 200,
+            sha256: "55ef1c194e641418817d7d07f6bfbd8032571e800b81264caba37eb63a95335b"
+        ),
+        CoreMLRemoteFileSpec(
+            remoteRepo: "FluidInference/sensevoice-small-coreml/resolve/main",
+            relPath: "SenseVoiceSmall_int8.mlmodelc/model.mil",
+            minBytes: 500_000,
+            sha256: "015fe7242a15eeb2fc0ca7f908ca3a09a5826b36e7d7f704803c8bbe60c1a148"
+        ),
+        CoreMLRemoteFileSpec(
+            remoteRepo: "FluidInference/sensevoice-small-coreml/resolve/main",
+            relPath: "SenseVoiceSmall_int8.mlmodelc/weights/weight.bin",
+            minBytes: 200_000_000,
+            sha256: "dab122c65d5043cba5b47561d5c1d3a049dd123c662e802d9dbce8fdd0505a38"
+        ),
+        CoreMLRemoteFileSpec(
+            remoteRepo: "FluidInference/sensevoice-small-coreml/resolve/main",
+            relPath: "SenseVoiceSmall_int8.mlmodelc/analytics/coremldata.bin",
+            minBytes: 100,
+            sha256: "ab5e9ee0d49e1f88838f1c2178cbe58a20dac12b50c4da803a75a54c6229845a"
+        ),
+        CoreMLRemoteFileSpec(
+            remoteRepo: "FluidInference/sensevoice-small-coreml/resolve/main",
+            relPath: "vocab.json",
+            minBytes: 250_000,
+            sha256: "a2594fc1474e78973149cba8cd1f603ebed8c39c7decb470631f66e70ce58e97"
+        ),
+        CoreMLRemoteFileSpec(
+            remoteRepo: "FluidInference/silero-vad-coreml/resolve/main",
+            relPath: "silero-vad-unified-256ms-v6.2.1.mlmodelc/coremldata.bin",
+            minBytes: 200,
+            sha256: "7db35a4fd995222a7fb0129713473b15d1462572ab4a2e5e4d56bcaad9e40f41"
+        ),
+        CoreMLRemoteFileSpec(
+            remoteRepo: "FluidInference/silero-vad-coreml/resolve/main",
+            relPath: "silero-vad-unified-256ms-v6.2.1.mlmodelc/metadata.json",
+            minBytes: 500,
+            sha256: "2740be542c611e1ba358e1849b4e265c65cdf0b17192767e1e5de86a31ac94d6"
+        ),
+        CoreMLRemoteFileSpec(
+            remoteRepo: "FluidInference/silero-vad-coreml/resolve/main",
+            relPath: "silero-vad-unified-256ms-v6.2.1.mlmodelc/model.mil",
+            minBytes: 20_000,
+            sha256: "c6a9d1bf22d413265da0a07a1d14151c3ea2fad296b3aa5859275b33ef1c3270"
+        ),
+        CoreMLRemoteFileSpec(
+            remoteRepo: "FluidInference/silero-vad-coreml/resolve/main",
+            relPath: "silero-vad-unified-256ms-v6.2.1.mlmodelc/weights/weight.bin",
+            minBytes: 800_000,
+            sha256: "53ecc8b5081146140ab654c89109cf001f2183abddd7a2411c5081feeffff063"
+        ),
+        CoreMLRemoteFileSpec(
+            remoteRepo: "FluidInference/silero-vad-coreml/resolve/main",
+            relPath: "silero-vad-unified-256ms-v6.2.1.mlmodelc/analytics/coremldata.bin",
+            minBytes: 100,
+            sha256: "8067594eb3126ab8318af507f0c00cabfed40d5fedb8a0ee5075dd02e903d909"
+        )
+    ]
+
+    nonisolated internal static func downloadCoreMLASRFilesFromHuggingFaceMirrors(
+        targetDir: URL,
+        mirrorBases: [String] = ["https://huggingface.co", "https://hf-mirror.com"],
+        fileSpecs: [CoreMLRemoteFileSpec] = coreMLASRRemoteFileSpecs,
+        requireCompleteBundleCheck: Bool = true,
+        logger: Logger
+    ) async -> Bool {
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
+            for spec in fileSpecs {
+                let expectedDigest = spec.sha256.lowercased()
+                let dest = targetDir.appendingPathComponent(spec.relPath, isDirectory: false)
+                if let attrs = try? fm.attributesOfItem(atPath: dest.path),
+                   let sz = attrs[.size] as? NSNumber,
+                   sz.int64Value >= spec.minBytes,
+                   (try? computeFileSHA256Hex(url: dest).lowercased()) == expectedDigest
+                {
+                    continue
+                }
+                try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+                var downloaded = false
+                for base in mirrorBases {
+                    guard let url = URL(string: "\(base)/\(spec.remoteRepo)/\(spec.relPath)") else { continue }
+                    guard let (tmpURL, resp) = try? await URLSession.shared.download(from: url) else { continue }
+                    let httpOK = (resp as? HTTPURLResponse).map { $0.statusCode == 200 } ?? url.isFileURL
+                    guard httpOK,
+                          let attrs = try? fm.attributesOfItem(atPath: tmpURL.path),
+                          let sz = attrs[.size] as? NSNumber,
+                          sz.int64Value >= spec.minBytes,
+                          let actualDigest = try? computeFileSHA256Hex(url: tmpURL).lowercased(),
+                          actualDigest == expectedDigest
+                    else {
+                        try? fm.removeItem(at: tmpURL)
+                        continue
+                    }
+                    let part = dest.appendingPathExtension("tmp.\(UUID().uuidString)")
+                    try? fm.removeItem(at: part)
+                    try fm.moveItem(at: tmpURL, to: part)
+                    if fm.fileExists(atPath: dest.path) {
+                        _ = try fm.replaceItemAt(dest, withItemAt: part)
+                    } else {
+                        try fm.moveItem(at: part, to: dest)
+                    }
+                    downloaded = true
+                    break
+                }
+                if !downloaded {
+                    logger.warning("Failed fetching verified CoreML ASR file \(spec.relPath, privacy: .public) from mirrors")
+                    return false
+                }
+            }
+            return requireCompleteBundleCheck
+                ? CoreMLANERunner.hasCompleteSenseVoiceCoreMLBundle(at: targetDir)
+                : true
+        } catch {
+            logger.error("Mirror CoreML ASR fetch error: \(error.localizedDescription, privacy: .public)")
+            return false
+        }
+    }
+
     nonisolated private static func makePCMFrameCallback(
         session: VoxCoreSession?,
         queue: DispatchQueue,
-        gate: PCMBackpressureGate,
+        accumulator: PCMSampleAccumulator,
         shadowBox: OSAllocatedUnfairLock<VoxSessionStateTag>,
         beanRoutingBox: OSAllocatedUnfairLock<BeanRoutingState>
     ) -> (@Sendable (_ samples: [Float], _ sampleRateHz: UInt32) -> Void) {
@@ -1362,26 +1683,34 @@ public final class VoxFlowCoordinator {
             guard let session,
                   !samples.isEmpty,
                   !beanRoutingBox.withLock({ $0.phase.isReadyForCapture }),
-                  gate.tryAcquire()
+                  accumulator.enqueue(samples: samples, sampleRate: sampleRate)
             else {
                 return
             }
-            let capturedAt = MonotonicMillis.now()
             queue.async {
-                defer { gate.release() }
-                guard !beanRoutingBox.withLock({ $0.phase.isReadyForCapture }) else { return }
-                samples.withUnsafeBufferPointer { buf in
-                    if session.isMicActive {
-                        try? session.pushAudio(
-                            samples: buf,
-                            sampleRate: SampleRateHz(sampleRate),
-                            at: capturedAt
-                        )
-                    } else {
-                        try? session.feedPrerollPCM(
-                            samples: buf,
-                            sampleRate: SampleRateHz(sampleRate)
-                        )
+                while let batch = accumulator.takeNextBatch() {
+                    guard !beanRoutingBox.withLock({ $0.phase.isReadyForCapture }) else { continue }
+                    let sliceSize = 1_600
+                    var offset = 0
+                    while offset < batch.samples.count {
+                        let end = min(offset + sliceSize, batch.samples.count)
+                        let slice = Array(batch.samples[offset..<end])
+                        let now = MonotonicMillis.now()
+                        slice.withUnsafeBufferPointer { buf in
+                            if session.isMicActive {
+                                try? session.pushAudio(
+                                    samples: buf,
+                                    sampleRate: SampleRateHz(batch.sampleRate),
+                                    at: now
+                                )
+                            } else {
+                                try? session.feedPrerollPCM(
+                                    samples: buf,
+                                    sampleRate: SampleRateHz(batch.sampleRate)
+                                )
+                            }
+                        }
+                        offset = end
                     }
                 }
                 let updated = session.stateTag
@@ -1391,16 +1720,16 @@ public final class VoxFlowCoordinator {
     }
 
     private func captureCurrentEditorContext() -> EditorContextSnapshot {
-        if let imk = activeIMKController {
-            let ctx = imk.captureEditorContext()
-            if !ctx.appBundleID.isEmpty || ctx.supportsInlinePreedit {
-                return ctx
-            }
-        }
         if isWelcomeSandboxActive {
             return AXContextInjector.makeInProcessSelfContextSnapshot(
                 cursorBefore: String(welcomeSandboxText.suffix(256))
             )
+        }
+        if let imk = activeIMKController, imk.matchesFrontmostApplication() {
+            let ctx = imk.captureEditorContext()
+            if !ctx.appBundleID.isEmpty || ctx.supportsInlinePreedit {
+                return ctx
+            }
         }
         return axInjector.snapshotFocusedAppContext()
     }

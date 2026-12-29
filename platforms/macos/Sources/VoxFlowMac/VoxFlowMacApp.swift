@@ -48,8 +48,57 @@ public final class VoxFlowAppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-/// Zero-config macOS 15+ Voice Input Method entry point (`MenuBarExtra` + AppKit-managed Welcome sandbox window).
 @main
+struct VoxFlowMacEntry {
+    static func main() {
+        let args = CommandLine.arguments
+        if args.contains("--version") || args.contains("-V") {
+            print("VoxFlow \(VoxFlowCoordinator.appVersionDisplayString)")
+            Darwin.exit(0)
+        }
+
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let bundleID = Bundle.main.bundleIdentifier ?? "com.voxflow.inputmethod.macos"
+        let selfRank = VoxFlowCoordinator.versionRank(for: .main)
+        let selfPath = Bundle.main.bundleURL.standardizedFileURL.path
+
+        let peers = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            .filter { $0.processIdentifier != selfPID && !$0.isTerminated }
+        for peer in peers {
+            let peerBundle = peer.bundleURL.flatMap(Bundle.init(url:))
+            let peerRank = peerBundle.map { VoxFlowCoordinator.versionRank(for: $0) } ?? 0
+            let peerPath = peer.bundleURL?.standardizedFileURL.path ?? ""
+
+            if peerRank > selfRank || (peerRank == selfRank && peerPath == selfPath) {
+                if args.contains("--open-welcome") {
+                    DistributedNotificationCenter.default().postNotificationName(
+                        VoxFlowCoordinator.openWelcomeNotificationName,
+                        object: nil,
+                        userInfo: nil,
+                        deliverImmediately: true
+                    )
+                }
+                Darwin.exit(0)
+            }
+
+            _ = peer.terminate()
+            for _ in 0..<8 {
+                if peer.isTerminated {
+                    break
+                }
+                usleep(50_000)
+            }
+            if !peer.isTerminated {
+                _ = peer.forceTerminate()
+                usleep(50_000)
+            }
+        }
+
+        VoxFlowMacApp.main()
+    }
+}
+
+/// Zero-config macOS 15+ Voice Input Method entry point (`MenuBarExtra` + AppKit-managed Welcome sandbox window).
 public struct VoxFlowMacApp: App {
     @NSApplicationDelegateAdaptor(VoxFlowAppDelegate.self) private var appDelegate
     @State private var coordinator = VoxFlowCoordinator.shared
@@ -91,6 +140,10 @@ struct VoxMenuBarDropdownView: View {
         let isCapturing = (coordinator.hudSnapshot.state == .capturing)
         let micAuthorized = coordinator.isMicrophoneAuthorized && coordinator.audioEngine.isMicrophoneAuthorized
         let axTrusted = coordinator.isAccessibilityTrusted && coordinator.axInjector.isAccessibilityTrusted
+
+        Text("VoxFlow \(VoxFlowCoordinator.appVersionDisplayString)")
+
+        Divider()
 
         Button(isCapturing ? "Stop Dictation (Esc)" : coordinator.triggerShortcut.menuStartHandsFreeTitle) {
             coordinator.toggleHandsFreeFromMenu()
@@ -321,13 +374,41 @@ public struct ZeroConfigWelcomeCardView: View {
 
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 10) {
+                let engineKind = coordinator.engineRuntimeStatus.backendKind
+                let headerTitle: String = {
+                    switch engineKind {
+                    case .downloadingModels:
+                        return "Downloading Local Models…"
+                    case .warmingUpCoreMLANE:
+                        return "Preparing Neural Engine…"
+                    case .coremlANE, .ncnnSIMD, .speechFrameworkFallback:
+                        return "VoxFlow is Ready"
+                    }
+                }()
+                let dotColor = (engineKind == .downloadingModels || engineKind == .warmingUpCoreMLANE)
+                    ? p.signalPolish.swiftUIColor
+                    : p.signalRec.swiftUIColor
+
                 Circle()
-                    .fill(p.signalRec.swiftUIColor)
+                    .fill(dotColor)
                     .frame(width: 10, height: 10)
-                Text("VoxFlow is Ready")
+                Text(headerTitle)
                     .font(.system(size: AppleDesignTokens.titleFontSizePt, weight: .semibold))
                     .tracking(AppleDesignTokens.titleTrackingPt)
                     .foregroundStyle(p.inkPrimary.swiftUIColor)
+                Text(VoxFlowCoordinator.appVersionDisplayString)
+                    .font(.system(size: AppleDesignTokens.microFontSizePt, weight: .semibold).monospacedDigit())
+                    .tracking(AppleDesignTokens.microTrackingPt)
+                    .foregroundStyle(p.inkSecondary.swiftUIColor)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(
+                        Capsule(style: .continuous).fill(p.surfaceCard.swiftUIColor)
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(p.borderHairline.swiftUIColor, lineWidth: 1)
+                    )
                 Spacer()
                 Text("100% Local")
                     .font(.system(size: AppleDesignTokens.microFontSizePt, weight: .medium))
@@ -427,6 +508,8 @@ public struct ZeroConfigWelcomeCardView: View {
                         _ = await CoreMLANERunner.requestSpeechRecognitionPermission()
                         coordinator.refreshPermissionStatus()
                         permissionsGranted = micOK
+                        NSApplication.shared.activate()
+                        sandboxFieldFocused = true
                     }
                 }
                 .buttonStyle(.borderedProminent)

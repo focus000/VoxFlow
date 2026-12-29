@@ -326,6 +326,24 @@ public final class VoxFlowIMKController: IMKInputController, @unchecked Sendable
         VoxFlowCoordinator.shared.observePostCommitSurroundingEdit(currentText, at: now)
     }
 
+    /// Returns `true` iff this `IMKInputController`'s client application is currently the frontmost external app.
+    @MainActor
+    public func matchesFrontmostApplication() -> Bool {
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        if AXContextInjector.isCurrentProcess(pid: frontApp?.processIdentifier) {
+            return false
+        }
+        guard let textClient = activeTextClient() else {
+            return false
+        }
+        guard let clientBundle = textClient.bundleIdentifier(), !clientBundle.isEmpty,
+              let frontBundle = frontApp?.bundleIdentifier, !frontBundle.isEmpty
+        else {
+            return true
+        }
+        return clientBundle == frontBundle
+    }
+
     @MainActor
     public func stopPostCommitWatcher() {
         postCommitWatchTimer?.cancel()

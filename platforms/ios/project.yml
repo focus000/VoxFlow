@@ -9,8 +9,8 @@ options:
 settings:
   base:
     IPHONEOS_DEPLOYMENT_TARGET: "18.0"
-    MARKETING_VERSION: "0.1.9"
-    CURRENT_PROJECT_VERSION: "10"
+    MARKETING_VERSION: "0.1.10"
+    CURRENT_PROJECT_VERSION: "110"
     VOXFLOW_APP_GROUP: group.com.voxflow.shared
     SWIFT_VERSION: "6.0"
     SWIFT_STRICT_CONCURRENCY: complete

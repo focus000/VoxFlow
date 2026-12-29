@@ -66,6 +66,31 @@ mkdir -p "${PKG_ROOT}/Library/Input Methods" "${PKG_ROOT}/Applications" "${PKG_S
 ditto "${APP_BUNDLE}" "${PKG_ROOT}/Library/Input Methods/VoxFlow.app"
 ditto "${LAUNCHER_BUNDLE}" "${PKG_ROOT}/Applications/VoxFlow.app"
 
+cat > "${PKG_SCRIPTS}/preinstall" <<'EOF'
+#!/bin/bash
+set -e
+
+IME_APP="/Library/Input Methods/VoxFlow.app"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+
+/usr/bin/killall VoxFlowMac 2>/dev/null || true
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    /usr/bin/pgrep -x VoxFlowMac >/dev/null 2>&1 || break
+    /bin/sleep 0.1
+done
+/usr/bin/killall -9 VoxFlowMac 2>/dev/null || true
+
+if [[ -d "${IME_APP}" ]]; then
+    if [[ -x "${LSREGISTER}" ]]; then
+        "${LSREGISTER}" -u "${IME_APP}" >/dev/null 2>&1 || true
+    fi
+    /bin/rm -rf "${IME_APP}" 2>/dev/null || true
+fi
+
+exit 0
+EOF
+chmod 0755 "${PKG_SCRIPTS}/preinstall"
+
 cat > "${PKG_SCRIPTS}/postinstall" <<'EOF'
 #!/bin/bash
 set -e
@@ -82,15 +107,50 @@ for bundle in "${IME_APP}" "${LAUNCHER_APP}"; do
     fi
 done
 
-if [[ -x "${LSREGISTER}" ]]; then
-    "${LSREGISTER}" -f "${LAUNCHER_APP}" >/dev/null 2>&1 || true
-    "${LSREGISTER}" -f "${IME_APP}" >/dev/null 2>&1 || true
+CONSOLE_USER="${SUDO_USER:-}"
+if [[ -z "${CONSOLE_USER}" || "${CONSOLE_USER}" == "root" ]]; then
+    CONSOLE_USER="$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || true)"
 fi
-
-CONSOLE_USER="$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || true)"
 CONSOLE_UID=""
+CONSOLE_HOME=""
 if [[ -n "${CONSOLE_USER}" && "${CONSOLE_USER}" != "root" && "${CONSOLE_USER}" != "loginwindow" && "${CONSOLE_USER}" != "_mbsetupuser" ]]; then
     CONSOLE_UID="$(/usr/bin/id -u "${CONSOLE_USER}" 2>/dev/null || true)"
+    CONSOLE_HOME="$(/usr/bin/dscl . -read "/Users/${CONSOLE_USER}" NFSHomeDirectory 2>/dev/null | /usr/bin/awk '{print $2}' || true)"
+fi
+
+/usr/bin/killall VoxFlowMac 2>/dev/null || true
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    /usr/bin/pgrep -x VoxFlowMac >/dev/null 2>&1 || break
+    /bin/sleep 0.1
+done
+/usr/bin/killall -9 VoxFlowMac 2>/dev/null || true
+
+if [[ -n "${CONSOLE_HOME}" && -d "${CONSOLE_HOME}" ]]; then
+    for stale_user_bundle in "${CONSOLE_HOME}/Applications/VoxFlow.app" "${CONSOLE_HOME}/Library/Input Methods/VoxFlow.app"; do
+        if [[ -d "${stale_user_bundle}" ]]; then
+            if [[ -x "${LSREGISTER}" ]]; then
+                "${LSREGISTER}" -u "${stale_user_bundle}" >/dev/null 2>&1 || true
+                if [[ -n "${CONSOLE_UID}" ]]; then
+                    /bin/launchctl asuser "${CONSOLE_UID}" "${LSREGISTER}" -u "${stale_user_bundle}" >/dev/null 2>&1 || true
+                fi
+            fi
+            /bin/rm -rf "${stale_user_bundle}" 2>/dev/null || true
+        fi
+    done
+fi
+
+if [[ -d "${IME_APP}" ]]; then
+    /usr/bin/xattr -d "com.apple.lastuseddate#PS" "${IME_APP}" 2>/dev/null || true
+    /usr/bin/xattr -d "com.apple.metadata:kMDItemLastUsedDate" "${IME_APP}" 2>/dev/null || true
+fi
+
+if [[ -x "${LSREGISTER}" ]]; then
+    "${LSREGISTER}" -u "${IME_APP}" >/dev/null 2>&1 || true
+    "${LSREGISTER}" -f "${LAUNCHER_APP}" >/dev/null 2>&1 || true
+    if [[ -n "${CONSOLE_UID}" ]]; then
+        /bin/launchctl asuser "${CONSOLE_UID}" "${LSREGISTER}" -u "${IME_APP}" >/dev/null 2>&1 || true
+        /bin/launchctl asuser "${CONSOLE_UID}" "${LSREGISTER}" -f "${LAUNCHER_APP}" >/dev/null 2>&1 || true
+    fi
 fi
 
 if [[ -x "${HELPER_BIN}" ]]; then
@@ -101,15 +161,13 @@ if [[ -x "${HELPER_BIN}" ]]; then
     fi
 fi
 
-/usr/bin/killall VoxFlowMac 2>/dev/null || true
-/bin/sleep 0.2
-
 if [[ -d "${IME_APP}" ]] && /usr/bin/codesign -dv "${IME_APP}" 2>&1 | /usr/bin/grep -q "TeamIdentifier=not set"; then
     /usr/bin/tccutil reset Accessibility com.voxflow.inputmethod.macos 2>/dev/null || true
 fi
 
-if [[ -n "${CONSOLE_UID}" && -d "${IME_APP}" ]]; then
-    /bin/launchctl asuser "${CONSOLE_UID}" /usr/bin/open -a "${IME_APP}" --args --open-welcome >/dev/null 2>&1 || true
+if [[ -n "${CONSOLE_UID}" && -x "${IME_APP}/Contents/MacOS/VoxFlowMac" ]]; then
+    /bin/launchctl asuser "${CONSOLE_UID}" /usr/bin/sudo -u "${CONSOLE_USER}" \
+        "${IME_APP}/Contents/MacOS/VoxFlowMac" --open-welcome </dev/null >/dev/null 2>&1 &
 fi
 
 exit 0
@@ -119,7 +177,11 @@ chmod 0755 "${PKG_SCRIPTS}/postinstall"
 COMPONENT_PLIST="${WORK_DIR}/component.plist"
 pkgbuild --analyze --root "${PKG_ROOT}" "${COMPONENT_PLIST}"
 for idx in 0 1 2; do
-    /usr/libexec/PlistBuddy -c "Set :${idx}:BundleIsRelocatable false" "${COMPONENT_PLIST}" 2>/dev/null || true
+    if /usr/libexec/PlistBuddy -c "Print :${idx}:RootRelativeBundlePath" "${COMPONENT_PLIST}" >/dev/null 2>&1; then
+        /usr/libexec/PlistBuddy -c "Set :${idx}:BundleIsRelocatable false" "${COMPONENT_PLIST}" 2>/dev/null || true
+        /usr/libexec/PlistBuddy -c "Set :${idx}:BundleOverwriteAction upgrade" "${COMPONENT_PLIST}" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Add :${idx}:BundleOverwriteAction string upgrade" "${COMPONENT_PLIST}" 2>/dev/null || true
+    fi
 done
 
 pkgbuild \
@@ -200,7 +262,7 @@ VoxFlow ${VERSION} (macOS 15+ Universal arm64 + x86_64)
 1-Click Launchpad + Input Method Install:
   1. Double-click VoxFlow-Installer.pkg (or right-click -> Open on unnotarized builds).
   2. The installer places VoxFlow in /Applications/VoxFlow.app (visible in Launchpad and Spotlight), installs the InputMethodKit engine in /Library/Input Methods/VoxFlow.app, registers VoxFlow in macOS Input Sources, and opens the Welcome to VoxFlow window automatically.
-  3. Click "Allow Microphone & On-Device Speech" in the Welcome window, pick F5 or Fn (Hold) as your trigger key, and speak Chinese or English in any text field.
+  3. Grant Microphone and Accessibility permissions in the Welcome window, hold Option+Space (or Right Option / Fn Hold), and speak Chinese or English in any text field.
 EOF
 
 rm -f "${DMG_OUT}"

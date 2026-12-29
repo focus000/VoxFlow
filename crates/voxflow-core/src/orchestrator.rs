@@ -680,6 +680,17 @@ impl VoxOrchestrator {
             }
         }
 
+        let is_hands_free = matches!(
+            self.machine.state(),
+            VoxSessionState::Capturing {
+                mode: voxflow_types::TriggerMode::HandsFreeLocked,
+                ..
+            }
+        );
+        if !saw_speech && !is_hands_free && rms >= 0.008 {
+            saw_speech = true;
+        }
+
         if saw_speech {
             events.push_back(VoxEvent::VadSpeechStart {
                 session_id,

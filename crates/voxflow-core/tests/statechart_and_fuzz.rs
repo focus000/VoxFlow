@@ -997,3 +997,64 @@ fn deterministic_2000_step_fuzz_proves_all_five_formal_invariants() {
     run_deterministic_fuzz_seed(0x2026_1226_CAFE_BEEF, 2_000);
     run_deterministic_fuzz_seed(0xA11C_E5E5_0000_0042, 2_000);
 }
+
+struct Windowed256msSileroMockVad;
+impl VadEngine for Windowed256msSileroMockVad {
+    fn sample_rate(&self) -> SampleRateHz {
+        SampleRateHz::PCM_16KHZ
+    }
+    fn frame_samples(&self) -> usize {
+        512
+    }
+    fn reset(&mut self) {}
+    fn process_frame(&mut self, _pcm_f32: &[f32]) -> VoxResult<VadDecision> {
+        Ok(VadDecision {
+            is_speech: false,
+            speech_probability: 0.05,
+            utterance_ended: false,
+        })
+    }
+}
+
+#[test]
+fn short_sub_256ms_ptt_speech_commits_while_quiet_fan_noise_cancels() {
+    let sink_state = Arc::new(Mutex::new(SharedSinkState::default()));
+    let sink = MockHostSink(Arc::clone(&sink_state));
+
+    let mut orch = VoxOrchestrator::builder()
+        .vad_engine(Box::new(Windowed256msSileroMockVad))
+        .speech_engine(Box::new(MockAsr { samples_seen: 0 }))
+        .polish_backend(Box::new(MockPolish))
+        .text_injector(Box::new(sink.clone()))
+        .observer(Box::new(sink))
+        .build();
+
+    orch.trigger_down(
+        Millis::new(1_000),
+        AppContextProfile::ProseDocument,
+        make_surrounding(true, false, None),
+    )
+    .unwrap();
+    let fan_noise = vec![0.002f32; 3_200];
+    orch.push_audio(&fan_noise, SampleRateHz::PCM_16KHZ, Millis::new(1_150))
+        .unwrap();
+    orch.trigger_up(Millis::new(1_300)).unwrap();
+    assert_eq!(orch.state(), &VoxSessionState::Idle);
+    assert!(sink_state.lock().unwrap().committed.is_empty());
+
+    orch.trigger_down(
+        Millis::new(2_000),
+        AppContextProfile::ProseDocument,
+        make_surrounding(true, false, None),
+    )
+    .unwrap();
+    let short_speech = vec![0.03f32; 3_200];
+    orch.push_audio(&short_speech, SampleRateHz::PCM_16KHZ, Millis::new(2_180))
+        .unwrap();
+    orch.trigger_up(Millis::new(2_320)).unwrap();
+    assert_eq!(sink_state.lock().unwrap().committed.len(), 1);
+    assert_eq!(
+        sink_state.lock().unwrap().committed[0].0,
+        "Polished: deploy voxflow (3200) samples"
+    );
+}

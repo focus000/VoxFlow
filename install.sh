@@ -64,7 +64,7 @@ Installs the latest VoxFlow GitHub release for this machine.
   Linux x86_64 without apt    voxflow-<tag>-linux-x86_64.tar.gz into ~/.local
 
 Environment:
-  VOXFLOW_VERSION         install this tag instead of the latest release (v0.1.9 or 0.1.9)
+  VOXFLOW_VERSION         install this tag instead of the latest release (v0.1.10 or 0.1.10)
   VOXFLOW_INSTALL_MODE    system or user (default: auto)
   VOXFLOW_INSTALL_METHOD  Linux only: deb or tarball (default: deb when dpkg and apt-get exist)
 EOF
@@ -132,6 +132,8 @@ fetch_release_asset() {
 as_root() {
     if [ "$(id -u)" -eq 0 ]; then
         "$@"
+    elif [ ! -t 0 ] && ( : </dev/tty ) 2>/dev/null; then
+        sudo "$@" </dev/tty
     else
         sudo "$@"
     fi
@@ -252,7 +254,40 @@ can_noninteractive_root() {
 }
 
 has_interactive_tty() {
-    [ -t 0 ]
+    if [ -t 0 ]; then
+        return 0
+    fi
+    if { [ -t 1 ] || [ -t 2 ]; } && ( : </dev/tty ) 2>/dev/null; then
+        return 0
+    fi
+    return 1
+}
+
+macos_lsregister() {
+    lsreg="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+    if [ -x "${lsreg}" ]; then
+        "${lsreg}" "$@" >/dev/null 2>&1 || true
+    fi
+}
+
+terminate_voxflow_macos() {
+    killall VoxFlowMac 2>/dev/null || true
+    i=0
+    while [ "${i}" -lt 10 ]; do
+        pgrep -x VoxFlowMac >/dev/null 2>&1 || return 0
+        sleep 0.1
+        i=$((i + 1))
+    done
+    killall -9 VoxFlowMac 2>/dev/null || true
+}
+
+purge_macos_user_bundles() {
+    for stale in "${HOME}/Applications/VoxFlow.app" "${HOME}/Library/Input Methods/VoxFlow.app"; do
+        if [ -d "${stale}" ]; then
+            macos_lsregister -u "${stale}"
+            rm -rf "${stale}"
+        fi
+    done
 }
 
 install_macos_user_pkg() {
@@ -264,6 +299,18 @@ install_macos_user_pkg() {
     payload_launcher="${expand_dir}/VoxFlowComponent.pkg/Payload/Applications/VoxFlow.app"
     [ -d "${payload_ime}" ] || die "expanded package missing Input Methods payload"
 
+    terminate_voxflow_macos
+
+    for sys_stale in "/Applications/VoxFlow.app" "/Library/Input Methods/VoxFlow.app"; do
+        if [ -d "${sys_stale}" ]; then
+            macos_lsregister -u "${sys_stale}"
+            if can_noninteractive_root || has_interactive_tty; then
+                as_root rm -rf "${sys_stale}" 2>/dev/null || true
+                as_root pkgutil --forget com.voxflow.inputmethod.macos.pkg >/dev/null 2>&1 || true
+            fi
+        fi
+    done
+
     dest_dir="${HOME}/Library/Input Methods"
     target_app="${dest_dir}/VoxFlow.app"
     tmp_app="${dest_dir}/.VoxFlow.app.tmp.$$"
@@ -271,8 +318,11 @@ install_macos_user_pkg() {
     rm -rf "${tmp_app}"
     ditto "${payload_ime}" "${tmp_app}"
     xattr -dr com.apple.quarantine "${tmp_app}" 2>/dev/null || true
+    xattr -d "com.apple.lastuseddate#PS" "${tmp_app}" 2>/dev/null || true
+    xattr -d "com.apple.metadata:kMDItemLastUsedDate" "${tmp_app}" 2>/dev/null || true
     rm -rf "${target_app}"
     mv "${tmp_app}" "${target_app}"
+    macos_lsregister -u "${target_app}"
 
     if [ -d "${payload_launcher}" ]; then
         user_apps="${HOME}/Applications"
@@ -284,17 +334,18 @@ install_macos_user_pkg() {
         xattr -dr com.apple.quarantine "${tmp_launcher}" 2>/dev/null || true
         rm -rf "${user_launcher}"
         mv "${tmp_launcher}" "${user_launcher}"
+        macos_lsregister -f "${user_launcher}"
     fi
 
     if [ -x "${target_app}/Contents/MacOS/voxflow-register-ime" ]; then
         "${target_app}/Contents/MacOS/voxflow-register-ime" "${target_app}" || true
     fi
-    killall VoxFlowMac 2>/dev/null || true
-    sleep 0.2
     if /usr/bin/codesign -dv "${target_app}" 2>&1 | /usr/bin/grep -q "TeamIdentifier=not set"; then
         /usr/bin/tccutil reset Accessibility com.voxflow.inputmethod.macos 2>/dev/null || true
     fi
-    /usr/bin/open -a "${target_app}" --args --open-welcome 2>/dev/null || true
+    if [ -x "${target_app}/Contents/MacOS/VoxFlowMac" ]; then
+        "${target_app}/Contents/MacOS/VoxFlowMac" --open-welcome </dev/null >/dev/null 2>&1 &
+    fi
     say "VoxFlow ${TAG} installed in ${target_app} and ${HOME}/Applications/VoxFlow.app"
 }
 
@@ -313,6 +364,12 @@ install_macos() {
     fi
     say "running installer(8), sudo may ask for your password"
     if as_root /usr/sbin/installer -pkg "${WORK}/${pkg}" -target /; then
+        purge_macos_user_bundles
+        macos_lsregister -u "/Library/Input Methods/VoxFlow.app"
+        macos_lsregister -f "/Applications/VoxFlow.app"
+        if [ -x "/Library/Input Methods/VoxFlow.app/Contents/MacOS/voxflow-register-ime" ]; then
+            "/Library/Input Methods/VoxFlow.app/Contents/MacOS/voxflow-register-ime" "/Library/Input Methods/VoxFlow.app" >/dev/null 2>&1 || true
+        fi
         say "VoxFlow ${TAG} installed in /Applications/VoxFlow.app and /Library/Input Methods/VoxFlow.app"
         return 0
     fi

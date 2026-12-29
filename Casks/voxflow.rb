@@ -24,6 +24,8 @@ cask "voxflow" do
             delete:  [
               "/Applications/VoxFlow.app",
               "/Library/Input Methods/VoxFlow.app",
+              "~/Applications/VoxFlow.app",
+              "~/Library/Input Methods/VoxFlow.app",
             ]
 
   caveats <<~EOS

@@ -31,7 +31,7 @@ impl NcnnSlmRewriter {
 
     /// Resolves `qwen3-0.6b-int8` from an already-discovered [`ModelBundlePaths`].
     pub fn from_bundle(profile: &RuntimeProfile, bundles: &ModelBundlePaths) -> Option<Arc<Self>> {
-        if !bundles.has_qwen3_slm() {
+        if !profile.enable_tier3_slm || !bundles.has_qwen3_slm() {
             return None;
         }
         let mut opt = ExecOptions::for_batch_final(profile);
@@ -112,5 +112,23 @@ pub fn build_local_polish_engine_auto() -> FastPolishEngine {
     match auto_profile() {
         Ok((_, profile)) => build_local_polish_engine(&profile),
         Err(_) => FastPolishEngine::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NcnnSlmRewriter;
+    use voxflow_hw::{auto_profile, ModelBundlePaths};
+
+    #[test]
+    fn from_bundle_skips_qwen3_slm_when_tier3_slm_disabled_in_profile() {
+        let Ok((_, mut profile)) = auto_profile() else {
+            return;
+        };
+        let Ok(bundles) = ModelBundlePaths::auto_discover(&profile) else {
+            return;
+        };
+        profile.enable_tier3_slm = false;
+        assert!(NcnnSlmRewriter::from_bundle(&profile, &bundles).is_none());
     }
 }
