@@ -234,9 +234,20 @@ private struct PCMBackpressureGate: Sendable {
     }
 }
 
+private struct BeanRoutingState: Sendable {
+    var hostWantsBeanCapture: Bool = false
+    var phase: BeanLifecyclePhase = .unpaired
+}
+
 private final class TickTimerCleanupBox: @unchecked Sendable {
     private let lock = NSLock()
     private var timer: DispatchSourceTimer?
+
+    var isArmed: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return timer != nil
+    }
 
     func replace(_ newTimer: DispatchSourceTimer?) {
         lock.lock()
@@ -286,8 +297,11 @@ public final class VoxFlowCoordinator {
     public let capsuleStore: VoxCapsuleRenderStore
     public let capsuleWindowController: VoxCapsuleWindowController
     public let userDefaults: UserDefaults
+    public let beanSession: VoxBeanSession?
+    public let beanBluetoothClient: AnkerBeanBluetoothClient?
 
     public private(set) var hudSnapshot: HudCapsuleSnapshot = .idle
+    public private(set) var beanStatus: BeanDriveSnapshot = .unpaired
     public private(set) var engineRuntimeStatus: ANERuntimeStatus
     public private(set) var isMicrophoneAuthorized: Bool
     public private(set) var isAccessibilityTrusted: Bool
@@ -326,7 +340,11 @@ public final class VoxFlowCoordinator {
     @ObservationIgnored
     private let shadowStateBox = OSAllocatedUnfairLock(initialState: VoxSessionStateTag.idle)
     @ObservationIgnored
+    private let beanRoutingBox = OSAllocatedUnfairLock(initialState: BeanRoutingState())
+    @ObservationIgnored
     private let timerCleanup = TickTimerCleanupBox()
+    @ObservationIgnored
+    private let beanPumpTimerCleanup = TickTimerCleanupBox()
 
     @ObservationIgnored
     private var coreSession: VoxCoreSession?
@@ -347,7 +365,9 @@ public final class VoxFlowCoordinator {
         self.init(
             aneRunner: CoreMLANERunner(),
             enableHardwareAudioCapture: true,
+            enableHardwareBluetooth: true,
             customLexiconURL: nil,
+            customBeanStorageDirectory: nil,
             userDefaults: .standard
         )
     }
@@ -355,11 +375,14 @@ public final class VoxFlowCoordinator {
     public init(
         aneRunner: CoreMLANERunner,
         enableHardwareAudioCapture: Bool = true,
+        enableHardwareBluetooth: Bool? = nil,
         customLexiconURL: URL? = nil,
+        customBeanStorageDirectory: URL? = nil,
         userDefaults: UserDefaults = .standard,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) {
         let initialShortcut = MacTriggerShortcut.load(from: userDefaults, environment: environment)
+        let resolvedHardwareBLE = enableHardwareBluetooth ?? enableHardwareAudioCapture
         let createdAudioEngine = AudioCaptureEngine(enableHardwareCapture: enableHardwareAudioCapture)
         let createdAXInjector = AXContextInjector()
         self.aneRunner = aneRunner
@@ -375,6 +398,32 @@ public final class VoxFlowCoordinator {
         self.userDefaults = userDefaults
         self.triggerShortcut = initialShortcut
         self.showWelcomeCard = !userDefaults.bool(forKey: "com.voxflow.macos.welcomeCompleted")
+
+        let resolvedBeanDir: URL?
+        if let customBeanStorageDirectory {
+            resolvedBeanDir = customBeanStorageDirectory
+        } else if !resolvedHardwareBLE {
+            resolvedBeanDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("voxflow-bean-isolated-\(UUID().uuidString)", isDirectory: true)
+        } else {
+            resolvedBeanDir = nil
+        }
+
+        if let createdBean = try? VoxBeanSession(storageDirectory: resolvedBeanDir) {
+            self.beanSession = createdBean
+            let client = AnkerBeanBluetoothClient(
+                beanSession: createdBean,
+                enableHardwareBluetooth: resolvedHardwareBLE
+            )
+            self.beanBluetoothClient = client
+            if let initialSnap = try? createdBean.statusSnapshot() {
+                self.beanStatus = initialSnap
+                self.beanRoutingBox.withLock { $0.phase = initialSnap.phase }
+            }
+        } else {
+            self.beanSession = nil
+            self.beanBluetoothClient = nil
+        }
 
         let bridge = MainActorCallbackBridge(coordinator: self)
         self.callbackBridge = bridge
@@ -394,10 +443,14 @@ public final class VoxFlowCoordinator {
 
         wireSubsystems()
         startMonotonicTickTimer()
+        if beanStatus.phase.requiresPeriodicPump || (beanSession?.hasPersistedBeanPairing == true) {
+            ensureBeanPumpTimerRunning()
+        }
     }
 
     deinit {
         timerCleanup.replace(nil)
+        beanPumpTimerCleanup.replace(nil)
     }
 
     /// Current number of PCM chunks queued onto `sessionQueue` (`0...8`).
@@ -460,6 +513,10 @@ public final class VoxFlowCoordinator {
         engineRuntimeStatus = runner.runtimeStatus
         refreshPermissionStatus()
         globalTrigger.start()
+        if beanSession?.hasPersistedBeanPairing == true {
+            ensureBeanPumpTimerRunning()
+            beanBluetoothClient?.activateIfPersistedPairingExists()
+        }
         Task { @MainActor [weak self] in
             await runner.warmupModels()
             self?.engineRuntimeStatus = runner.runtimeStatus
@@ -478,10 +535,12 @@ public final class VoxFlowCoordinator {
     }
 
     nonisolated private static func awaitSessionQueueDrain(queue: DispatchQueue) async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            queue.async {
-                DispatchQueue.main.async {
-                    continuation.resume()
+        for _ in 0..<2 {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                queue.async {
+                    DispatchQueue.main.async {
+                        continuation.resume()
+                    }
                 }
             }
         }
@@ -645,6 +704,81 @@ public final class VoxFlowCoordinator {
         }
     }
 
+    /// Starts an 8-second one-click BLE pairing scan for the Anker Recording Bean (`D3200`).
+    public func pairAnkerBeanFromUI(at now: MonotonicMillis = .now()) {
+        guard let beanSession else { return }
+        ensureBeanPumpTimerRunning()
+        if let beanBluetoothClient {
+            beanBluetoothClient.pairOneClick(at: now)
+        } else {
+            try? beanSession.pairOneClick(at: now)
+        }
+        if let snap = try? beanSession.statusSnapshot() {
+            beanStatus = snap
+            beanRoutingBox.withLock { $0.phase = snap.phase }
+        }
+        pumpBeanSessionNow(at: now)
+    }
+
+    /// Unpairs the stored Anker Recording Bean (`D3200`), removes `bean_pairing_v1.json`, and disconnects BLE.
+    public func unpairAnkerBeanFromUI(at now: MonotonicMillis = .now()) {
+        guard let beanSession else { return }
+        if let beanBluetoothClient {
+            beanBluetoothClient.unpair(at: now)
+        } else {
+            try? beanSession.unpair(at: now)
+        }
+        beanRoutingBox.withLock { state in
+            state.phase = .unpaired
+            state.hostWantsBeanCapture = false
+        }
+        if let snap = try? beanSession.statusSnapshot() {
+            beanStatus = snap
+        } else {
+            beanStatus = .unpaired
+        }
+        beanPumpTimerCleanup.replace(nil)
+    }
+
+    /// Toggles `HotMicStandby` (`0 ms` pre-roll audio streaming while connected and idle) for clamshell MacBook operation.
+    public func toggleAnkerBeanHotMicFromUI(at now: MonotonicMillis = .now()) {
+        guard let beanSession else { return }
+        let nextEnabled = !beanStatus.hotMicStandby
+        if let beanBluetoothClient {
+            beanBluetoothClient.setHotMicStandby(nextEnabled, at: now)
+        } else {
+            try? beanSession.setHotMicStandby(nextEnabled, at: now)
+        }
+        ensureBeanPumpTimerRunning()
+        pumpBeanSessionNow(at: now)
+    }
+
+    /// Imports `d3200-auth.json` or `BeanBindingCredentials` JSON from `NSPasteboard.general` without mutating clipboard state.
+    public func importAnkerBeanKeyFromClipboard(at now: MonotonicMillis = .now()) {
+        guard let raw = NSPasteboard.general.string(forType: .string)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty
+        else {
+            return
+        }
+        do {
+            if let beanBluetoothClient {
+                try beanBluetoothClient.importCredentialsJSON(raw, at: now)
+            } else {
+                try beanSession?.importCredentialsJSON(raw, at: now)
+            }
+            ensureBeanPumpTimerRunning()
+            pumpBeanSessionNow(at: now)
+        } catch {
+            logger.error("Rejected Anker Bean binding key JSON: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    /// Drives a single deterministic `VoxCoreSession.driveBean` step at `now` for integration tests.
+    public func pumpAnkerBeanForTesting(at now: MonotonicMillis) {
+        pumpBeanSessionNow(at: now)
+    }
+
     fileprivate func applyClientSetPreedit(_ text: String) -> Bool {
         logger.debug("Streaming inline preedit update (text=\(text, privacy: .private))")
         if let imk = activeIMKController, imk.setInlinePreedit(text) {
@@ -693,9 +827,22 @@ public final class VoxFlowCoordinator {
         let isSessionActiveForCancel = (snapshot.state == .capturing || snapshot.state == .polishing || snapshot.state == .injecting)
         globalTrigger.isSessionCancelHotKeyArmed = isSessionActiveForCancel
         let shouldCaptureMic = (snapshot.state == .capturing)
-        if shouldCaptureMic != isWantingMic {
-            isWantingMic = shouldCaptureMic
-            if shouldCaptureMic {
+        let routeToBean = beanRoutingBox.withLock { state -> Bool in
+            let ready = state.phase.isReadyForCapture
+            state.hostWantsBeanCapture = shouldCaptureMic && ready
+            return ready
+        }
+        if shouldCaptureMic {
+            if routeToBean {
+                isWantingMic = false
+                if audioEngine.isCapturing {
+                    audioEngine.stopCapture()
+                }
+                if beanBluetoothClient?.enableHardwareBluetooth == true {
+                    pumpBeanSessionNow()
+                }
+            } else if !isWantingMic {
+                isWantingMic = true
                 do {
                     try audioEngine.startCapture()
                 } catch {
@@ -706,11 +853,15 @@ public final class VoxFlowCoordinator {
                         try? session.micDisconnected(at: now)
                     }
                 }
-            } else {
+            }
+        } else {
+            if isWantingMic || audioEngine.isCapturing {
+                isWantingMic = false
                 audioEngine.stopCapture()
             }
-        } else if !shouldCaptureMic && audioEngine.isCapturing {
-            audioEngine.stopCapture()
+            if routeToBean && beanBluetoothClient?.enableHardwareBluetooth == true {
+                pumpBeanSessionNow()
+            }
         }
     }
 
@@ -824,8 +975,31 @@ public final class VoxFlowCoordinator {
             session: coreSession,
             queue: sessionQueue,
             gate: pcmBackpressureGate,
-            shadowBox: shadowStateBox
+            shadowBox: shadowStateBox,
+            beanRoutingBox: beanRoutingBox
         )
+
+        if let beanClient = beanBluetoothClient,
+           let session = coreSession,
+           let beanSession
+        {
+            let queue = sessionQueue
+            let routingBox = beanRoutingBox
+            let shadowBox = shadowStateBox
+            beanClient.onEvent = { [weak self, weak beanClient] in
+                queue.async { [weak self, weak beanClient] in
+                    Self.stepBeanPumpOnSessionQueue(
+                        session: session,
+                        beanSession: beanSession,
+                        beanClient: beanClient,
+                        routingBox: routingBox,
+                        shadowBox: shadowBox,
+                        coordinator: self,
+                        at: nil
+                    )
+                }
+            }
+        }
 
         audioEngine.onMicDisconnected = { [weak self] in
             guard let self else { return }
@@ -1181,13 +1355,21 @@ public final class VoxFlowCoordinator {
         session: VoxCoreSession?,
         queue: DispatchQueue,
         gate: PCMBackpressureGate,
-        shadowBox: OSAllocatedUnfairLock<VoxSessionStateTag>
+        shadowBox: OSAllocatedUnfairLock<VoxSessionStateTag>,
+        beanRoutingBox: OSAllocatedUnfairLock<BeanRoutingState>
     ) -> (@Sendable (_ samples: [Float], _ sampleRateHz: UInt32) -> Void) {
         { samples, sampleRate in
-            guard let session, !samples.isEmpty, gate.tryAcquire() else { return }
+            guard let session,
+                  !samples.isEmpty,
+                  !beanRoutingBox.withLock({ $0.phase.isReadyForCapture }),
+                  gate.tryAcquire()
+            else {
+                return
+            }
             let capturedAt = MonotonicMillis.now()
             queue.async {
                 defer { gate.release() }
+                guard !beanRoutingBox.withLock({ $0.phase.isReadyForCapture }) else { return }
                 samples.withUnsafeBufferPointer { buf in
                     if session.isMicActive {
                         try? session.pushAudio(
@@ -1232,6 +1414,178 @@ public final class VoxFlowCoordinator {
             coordinator: self
         )
         timerCleanup.replace(timer)
+    }
+
+    private func ensureBeanPumpTimerRunning() {
+        guard beanBluetoothClient?.enableHardwareBluetooth == true,
+              !beanPumpTimerCleanup.isArmed,
+              let sessionRef = coreSession,
+              let beanRef = beanSession
+        else {
+            return
+        }
+        let timer = Self.makeBeanPumpTimer(
+            queue: sessionQueue,
+            sessionRef: sessionRef,
+            beanRef: beanRef,
+            beanClient: beanBluetoothClient,
+            routingBox: beanRoutingBox,
+            shadowBox: shadowStateBox,
+            coordinator: self
+        )
+        beanPumpTimerCleanup.replace(timer)
+    }
+
+    private func pumpBeanSessionNow(at explicitNow: MonotonicMillis? = nil) {
+        guard let sessionRef = coreSession,
+              let beanRef = beanSession
+        else {
+            return
+        }
+        let queue = sessionQueue
+        let client = beanBluetoothClient
+        let routingBox = beanRoutingBox
+        let shadowBox = shadowStateBox
+        queue.async { [weak self] in
+            Self.stepBeanPumpOnSessionQueue(
+                session: sessionRef,
+                beanSession: beanRef,
+                beanClient: client,
+                routingBox: routingBox,
+                shadowBox: shadowBox,
+                coordinator: self,
+                at: explicitNow
+            )
+        }
+    }
+
+    fileprivate func applyBeanDriveOutcomeOnMainActor(
+        _ outcome: BeanDriveSnapshot,
+        handleButtonStart: Bool,
+        triggeredAt: MonotonicMillis?
+    ) {
+        if beanStatus != outcome {
+            beanStatus = outcome
+        }
+        if outcome.phase.isReadyForCapture && audioEngine.isCapturing {
+            isWantingMic = false
+            audioEngine.stopCapture()
+        }
+        if outcome.phase == .unpaired && !(beanSession?.hasPersistedBeanPairing ?? false) {
+            beanPumpTimerCleanup.replace(nil)
+        } else if outcome.phase.requiresPeriodicPump || (beanSession?.hasPersistedBeanPairing ?? false) {
+            ensureBeanPumpTimerRunning()
+        }
+
+        if handleButtonStart {
+            let ctx = captureCurrentEditorContext()
+            activeCaretScreenRect = ctx.caretScreenRect
+            activeContextIsSecure = ctx.isSecureField
+            guard let sessionRef = coreSession,
+                  let beanRef = beanSession
+            else {
+                return
+            }
+            let client = beanBluetoothClient
+            let routingBox = beanRoutingBox
+            let shadowBox = shadowStateBox
+            routingBox.withLock { $0.hostWantsBeanCapture = true }
+            sessionQueue.async { [weak self] in
+                let startAt = triggeredAt ?? .now()
+                let state = sessionRef.stateTag
+                if state == .idle || state == .committedWatch || state == .notice {
+                    try? sessionRef.triggerDown(at: startAt, context: ctx)
+                    try? sessionRef.triggerUp(at: MonotonicMillis(startAt.rawValue + 10))
+                }
+                Self.stepBeanPumpOnSessionQueue(
+                    session: sessionRef,
+                    beanSession: beanRef,
+                    beanClient: client,
+                    routingBox: routingBox,
+                    shadowBox: shadowBox,
+                    coordinator: self,
+                    at: MonotonicMillis(startAt.rawValue + 12)
+                )
+            }
+        }
+    }
+
+    nonisolated private static func makeBeanPumpTimer(
+        queue: DispatchQueue,
+        sessionRef: VoxCoreSession,
+        beanRef: VoxBeanSession,
+        beanClient: AnkerBeanBluetoothClient?,
+        routingBox: OSAllocatedUnfairLock<BeanRoutingState>,
+        shadowBox: OSAllocatedUnfairLock<VoxSessionStateTag>,
+        coordinator: VoxFlowCoordinator
+    ) -> DispatchSourceTimer {
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(30), repeating: .milliseconds(30))
+        timer.setEventHandler { [weak coordinator, weak beanClient] in
+            stepBeanPumpOnSessionQueue(
+                session: sessionRef,
+                beanSession: beanRef,
+                beanClient: beanClient,
+                routingBox: routingBox,
+                shadowBox: shadowBox,
+                coordinator: coordinator,
+                at: nil
+            )
+        }
+        timer.resume()
+        return timer
+    }
+
+    nonisolated private static func stepBeanPumpOnSessionQueue(
+        session: VoxCoreSession,
+        beanSession: VoxBeanSession,
+        beanClient: AnkerBeanBluetoothClient?,
+        routingBox: OSAllocatedUnfairLock<BeanRoutingState>,
+        shadowBox: OSAllocatedUnfairLock<VoxSessionStateTag>,
+        coordinator: VoxFlowCoordinator?,
+        at explicitNow: MonotonicMillis?
+    ) {
+        let now = explicitNow ?? .now()
+        let hostWants = routingBox.withLock { $0.hostWantsBeanCapture } || session.isMicActive
+        guard let outcome = try? session.driveBean(
+            beanSession,
+            hostWantsCapture: hostWants,
+            at: now
+        ) else {
+            return
+        }
+        beanClient?.drainTransportCommands()
+
+        routingBox.withLock { state in
+            state.phase = outcome.phase
+            if !outcome.phase.isReadyForCapture {
+                state.hostWantsBeanCapture = false
+            }
+        }
+
+        if outcome.buttonCommitRequested && session.stateTag == .capturing {
+            try? session.enterPressed(at: now)
+            _ = try? session.driveBean(beanSession, hostWantsCapture: false, at: now)
+            beanClient?.drainTransportCommands()
+        }
+        if outcome.streamLost && session.stateTag == .capturing {
+            try? session.micDisconnected(at: now)
+        }
+
+        drainSessionObservationsIfNeeded(session: session, coordinator: coordinator)
+        let updatedState = session.stateTag
+        shadowBox.withLock { $0 = updatedState }
+
+        let needsStart = outcome.buttonStartRequested
+        DispatchQueue.main.async { [weak coordinator] in
+            MainActor.assumeIsolated {
+                coordinator?.applyBeanDriveOutcomeOnMainActor(
+                    outcome,
+                    handleButtonStart: needsStart,
+                    triggeredAt: explicitNow
+                )
+            }
+        }
     }
 
     // Build DispatchSourceHandler from a nonisolated static context so Swift 6 SE-0423 never injects a MainActor runtime trap onto sessionQueue.

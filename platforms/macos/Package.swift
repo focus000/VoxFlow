@@ -88,7 +88,8 @@ let package = Package(
                 .linkedFramework("AudioToolbox"),
                 .linkedFramework("IOKit"),
                 .linkedFramework("ApplicationServices"),
-                .linkedFramework("Carbon")
+                .linkedFramework("Carbon"),
+                .linkedFramework("CoreBluetooth")
             ]
         ),
         .testTarget(

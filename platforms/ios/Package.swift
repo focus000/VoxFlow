@@ -1,6 +1,11 @@
 // swift-tools-version: 6.0
 import PackageDescription
 
+let packageDir = Context.packageDirectory
+let ffiIncludePath = "\(packageDir)/../../include"
+let macUniversalLibPath = "\(packageDir)/../macos/build/universal"
+let cargoReleaseLibPath = "\(packageDir)/../../target/release"
+
 let package = Package(
     name: "VoxFlowIOS",
     platforms: [
@@ -14,24 +19,19 @@ let package = Package(
         .library(name: "VoxFlowLiveActivityWidget", targets: ["VoxFlowLiveActivityWidget"])
     ],
     targets: [
-        .systemLibrary(
-            name: "VoxFlowFFI",
-            path: "../../include"
-        ),
         .target(
             name: "CVoxFlowSharedSHM",
             path: "Sources/VoxFlowSharedIPC",
             sources: ["voxflow_ios_shm.c"],
             publicHeadersPath: "include",
             cSettings: [
-                .define("_POSIX_C_SOURCE", to: "200809L")
+                .define("_POSIX_C_SOURCE", to: "200809L", .when(platforms: [.linux]))
             ]
         ),
         .target(
             name: "VoxFlowSharedIPC",
             dependencies: [
-                "CVoxFlowSharedSHM",
-                "VoxFlowFFI"
+                "CVoxFlowSharedSHM"
             ],
             path: "Sources/VoxFlowSharedIPC",
             exclude: [
@@ -39,7 +39,16 @@ let package = Package(
                 "include"
             ],
             swiftSettings: [
-                .swiftLanguageMode(.v6)
+                .swiftLanguageMode(.v6),
+                .unsafeFlags(["-I\(ffiIncludePath)"])
+            ],
+            linkerSettings: [
+                .unsafeFlags([
+                    "-L\(macUniversalLibPath)",
+                    "-L\(cargoReleaseLibPath)",
+                    "-lvoxflow_ffi"
+                ]),
+                .linkedLibrary("c++")
             ]
         ),
         .target(
@@ -49,19 +58,29 @@ let package = Package(
             ],
             path: "Sources/VoxFlowKeyboardExtension",
             swiftSettings: [
-                .swiftLanguageMode(.v6)
+                .swiftLanguageMode(.v6),
+                .unsafeFlags(["-I\(ffiIncludePath)"])
             ]
         ),
         .target(
             name: "VoxFlowApp",
             dependencies: [
-                "VoxFlowSharedIPC",
-                "VoxFlowFFI"
+                "VoxFlowSharedIPC"
             ],
             path: "Sources/VoxFlowApp",
             swiftSettings: [
                 .swiftLanguageMode(.v6),
-                .define("VOXFLOW_LIBRARY_BUILD")
+                .define("VOXFLOW_LIBRARY_BUILD"),
+                .unsafeFlags(["-I\(ffiIncludePath)"])
+            ],
+            linkerSettings: [
+                .linkedFramework("CoreBluetooth"),
+                .unsafeFlags([
+                    "-L\(macUniversalLibPath)",
+                    "-L\(cargoReleaseLibPath)",
+                    "-lvoxflow_ffi"
+                ]),
+                .linkedLibrary("c++")
             ]
         ),
         .target(
@@ -72,7 +91,8 @@ let package = Package(
             path: "Sources/VoxFlowLiveActivityWidget",
             swiftSettings: [
                 .swiftLanguageMode(.v6),
-                .define("VOXFLOW_LIBRARY_BUILD")
+                .define("VOXFLOW_LIBRARY_BUILD"),
+                .unsafeFlags(["-I\(ffiIncludePath)"])
             ]
         ),
         .testTarget(
@@ -85,7 +105,8 @@ let package = Package(
             ],
             path: "Tests/VoxFlowIOSTests",
             swiftSettings: [
-                .swiftLanguageMode(.v6)
+                .swiftLanguageMode(.v6),
+                .unsafeFlags(["-I\(ffiIncludePath)"])
             ]
         )
     ]

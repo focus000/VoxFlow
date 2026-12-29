@@ -309,6 +309,28 @@ public final class VoxCoreSession: @unchecked Sendable {
         }
     }
 
+    /// Advances `D3200` timers, synchronizes capture intent, and pumps `16 kHz` conditioned Bean PCM into this session under a deadlock-free lock order (`VoxCoreSession` -> `VoxBeanSession`).
+    public func driveBean(
+        _ bean: VoxBeanSession,
+        hostWantsCapture: Bool,
+        at now: MonotonicMillis = .now()
+    ) throws -> BeanDriveSnapshot {
+        try withLockedHandle { sessionHandle in
+            try bean.withLockedRawHandle { beanHandle in
+                var rawOutcome = VfBeanDriveOutcome()
+                let rc = vf_bean_drive_session(
+                    beanHandle,
+                    sessionHandle,
+                    hostWantsCapture,
+                    now.rawValue,
+                    &rawOutcome
+                )
+                try Self.checkStatus(rc)
+                return BeanDriveSnapshot(cOutcome: rawOutcome)
+            }
+        }
+    }
+
     private func withLockedHandle<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
         lock.lock()
         defer { lock.unlock() }
@@ -319,6 +341,14 @@ public final class VoxCoreSession: @unchecked Sendable {
             )
         }
         return try body(handle)
+    }
+
+    static func checkFFIStatus(_ status: Int32) throws {
+        try checkStatus(status)
+    }
+
+    static func makeFFIError(status: Int32) -> VoxCoreFFIError {
+        readLastFFIError(status: status)
     }
 
     private static func checkStatus(_ status: Int32) throws {

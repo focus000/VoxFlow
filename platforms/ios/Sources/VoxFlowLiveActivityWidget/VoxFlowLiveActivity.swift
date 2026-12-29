@@ -1,7 +1,7 @@
 import Foundation
 import VoxFlowSharedIPC
 
-#if canImport(ActivityKit) && canImport(WidgetKit) && canImport(SwiftUI)
+#if canImport(ActivityKit) && canImport(WidgetKit) && canImport(SwiftUI) && os(iOS)
 @preconcurrency import ActivityKit
 import AppIntents
 import SwiftUI

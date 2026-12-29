@@ -95,6 +95,7 @@ targets:
       - sdk: IOKit.framework
       - sdk: ApplicationServices.framework
       - sdk: Carbon.framework
+      - sdk: CoreBluetooth.framework
 
   VoxFlowMacTests:
     type: bundle.unit-test

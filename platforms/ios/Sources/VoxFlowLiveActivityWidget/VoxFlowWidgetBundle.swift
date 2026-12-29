@@ -1,4 +1,4 @@
-#if canImport(ActivityKit) && canImport(WidgetKit) && canImport(SwiftUI) && !VOXFLOW_LIBRARY_BUILD
+#if canImport(ActivityKit) && canImport(WidgetKit) && canImport(SwiftUI) && os(iOS) && !VOXFLOW_LIBRARY_BUILD
 import SwiftUI
 import WidgetKit
 

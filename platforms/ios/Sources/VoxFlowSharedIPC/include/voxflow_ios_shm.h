@@ -73,7 +73,8 @@ enum VfIosShmStatusFlags {
     VF_IOS_FLAG_ANE_READY = (1u << 5),
     VF_IOS_FLAG_A16_FP16_GUARD = (1u << 6),
     VF_IOS_FLAG_MIC_DISCONNECTED = (1u << 7),
-    VF_IOS_FLAG_LIVE_ACTIVITY_ON = (1u << 8)
+    VF_IOS_FLAG_LIVE_ACTIVITY_ON = (1u << 8),
+    VF_IOS_FLAG_BEAN_CONNECTED = (1u << 9)
 };
 
 /** UIKit `UIKeyboardType` subset serialized across IPC for `AppContextProfile` detection. */

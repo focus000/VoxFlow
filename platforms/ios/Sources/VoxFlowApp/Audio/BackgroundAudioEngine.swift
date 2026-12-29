@@ -38,6 +38,8 @@ public final class BackgroundAudioEngine: @unchecked Sendable {
 
     private var isSessionRunning = false
     private var isMicMuted = false
+    private let beanRouteLock = NSLock()
+    private var externalBeanCaptureActive = false
 
     public init(ffiBridge: VoxFlowFFISessionBridge, sharedRing: VoxFlowSharedRing) {
         self.ffiBridge = ffiBridge
@@ -61,6 +63,20 @@ public final class BackgroundAudioEngine: @unchecked Sendable {
             try? AVAudioApplication.shared.setInputMuted(muted)
         }
         #endif
+    }
+
+    /// Suppresses built-in `AVAudioEngine` PCM pushes while an Anker Recording Bean (`D3200`) owns audio capture.
+    public func setExternalBeanCaptureActive(_ active: Bool) {
+        beanRouteLock.lock()
+        externalBeanCaptureActive = active
+        beanRouteLock.unlock()
+    }
+
+    /// True when external Anker Bean audio routing is active.
+    public var isExternalBeanCaptureActive: Bool {
+        beanRouteLock.lock()
+        defer { beanRouteLock.unlock() }
+        return externalBeanCaptureActive
     }
 
     /// Arms background `.playAndRecord` session keeping `VoxFlowApp` alive across host apps without interrupting media.
@@ -118,7 +134,7 @@ public final class BackgroundAudioEngine: @unchecked Sendable {
 
     #if canImport(AVFAudio) && os(iOS)
     private func processHardwareBuffer(_ buffer: AVAudioPCMBuffer, targetFormat: AVAudioFormat) {
-        if isMicMuted { return }
+        if isMicMuted || isExternalBeanCaptureActive { return }
         let ratio = targetFormat.sampleRate / max(buffer.format.sampleRate, 8_000.0)
         let outFrameCap = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 16.0)
         guard let converted = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: max(outFrameCap, 256)),
@@ -191,7 +207,6 @@ public final class BackgroundAudioEngine: @unchecked Sendable {
                   let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else {
                 return
             }
-            /* break-ui #12: Rescue and commit captured speech immediately when Bluetooth/wired mic disconnects. */
             if reason == .oldDeviceUnavailable {
                 self.logger.warning("Audio input disconnected mid-session; rescuing captured utterance")
                 self.ffiBridge.handleMicDisconnected(now: VoxFlowSharedRing.monotonicMillis())

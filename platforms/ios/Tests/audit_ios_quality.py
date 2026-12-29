@@ -162,8 +162,10 @@ def audit_plists(errors: list[str]) -> None:
         errors.append("project.yml missing VOXFLOW_APP_GROUP: group.com.voxflow.shared")
 
     app_plist = plistlib.loads((IOS_ROOT / "Config/VoxFlowApp-Info.plist").read_bytes())
-    if app_plist.get("UIBackgroundModes") != ["audio"]:
-        errors.append("VoxFlowApp-Info.plist missing UIBackgroundModes=['audio']")
+    if app_plist.get("UIBackgroundModes") != ["audio", "bluetooth-central"]:
+        errors.append("VoxFlowApp-Info.plist missing UIBackgroundModes=['audio', 'bluetooth-central']")
+    if not bool(app_plist.get("NSBluetoothAlwaysUsageDescription")):
+        errors.append("VoxFlowApp-Info.plist missing NSBluetoothAlwaysUsageDescription")
     if app_plist.get("NSSupportsLiveActivities") is not True:
         errors.append("VoxFlowApp-Info.plist missing NSSupportsLiveActivities=true")
 
@@ -221,10 +223,15 @@ def audit_domain_invariants(errors: list[str]) -> None:
 
 def main() -> int:
     errors: list[str] = []
+    excluded_dirs = {".build", "build", "DerivedData"}
     source_files = sorted(
-        list(IOS_ROOT.rglob("*.swift"))
-        + list(IOS_ROOT.rglob("*.c"))
-        + list(IOS_ROOT.rglob("*.h"))
+        p
+        for p in (
+            list(IOS_ROOT.rglob("*.swift"))
+            + list(IOS_ROOT.rglob("*.c"))
+            + list(IOS_ROOT.rglob("*.h"))
+        )
+        if not any(part in excluded_dirs or part.endswith(".xcodeproj") for part in p.relative_to(IOS_ROOT).parts)
     )
     if not source_files:
         print("FAIL: No iOS source files found", file=sys.stderr)

@@ -83,7 +83,6 @@ public struct VoxFlowMacApp: App {
     }
 }
 
-/// Quiet, minimalist Menu Bar menu (zero model pickers, zero inference URLs, zero API keys, zero WPM dashboards).
 struct VoxMenuBarDropdownView: View {
     let coordinator: VoxFlowCoordinator
     let openWelcomeAction: () -> Void
@@ -169,6 +168,8 @@ struct VoxMenuBarDropdownView: View {
             }
         }
 
+        ankerBeanMenuSection
+
         Button("Voice Test Pad & Permissions…") {
             openWelcomeAction()
         }
@@ -181,6 +182,93 @@ struct VoxMenuBarDropdownView: View {
             NSApplication.shared.terminate(nil)
         }
         .keyboardShortcut("q")
+    }
+
+    @ViewBuilder
+    private var ankerBeanMenuSection: some View {
+        let bean = coordinator.beanStatus
+        switch bean.phase {
+        case .unpaired:
+            Button("Pair Anker Recording Bean…") {
+                coordinator.pairAnkerBeanFromUI()
+            }
+
+        case .awaitingCaseButton:
+            Text("Press Charging Case Button (60s)…")
+                .monospacedDigit()
+            Button("Cancel Pairing") {
+                coordinator.unpairAnkerBeanFromUI()
+            }
+
+        case .scanning, .connecting, .handshaking:
+            if bean.hasPairedDevice {
+                Menu("Anker Bean (Reconnecting…)") {
+                    Text(beanDetailLine(bean))
+                        .monospacedDigit()
+                    Button(bean.hotMicStandby ? "✓ Clamshell Hot-Mic Standby" : "Clamshell Hot-Mic Standby") {
+                        coordinator.toggleAnkerBeanHotMicFromUI()
+                    }
+                    Divider()
+                    Button("Unpair Recording Bean") {
+                        coordinator.unpairAnkerBeanFromUI()
+                    }
+                }
+            } else {
+                Text(bean.statusText.isEmpty ? "Searching for Anker Bean…" : "\(bean.statusText)…")
+                Button("Cancel Pairing") {
+                    coordinator.unpairAnkerBeanFromUI()
+                }
+            }
+
+        case .authLocked:
+            Menu("Anker Bean · Key Required") {
+                Text("Bound to another app. Import key JSON or unbind first.")
+                Button("Import Binding Key JSON from Clipboard") {
+                    coordinator.importAnkerBeanKeyFromClipboard()
+                }
+                Divider()
+                Button("Unpair Recording Bean") {
+                    coordinator.unpairAnkerBeanFromUI()
+                }
+            }
+
+        case .readyIdle, .startingStream, .streamingLive, .drainingTail:
+            Menu {
+                Text(beanDetailLine(bean))
+                    .monospacedDigit()
+                Button(bean.hotMicStandby ? "✓ Clamshell Hot-Mic Standby" : "Clamshell Hot-Mic Standby") {
+                    coordinator.toggleAnkerBeanHotMicFromUI()
+                }
+                Divider()
+                Button("Unpair Recording Bean") {
+                    coordinator.unpairAnkerBeanFromUI()
+                }
+            } label: {
+                Text(beanActiveTitle(bean))
+                    .monospacedDigit()
+            }
+        }
+    }
+
+    private func beanActiveTitle(_ bean: BeanDriveSnapshot) -> String {
+        if let pct = bean.beanBatteryPct {
+            return "Anker Bean · \(pct)%"
+        }
+        return "Anker Bean · Ready"
+    }
+
+    private func beanDetailLine(_ bean: BeanDriveSnapshot) -> String {
+        var parts: [String] = []
+        if !bean.statusText.isEmpty {
+            parts.append(bean.statusText)
+        }
+        if !bean.firmware.isEmpty {
+            parts.append("FW \(bean.firmware)")
+        }
+        if let casePct = bean.caseBatteryPct {
+            parts.append("Case \(casePct)%")
+        }
+        return parts.isEmpty ? "Anker Recording Bean" : parts.joined(separator: " · ")
     }
 }
 
@@ -352,6 +440,8 @@ public struct ZeroConfigWelcomeCardView: View {
                 }
             }
 
+            welcomeAnkerBeanRow(palette: p)
+
             VStack(alignment: .leading, spacing: 6) {
                 Text(coordinator.triggerShortcut.welcomeTryPromptCopy)
                     .font(.system(size: AppleDesignTokens.microFontSizePt, weight: .medium))
@@ -400,5 +490,146 @@ public struct ZeroConfigWelcomeCardView: View {
             permissionsGranted = coordinator.audioEngine.isMicrophoneAuthorized
             sandboxFieldFocused = true
         }
+    }
+
+    @ViewBuilder
+    private func welcomeAnkerBeanRow(palette p: VoxResolvedPalette) -> some View {
+        let bean = coordinator.beanStatus
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(welcomeBeanDotColor(bean: bean, palette: p))
+                    .frame(width: 7, height: 7)
+
+                Text(welcomeBeanHeadline(bean))
+                    .font(.system(size: AppleDesignTokens.microFontSizePt, weight: .semibold))
+                    .tracking(AppleDesignTokens.microTrackingPt)
+                    .monospacedDigit()
+                    .foregroundStyle(p.inkPrimary.swiftUIColor)
+
+                Spacer()
+
+                welcomeBeanControls(bean)
+            }
+
+            if bean.phase != .unpaired {
+                Text(welcomeBeanSubtitle(bean))
+                    .font(.system(size: AppleDesignTokens.microFontSizePt))
+                    .monospacedDigit()
+                    .foregroundStyle(p.inkSecondary.swiftUIColor)
+                    .lineLimit(2)
+            }
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(p.surfaceCard.swiftUIColor)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(p.borderHairline.swiftUIColor, lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private func welcomeBeanControls(_ bean: BeanDriveSnapshot) -> some View {
+        switch bean.phase {
+        case .unpaired:
+            Button("Pair Anker Recording Bean…") {
+                coordinator.pairAnkerBeanFromUI()
+            }
+            .controlSize(.small)
+            .buttonStyle(.bordered)
+
+        case .scanning, .connecting, .handshaking, .awaitingCaseButton:
+            if bean.hasPairedDevice && bean.phase != .awaitingCaseButton {
+                Button("Unpair Recording Bean") {
+                    coordinator.unpairAnkerBeanFromUI()
+                }
+                .controlSize(.small)
+                .buttonStyle(.bordered)
+            } else {
+                Button("Cancel Pairing") {
+                    coordinator.unpairAnkerBeanFromUI()
+                }
+                .controlSize(.small)
+                .buttonStyle(.bordered)
+            }
+
+        case .authLocked:
+            HStack(spacing: 6) {
+                Button("Import Binding Key JSON from Clipboard") {
+                    coordinator.importAnkerBeanKeyFromClipboard()
+                }
+                .controlSize(.small)
+                .buttonStyle(.bordered)
+
+                Button("Unpair") {
+                    coordinator.unpairAnkerBeanFromUI()
+                }
+                .controlSize(.small)
+                .buttonStyle(.bordered)
+            }
+
+        case .readyIdle, .startingStream, .streamingLive, .drainingTail:
+            HStack(spacing: 6) {
+                Button(bean.hotMicStandby ? "Hot-Mic On" : "Clamshell Hot-Mic Standby") {
+                    coordinator.toggleAnkerBeanHotMicFromUI()
+                }
+                .controlSize(.small)
+                .buttonStyle(.bordered)
+
+                Button("Unpair") {
+                    coordinator.unpairAnkerBeanFromUI()
+                }
+                .controlSize(.small)
+                .buttonStyle(.bordered)
+            }
+        }
+    }
+
+    private func welcomeBeanDotColor(bean: BeanDriveSnapshot, palette p: VoxResolvedPalette) -> Color {
+        switch bean.phase {
+        case .streamingLive, .drainingTail:
+            return p.signalRec.swiftUIColor
+        case .readyIdle, .startingStream:
+            return p.signalOk.swiftUIColor
+        case .scanning, .connecting, .handshaking, .awaitingCaseButton, .authLocked:
+            return p.signalLocked.swiftUIColor
+        case .unpaired:
+            return p.inkSecondary.swiftUIColor
+        }
+    }
+
+    private func welcomeBeanHeadline(_ bean: BeanDriveSnapshot) -> String {
+        switch bean.phase {
+        case .unpaired:
+            return "Anker Recording Bean"
+        case .awaitingCaseButton:
+            return "Press Charging Case Button (60s)…"
+        case .scanning, .connecting, .handshaking:
+            return bean.hasPairedDevice ? "Anker Bean (Reconnecting…)" : "Pairing Anker Bean…"
+        case .authLocked:
+            return "Anker Bean · Binding Key Required"
+        case .readyIdle, .startingStream, .streamingLive, .drainingTail:
+            if let pct = bean.beanBatteryPct {
+                return "Anker Bean · \(pct)%"
+            }
+            return "Anker Bean · Ready"
+        }
+    }
+
+    private func welcomeBeanSubtitle(_ bean: BeanDriveSnapshot) -> String {
+        var parts: [String] = []
+        if !bean.statusText.isEmpty {
+            parts.append(bean.statusText)
+        }
+        if !bean.firmware.isEmpty {
+            parts.append("FW \(bean.firmware)")
+        }
+        if let casePct = bean.caseBatteryPct {
+            parts.append("Case \(casePct)%")
+        }
+        return parts.joined(separator: " · ")
     }
 }

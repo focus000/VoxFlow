@@ -36,6 +36,8 @@
     <true/>
     <key>NSAppleEventsUsageDescription</key>
     <string>VoxFlow inspects the active editor context locally to format code, terminal commands, chat, and prose accurately.</string>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>VoxFlow connects directly to your Anker Recording Bean over Bluetooth Low Energy for local voice input with zero cloud uploads.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>

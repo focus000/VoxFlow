@@ -29,6 +29,7 @@ public struct VoxFlowCompanionView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     headerStatusBanner
                     onboardingAndSandboxCard
+                    ankerRecordingBeanCard
                     quickScratchpadCard
                     personalLexiconCard
                 }
@@ -37,7 +38,9 @@ public struct VoxFlowCompanionView: View {
             }
             .background(companionSurfaceColor.ignoresSafeArea())
             .navigationTitle("VoxFlow")
+            #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
+            #endif
         }
         .task {
             await store.armEngineIfNeeded()
@@ -118,7 +121,6 @@ public struct VoxFlowCompanionView: View {
                     .foregroundStyle(secondaryInkColor)
             }
 
-            /* mobile-native §4: >= 16pt input font prevents iOS viewport auto-zoom on focus. */
             TextField(
                 "Try saying: Send it tomorrow at 3, wait no, 4pm",
                 text: Binding(
@@ -147,6 +149,166 @@ public struct VoxFlowCompanionView: View {
         .overlay {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(hairlineColor, lineWidth: 1)
+        }
+    }
+
+    private var ankerRecordingBeanCard: some View {
+        let bean = store.beanStatus
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(beanIndicatorColor(bean))
+                    .frame(width: 8, height: 8)
+
+                Text(beanCardTitle(bean))
+                    .font(.system(size: 16, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(primaryInkColor)
+
+                Spacer(minLength: 8)
+
+                beanPrimaryActionButton(bean)
+            }
+
+            Text(beanSubtitleCopy(bean))
+                .font(.system(size: 13))
+                .monospacedDigit()
+                .foregroundStyle(secondaryInkColor)
+
+            if bean.phase.isConnectedAndReady {
+                HStack(spacing: 10) {
+                    Button {
+                        store.toggleAnkerBeanHotMic()
+                    } label: {
+                        Text(bean.hotMicStandby ? "Hot-Mic Standby On" : "Enable Hot-Mic Standby")
+                            .font(.system(size: 13, weight: .semibold))
+                            .padding(.horizontal, 12)
+                            .frame(height: 32)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(bean.hotMicStandby ? jadeColor.opacity(0.18) : companionSurfaceColor)
+                            )
+                            .overlay {
+                                Capsule(style: .continuous)
+                                    .strokeBorder(bean.hotMicStandby ? jadeColor : hairlineColor, lineWidth: 1)
+                            }
+                            .foregroundStyle(primaryInkColor)
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+                }
+            } else if bean.phase == .authLocked {
+                Button {
+                    store.pasteAnkerBeanBindingKeyFromClipboard()
+                } label: {
+                    Text("Paste Key JSON")
+                        .font(.system(size: 13, weight: .semibold))
+                        .padding(.horizontal, 12)
+                        .frame(height: 32)
+                        .background(Capsule(style: .continuous).fill(primaryInkColor))
+                        .foregroundStyle(cardSurfaceColor)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(16)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(cardSurfaceColor)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(hairlineColor, lineWidth: 1)
+        }
+    }
+
+    @ViewBuilder
+    private func beanPrimaryActionButton(_ bean: IOSBeanStatusSnapshot) -> some View {
+        switch bean.phase {
+        case .unpaired:
+            Button {
+                store.pairAnkerBean()
+            } label: {
+                Text("Pair")
+                    .font(.system(size: 13, weight: .semibold))
+                    .padding(.horizontal, 14)
+                    .frame(height: 32)
+                    .background(Capsule(style: .continuous).fill(primaryInkColor))
+                    .foregroundStyle(cardSurfaceColor)
+            }
+            .buttonStyle(.plain)
+
+        case .scanning, .connecting, .handshaking, .awaitingCaseButton:
+            Button {
+                store.unpairAnkerBean()
+            } label: {
+                Text(bean.hasPairedDevice && bean.phase != .awaitingCaseButton ? "Unpair" : "Cancel")
+                    .font(.system(size: 13, weight: .semibold))
+                    .padding(.horizontal, 12)
+                    .frame(height: 32)
+                    .background(Capsule(style: .continuous).strokeBorder(hairlineColor, lineWidth: 1))
+                    .foregroundStyle(primaryInkColor)
+            }
+            .buttonStyle(.plain)
+
+        case .authLocked, .readyIdle, .startingStream, .streamingLive, .drainingTail:
+            Button {
+                store.unpairAnkerBean()
+            } label: {
+                Text("Unpair")
+                    .font(.system(size: 13, weight: .semibold))
+                    .padding(.horizontal, 12)
+                    .frame(height: 32)
+                    .background(Capsule(style: .continuous).strokeBorder(hairlineColor, lineWidth: 1))
+                    .foregroundStyle(primaryInkColor)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func beanCardTitle(_ bean: IOSBeanStatusSnapshot) -> String {
+        if bean.phase.isConnectedAndReady, let pct = bean.beanBatteryPct {
+            return "Anker Recording Bean · \(pct)%"
+        }
+        return "Anker Recording Bean"
+    }
+
+    private func beanSubtitleCopy(_ bean: IOSBeanStatusSnapshot) -> String {
+        switch bean.phase {
+        case .unpaired:
+            return "Press the physical button on your Soundcore Work to dictate into any iOS app in the background."
+        case .awaitingCaseButton:
+            return "Press the charging case button within 60 seconds to confirm pairing."
+        case .authLocked:
+            return "This Recording Bean is bound to another app. Unbind it or paste your key JSON."
+        case .scanning, .connecting, .handshaking:
+            return bean.statusText.isEmpty ? "Connecting over Bluetooth Low Energy." : bean.statusText
+        case .readyIdle, .startingStream, .streamingLive, .drainingTail:
+            var parts: [String] = []
+            if !bean.statusText.isEmpty {
+                parts.append(bean.statusText)
+            }
+            if !bean.firmware.isEmpty {
+                parts.append("FW \(bean.firmware)")
+            }
+            if let casePct = bean.caseBatteryPct {
+                parts.append("Case \(casePct)%")
+            }
+            return parts.isEmpty ? "Connected over Bluetooth Low Energy." : parts.joined(separator: " · ")
+        }
+    }
+
+    private func beanIndicatorColor(_ bean: IOSBeanStatusSnapshot) -> Color {
+        switch bean.phase {
+        case .streamingLive, .drainingTail:
+            return vermilionColor
+        case .readyIdle, .startingStream:
+            return jadeColor
+        case .scanning, .connecting, .handshaking, .awaitingCaseButton, .authLocked:
+            return amberColor
+        case .unpaired:
+            return secondaryInkColor
         }
     }
 
@@ -385,7 +547,6 @@ public struct VoxFlowCompanionView: View {
     }
 }
 
-/// Momentum swipe-to-delete row (`velocity > 0.11 pt/ms` + exponential decay `d = 0.998` projection per `apple-design` §5, §6).
 private struct MomentumSwipeLexiconRow: View {
     let item: UserLexiconItem
     let isDark: Bool

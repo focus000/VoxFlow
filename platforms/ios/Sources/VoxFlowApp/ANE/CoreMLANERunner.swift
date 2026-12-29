@@ -222,7 +222,6 @@ public struct PromptLookupSpeculativeDrafter: Sendable {
 }
 
 #if canImport(CoreVideo) && canImport(CoreML)
-/// Ping-pong `IOSurface`-backed `CVPixelBuffer` pool providing zero-copy ANE DMA `MLMultiArray` buffers.
 final class ANEPingPongSurfacePool: @unchecked Sendable {
     private var slotA: CVPixelBuffer?
     private var slotB: CVPixelBuffer?
@@ -308,9 +307,12 @@ public final class CoreMLANERunner: @unchecked Sendable {
     private var polishSurface128: ANEPingPongSurfacePool?
     #endif
 
-    /// Requests iOS on-device Speech Recognition authorization if undetermined.
+    /// Requests iOS on-device Speech Recognition authorization if undetermined and Info.plist carries usage description.
     public static func requestSpeechRecognitionPermission() async -> Bool {
         #if canImport(AVFoundation) && canImport(Speech)
+        guard Bundle.main.object(forInfoDictionaryKey: "NSSpeechRecognitionUsageDescription") != nil else {
+            return false
+        }
         switch SFSpeechRecognizer.authorizationStatus() {
         case .authorized:
             return true
@@ -473,6 +475,9 @@ public final class CoreMLANERunner: @unchecked Sendable {
     private func pushToOnDeviceSpeechFrameworkLocked(samples: UnsafeBufferPointer<Float>) -> String {
         guard !samples.isEmpty else { return latestStreamingText }
         if activeSpeechSession == nil {
+            guard Bundle.main.object(forInfoDictionaryKey: "NSSpeechRecognitionUsageDescription") != nil else {
+                return latestStreamingText
+            }
             let authStatus = SFSpeechRecognizer.authorizationStatus()
             if authStatus == .notDetermined {
                 SFSpeechRecognizer.requestAuthorization { _ in }
@@ -691,6 +696,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
 
 /// Safe Swift 6.3 wrapper owning a `VfSessionHandle` (`include/voxflow.h`) wired to `CoreMLANERunner` and `VoxFlowSharedRing`.
 public final class VoxFlowFFISessionBridge: @unchecked Sendable {
+    private let lock = NSRecursiveLock()
     private var handle: OpaquePointer?
     private let runner: CoreMLANERunner
     private let logger = Logger(subsystem: "com.voxflow.ios.app", category: "FFIBridge")
@@ -732,24 +738,36 @@ public final class VoxFlowFFISessionBridge: @unchecked Sendable {
     }
 
     deinit {
-        if let handle {
-            vf_session_destroy(handle)
+        lock.lock()
+        let raw = handle
+        handle = nil
+        lock.unlock()
+        if let raw {
+            vf_session_destroy(raw)
         }
     }
 
     public var currentStateTag: UInt32 {
-        vf_session_state_tag(handle)
+        lock.lock()
+        defer { lock.unlock() }
+        return vf_session_state_tag(handle)
     }
 
     public var currentSessionId: IpcSessionId {
-        IpcSessionId(rawValue: vf_session_current_id(handle))
+        lock.lock()
+        defer { lock.unlock() }
+        return IpcSessionId(rawValue: vf_session_current_id(handle))
     }
 
     public var isMicActive: Bool {
-        vf_session_is_mic_active(handle)
+        lock.lock()
+        defer { lock.unlock() }
+        return vf_session_is_mic_active(handle)
     }
 
     public func applyIpcFieldContext(_ context: SharedFieldContext) {
+        lock.lock()
+        defer { lock.unlock() }
         guard let handle else { return }
         runner.updateContextState(profile: context.profile, isSecure: context.isSecureTextEntry)
         let nowMs = context.timestamp.rawValue
@@ -791,6 +809,8 @@ public final class VoxFlowFFISessionBridge: @unchecked Sendable {
     }
 
     public func feedPreRollPCM(_ samples: [Float], sampleRateHz: UInt32 = VF_IOS_PCM_SAMPLE_RATE_HZ) {
+        lock.lock()
+        defer { lock.unlock() }
         guard let handle, !samples.isEmpty else { return }
         samples.withUnsafeBufferPointer { buf in
             _ = vf_session_feed_preroll_pcm(handle, buf.baseAddress, buf.count, sampleRateHz)
@@ -798,6 +818,8 @@ public final class VoxFlowFFISessionBridge: @unchecked Sendable {
     }
 
     public func pushLiveAudio(_ samples: [Float], sampleRateHz: UInt32 = VF_IOS_PCM_SAMPLE_RATE_HZ, now: Millis) {
+        lock.lock()
+        defer { lock.unlock() }
         guard let handle, !samples.isEmpty else { return }
         samples.withUnsafeBufferPointer { buf in
             _ = vf_session_push_audio(handle, buf.baseAddress, buf.count, sampleRateHz, now.rawValue)
@@ -805,6 +827,8 @@ public final class VoxFlowFFISessionBridge: @unchecked Sendable {
     }
 
     public func handleMicDisconnected(now: Millis) {
+        lock.lock()
+        defer { lock.unlock() }
         guard let handle else { return }
         _ = vf_session_mic_disconnected(handle, now.rawValue)
         runner.sharedRing.publishTranscript(
@@ -829,12 +853,63 @@ public final class VoxFlowFFISessionBridge: @unchecked Sendable {
     }
 
     public func tickTimer(now: Millis) {
+        lock.lock()
+        defer { lock.unlock() }
         guard let handle else { return }
         _ = vf_session_tick_timer(handle, now.rawValue)
     }
 
+    func driveBeanLocked<T>(_ body: (OpaquePointer) -> T) -> T? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let handle else { return nil }
+        return body(handle)
+    }
+
+    func driveBean(
+        _ beanHandle: OpaquePointer,
+        hostWantsCapture: Bool,
+        now: Millis
+    ) -> VfBeanDriveOutcome {
+        driveBeanLocked { sessionHandle in
+            var outcome = VfBeanDriveOutcome()
+            _ = vf_bean_drive_session(
+                beanHandle,
+                sessionHandle,
+                hostWantsCapture,
+                now.rawValue,
+                &outcome
+            )
+            return outcome
+        } ?? VfBeanDriveOutcome()
+    }
+
+    func latchBeanButtonToggleCapture(context: SharedFieldContext, now: Millis) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let handle else { return }
+        let state = SharedSessionPhase(ffiTag: vf_session_state_tag(handle))
+        guard state == .idle || state == .committedWatch || state == .notice else { return }
+        runner.updateContextState(profile: context.profile, isSecure: context.isSecureTextEntry)
+        withFFIContextSnapshot(from: context) { snapPtr in
+            _ = vf_session_trigger_down(handle, now.rawValue, snapPtr)
+        }
+        _ = vf_session_trigger_up(handle, now.rawValue + 10)
+    }
+
+    func commitBeanButtonUtterance(now: Millis) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let handle else { return }
+        if SharedSessionPhase(ffiTag: vf_session_state_tag(handle)) == .capturing {
+            _ = vf_session_enter_pressed(handle, now.rawValue)
+        }
+    }
+
     @discardableResult
     public func syncHotwordsJSON(_ json: String) -> Int32 {
+        lock.lock()
+        defer { lock.unlock() }
         guard let handle else { return VF_ERR_INVALID_VALUE.rawValue }
         let utf8 = Array(json.utf8)
         return utf8.withUnsafeBufferPointer { buf -> Int32 in

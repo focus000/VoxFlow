@@ -1,12 +1,65 @@
 import AppKit
 @preconcurrency import Carbon.HIToolbox
+import CommonCrypto
 @preconcurrency import CoreML
 import CoreMLANEBridge
+import CryptoKit
 import Foundation
 import RustCoreBridge
 import Testing
 import os
 @testable import VoxFlowMac
+
+private func resolveVoxFlowRepoModelsDirectory(requiredRelativeFile: String) -> URL {
+    if let envDir = ProcessInfo.processInfo.environment["VOXFLOW_MODELS_DIR"],
+       !envDir.isEmpty
+    {
+        return URL(fileURLWithPath: envDir, isDirectory: true)
+    }
+    var dir = URL(fileURLWithPath: #filePath, isDirectory: false).deletingLastPathComponent()
+    for _ in 0..<8 {
+        let candidate = dir.appendingPathComponent("models", isDirectory: true)
+        if FileManager.default.fileExists(
+            atPath: candidate.appendingPathComponent(requiredRelativeFile).path
+        ) {
+            return candidate
+        }
+        let dotGit = dir.appendingPathComponent(".git", isDirectory: false)
+        if let gitPointer = try? String(contentsOf: dotGit, encoding: .utf8),
+           let prefixRange = gitPointer.range(of: "gitdir:")
+        {
+            let rawGitDir = gitPointer[prefixRange.upperBound...]
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedGitURL = URL(fileURLWithPath: rawGitDir, relativeTo: dir).standardizedFileURL
+            let mainRepoRoot = resolvedGitURL
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+            let mainModels = mainRepoRoot.appendingPathComponent("models", isDirectory: true)
+            if FileManager.default.fileExists(
+                atPath: mainModels.appendingPathComponent(requiredRelativeFile).path
+            ) {
+                return mainModels
+            }
+        }
+        let parent = dir.deletingLastPathComponent()
+        if parent.path == dir.path {
+            break
+        }
+        dir = parent
+    }
+    if let userSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+        let installed = userSupport
+            .appendingPathComponent("VoxFlow", isDirectory: true)
+            .appendingPathComponent("models", isDirectory: true)
+        if FileManager.default.fileExists(
+            atPath: installed.appendingPathComponent(requiredRelativeFile).path
+        ) {
+            return installed
+        }
+    }
+    return dir.appendingPathComponent("models", isDirectory: true)
+}
 
 @Suite("CoreML ANE 7-Rule Bridge Tests")
 struct CoreMLANEBridgeTests {
@@ -738,26 +791,7 @@ struct MacTriggerShortcutTests {
 @Suite("macOS Zero-Config Multilingual (Mandarin Chinese + English) Local ASR Proof")
 struct MacMultilingualASRTests {
     private static func resolveModelsRoot() -> URL {
-        if let envDir = ProcessInfo.processInfo.environment["VOXFLOW_MODELS_DIR"],
-           !envDir.isEmpty
-        {
-            return URL(fileURLWithPath: envDir, isDirectory: true)
-        }
-        var dir = URL(fileURLWithPath: #filePath, isDirectory: false).deletingLastPathComponent()
-        for _ in 0..<8 {
-            let candidate = dir.appendingPathComponent("models", isDirectory: true)
-            if FileManager.default.fileExists(
-                atPath: candidate.appendingPathComponent("sense-voice-int8/model.ncnn.bin").path
-            ) {
-                return candidate
-            }
-            let parent = dir.deletingLastPathComponent()
-            if parent.path == dir.path {
-                break
-            }
-            dir = parent
-        }
-        return dir.appendingPathComponent("models", isDirectory: true)
+        resolveVoxFlowRepoModelsDirectory(requiredRelativeFile: "sense-voice-int8/model.ncnn.bin")
     }
 
     private static func loadMono16BitPCM16kHzWAV(_ url: URL) throws -> [Float] {
@@ -940,26 +974,7 @@ struct MacMultilingualASRTests {
 @Suite("CoreML ANE SenseVoiceSmall INT8 Pipeline, Stride/NaN Guard & Real WAV Proof")
 struct MacCoreMLANESenseVoiceTests {
     private static func resolveTestModelsRoot() -> URL {
-        if let envDir = ProcessInfo.processInfo.environment["VOXFLOW_MODELS_DIR"],
-           !envDir.isEmpty
-        {
-            return URL(fileURLWithPath: envDir, isDirectory: true)
-        }
-        var dir = URL(fileURLWithPath: #filePath, isDirectory: false).deletingLastPathComponent()
-        for _ in 0..<8 {
-            let candidate = dir.appendingPathComponent("models", isDirectory: true)
-            if FileManager.default.fileExists(
-                atPath: candidate.appendingPathComponent("sense-voice-int8/test_wavs/zh.wav").path
-            ) {
-                return candidate
-            }
-            let parent = dir.deletingLastPathComponent()
-            if parent.path == dir.path {
-                break
-            }
-            dir = parent
-        }
-        return dir.appendingPathComponent("models", isDirectory: true)
+        resolveVoxFlowRepoModelsDirectory(requiredRelativeFile: "sense-voice-int8/test_wavs/zh.wav")
     }
 
     private static func resolveCoreMLBundleRoot() -> URL? {
@@ -1577,24 +1592,7 @@ private final class UntrustedClipboardFallbackProbe: VoxClientCallbackSink, @unc
 @Suite("v0.1.7 Live Regression Suite: Stateful 256ms Silero VAD, Hands-Free VadSilencePause, Carbon Hold-to-Talk & TCC Clipboard Honesty")
 struct MacV017LiveRegressionTests {
     private static func resolveModelsRoot() -> URL {
-        if let envDir = ProcessInfo.processInfo.environment["VOXFLOW_MODELS_DIR"], !envDir.isEmpty {
-            return URL(fileURLWithPath: envDir, isDirectory: true)
-        }
-        var dir = URL(fileURLWithPath: #filePath, isDirectory: false).deletingLastPathComponent()
-        for _ in 0..<8 {
-            let candidate = dir.appendingPathComponent("models", isDirectory: true)
-            if FileManager.default.fileExists(
-                atPath: candidate.appendingPathComponent("sense-voice-int8/test_wavs/zh.wav").path
-            ) {
-                return candidate
-            }
-            let parent = dir.deletingLastPathComponent()
-            if parent.path == dir.path {
-                break
-            }
-            dir = parent
-        }
-        return dir.appendingPathComponent("models", isDirectory: true)
+        resolveVoxFlowRepoModelsDirectory(requiredRelativeFile: "sense-voice-int8/test_wavs/zh.wav")
     }
 
     private static func resolveCoreMLRoot() -> URL? {
@@ -2231,5 +2229,381 @@ struct MacV017LiveRegressionTests {
         #expect(mdLow.contains("local"))
         #expect(mdLow.contains("ncnn"))
         #endif
+    }
+}
+
+@Suite("macOS Anker Recording Bean (D3200) Path 1 One-Click Pairing, Clamshell Routing & Physical Button Dictation Tests")
+struct MacAnkerBeanIntegrationTests {
+    private static let real0488InfoIdleHex =
+        "09FF00000101014B00"
+        + "01090130342E383833323030303037663164336539663466"
+        + "00F1A3030070A30300312E322E3207212121212121320001"
+        + "00000030332E303601000000000000000021"
+
+    private static let real0488FileList92BHex =
+        "09FF0000011B0E5C00"
+        + "0600"
+        + "9690746775997467A4A72200"
+        + "0AA0776731A07767A4970000"
+        + "174C7A67674C7A6754FB0000"
+        + "A14C7A67CC4C7A676C9D0000"
+        + "344D7A67354D7A67A4060000"
+        + "544D7A67DF4F7A67D8EB0900"
+        + "0000000000000000"
+        + "20"
+
+    private static let real0488OpusFrameHex =
+        "bc8969551dfbfc0e91c70d123c75e36ca7ca01d7a25152ea21b963e663f3fa4e"
+        + "abcb21a6b16c4592bad85620995e55437f8f6b2bc6c1cdd60b77e85c5eae846d"
+        + "e3585a664fa86144290ed9ee9978ff6c4c637b108ee6b5e017f94a01715731d1"
+        + "f291ee86d07cec90bf115d8b009cc79214592bc61f864df06fe99d66e23427d4"
+        + "cd6ff47197e78b0586a3c876fd475eac5cf33959121bedba0696b055f77f81cf"
+
+    private static func decodeHex(_ hex: String) -> Data {
+        let bytes = Array(hex.utf8).filter { !Character(UnicodeScalar($0)).isWhitespace }
+        var out = Data(capacity: bytes.count / 2)
+        var i = 0
+        while i + 1 < bytes.count {
+            let pair = String(decoding: [bytes[i], bytes[i + 1]], as: UTF8.self)
+            out.append(UInt8(pair, radix: 16) ?? 0)
+            i += 2
+        }
+        return out
+    }
+
+    private static func buildRxFrame(status: UInt8, cmdType: UInt8, cmdId: UInt8, payload: Data) -> Data {
+        let total = UInt16(10 + payload.count)
+        var raw = Data(capacity: Int(total))
+        raw.append(contentsOf: [0x09, 0xFF, 0x00, 0x00])
+        raw.append(status)
+        raw.append(cmdType)
+        raw.append(cmdId)
+        raw.append(UInt8(total & 0xFF))
+        raw.append(UInt8((total >> 8) & 0xFF))
+        raw.append(payload)
+        var checksum: UInt8 = 0
+        for b in raw {
+            checksum &+= b
+        }
+        raw.append(checksum)
+        return raw
+    }
+
+    private static func computeDeviceEcdhReply(hostPubKey65: Data) throws -> (payload: Data, sessionKey: Data) {
+        let devKey = P256.KeyAgreement.PrivateKey()
+        let hostPub = try P256.KeyAgreement.PublicKey(x963Representation: hostPubKey65)
+        let shared = try devKey.sharedSecretFromKeyAgreement(with: hostPub)
+        let rawShared = shared.withUnsafeBytes { Data($0) }
+        let saltInfo = Data([0x01, 0x02, 0x03])
+        let derived = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: rawShared),
+            salt: saltInfo,
+            info: saltInfo,
+            outputByteCount: 32
+        )
+        let sessionKey = derived.withUnsafeBytes { Data($0) }
+        var payload = Data(capacity: 97)
+        payload.append(devKey.publicKey.x963Representation)
+        payload.append(rawShared)
+        return (payload, sessionKey)
+    }
+
+    private static func aes256Ctr(key: Data, iv: Data, input: Data) -> Data {
+        var cryptor: CCCryptorRef?
+        let rc = key.withUnsafeBytes { keyPtr in
+            iv.withUnsafeBytes { ivPtr in
+                CCCryptorCreateWithMode(
+                    CCOperation(kCCEncrypt),
+                    CCMode(kCCModeCTR),
+                    CCAlgorithm(kCCAlgorithmAES),
+                    CCPadding(ccNoPadding),
+                    ivPtr.baseAddress,
+                    keyPtr.baseAddress,
+                    key.count,
+                    nil,
+                    0,
+                    0,
+                    CCModeOptions(kCCModeOptionCTR_BE),
+                    &cryptor
+                )
+            }
+        }
+        guard rc == kCCSuccess, let cryptor else { return Data() }
+        defer { CCCryptorRelease(cryptor) }
+        var out = Data(count: input.count)
+        var moved = 0
+        _ = out.withUnsafeMutableBytes { outPtr in
+            input.withUnsafeBytes { inPtr in
+                CCCryptorUpdate(
+                    cryptor,
+                    inPtr.baseAddress,
+                    input.count,
+                    outPtr.baseAddress,
+                    input.count,
+                    &moved
+                )
+            }
+        }
+        return out.prefix(moved)
+    }
+
+    private static func buildEncryptedFileHead(
+        fileId: UInt32,
+        sessionKey: Data,
+        fileKey: Data,
+        fileNonce: Data
+    ) -> Data {
+        let sessionNonce = Data(repeating: 0x42, count: 16)
+        var plain = Data("soundcored3200".utf8)
+        plain.append(fileKey)
+        let wrapped = aes256Ctr(key: sessionKey, iv: sessionNonce, input: plain)
+
+        var payload = Data(capacity: 87)
+        var idLE = fileId.littleEndian
+        withUnsafeBytes(of: &idLE) { payload.append(contentsOf: $0) }
+        var openSizeLE = UInt32.max.littleEndian
+        withUnsafeBytes(of: &openSizeLE) { payload.append(contentsOf: $0) }
+        payload.append(fileNonce)
+        payload.append(wrapped)
+        payload.append(sessionNonce)
+        payload.append(0x00)
+        return buildRxFrame(status: 0x01, cmdType: 0x1A, cmdId: 0x07, payload: payload)
+    }
+
+    private static func buildEncryptedAudioSlice(
+        sequence: UInt32,
+        flags: UInt8,
+        fileKey: Data,
+        fileNonce: Data,
+        opus160: Data
+    ) -> Data {
+        var iv = Data(fileNonce.prefix(12))
+        var ctrBE = (sequence * 10).bigEndian
+        withUnsafeBytes(of: &ctrBE) { iv.append(contentsOf: $0) }
+        let ciphertext = aes256Ctr(key: fileKey, iv: iv, input: opus160)
+
+        var unit = Data(capacity: 166)
+        var seqLE = sequence.littleEndian
+        withUnsafeBytes(of: &seqLE) { unit.append(contentsOf: $0) }
+        unit.append(flags)
+        unit.append(ciphertext)
+        unit.append(0x00)
+        return buildRxFrame(status: 0x01, cmdType: 0x1A, cmdId: 0x08, payload: unit)
+    }
+
+    private static func popNextWrite(from bean: VoxBeanSession) throws -> Data? {
+        while let cmd = try bean.pollTransportCommand() {
+            if case let .writeGatt(bytes) = cmd {
+                return bytes
+            }
+        }
+        return nil
+    }
+
+    @Test("Lazy CoreBluetooth TCC rule, 0ms built-in mic fallback while unpaired, clamshell Bean routing with mic closed, physical Bean button dictation + 380ms tail drain + 1A/10 auto-delete, and RPA UUID rotation")
+    @MainActor
+    func endToEndCoordinatorAnkerBeanPairingClamshellAndPhysicalButtonDictation() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vf_mac_bean_test_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let suiteName = "com.voxflow.tests.bean.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer {
+            try? FileManager.default.removeItem(at: tempDir)
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+
+        let override = SpeechTranscriberOverride(
+            onPushPCM: { samples in "bean pcm \(samples.count)" },
+            onFinalizeUtterance: { "um send it tomorrow at 3 wait no 4 pm" }
+        )
+        let runner = CoreMLANERunner(speechOverride: override)
+        let coord = VoxFlowCoordinator(
+            aneRunner: runner,
+            enableHardwareAudioCapture: false,
+            enableHardwareBluetooth: false,
+            customLexiconURL: tempDir.appendingPathComponent("lexicon.json"),
+            customBeanStorageDirectory: tempDir,
+            userDefaults: defaults,
+            environment: ["VOXFLOW_DISABLE_AUTO_MODEL_FETCH": "1"]
+        )
+        coord.axInjector.simulateSelfPIDFrontmost = true
+        _ = coord.openWelcomeWindow()
+        defer { coord.closeWelcomeWindow() }
+
+        let beanSession = try #require(coord.beanSession)
+        let beanClient = try #require(coord.beanBluetoothClient)
+        #expect(!beanClient.isCentralManagerInitialized)
+        #expect(!beanSession.hasPersistedBeanPairing)
+        #expect(coord.beanStatus.phase == .unpaired)
+
+        beanClient.activateIfPersistedPairingExists()
+        #expect(!beanClient.isCentralManagerInitialized)
+
+        let base = MonotonicMillis.now().rawValue + 1_000
+
+        coord.globalTrigger.handlePhysicalTriggerEdge(pressed: true, at: MonotonicMillis(base + 500))
+        await coord.drainPendingEvents()
+        #expect(coord.hudSnapshot.state == .capturing)
+        #expect(coord.audioEngine.isCapturing)
+        _ = coord.handleEscapeKey(at: MonotonicMillis(base + 600))
+        await coord.drainPendingEvents()
+        #expect(!coord.audioEngine.isCapturing)
+
+        try beanSession.pairOneClick(at: MonotonicMillis(base + 1_000))
+        #expect(try beanSession.pollTransportCommand() == .startScan)
+
+        let mfr = Data([0x00, 0x7F, 0x1D, 0x3E, 0x9F, 0x4F, 0x11, 0x00])
+        let uuid1 = "AF8C19E3-87CF-0C9B-BC19-D6E8DF3E79C3"
+        try beanSession.onDiscovered(
+            peripheralId: uuid1,
+            localName: "soundcore Work",
+            rssi: -33,
+            serviceMatched: true,
+            manufacturerData: mfr,
+            at: MonotonicMillis(base + 1_100)
+        )
+        coord.pumpAnkerBeanForTesting(at: MonotonicMillis(base + 1_450))
+        await coord.drainPendingEvents()
+        #expect(coord.beanStatus.phase == .connecting)
+        #expect(try beanSession.pollTransportCommand() == .stopScan)
+        #expect(
+            try beanSession.pollTransportCommand()
+                == .connect(
+                    targetMac: [0x00, 0x7F, 0x1D, 0x3E, 0x9F, 0x4F],
+                    peripheralHint: uuid1
+                )
+        )
+
+        try beanSession.onConnected(
+            peripheralId: uuid1,
+            maxWriteLen: 20,
+            at: MonotonicMillis(base + 1_500)
+        )
+        #expect(try Self.popNextWrite(from: beanSession) == nil)
+        try beanSession.onMtuUpdated(maxWriteLen: 509, at: MonotonicMillis(base + 1_540))
+        let infoTx = try #require(try Self.popNextWrite(from: beanSession))
+        #expect(infoTx[5] == 0x01 && infoTx[6] == 0x01)
+
+        try beanSession.onGattNotify(
+            Self.decodeHex(Self.real0488InfoIdleHex),
+            at: MonotonicMillis(base + 1_600)
+        )
+        let ecdhTx = try #require(try Self.popNextWrite(from: beanSession))
+        #expect(ecdhTx[5] == 0x2E && ecdhTx[6] == 0x01)
+        let ecdh = try Self.computeDeviceEcdhReply(hostPubKey65: Data(ecdhTx[9..<74]))
+        try beanSession.onGattNotify(
+            Self.buildRxFrame(status: 0x01, cmdType: 0x2E, cmdId: 0x01, payload: ecdh.payload),
+            at: MonotonicMillis(base + 1_640)
+        )
+        let listProbeTx = try #require(try Self.popNextWrite(from: beanSession))
+        #expect(listProbeTx[5] == 0x1B && listProbeTx[6] == 0x0E)
+        try beanSession.onGattNotify(
+            Self.decodeHex(Self.real0488FileList92BHex),
+            at: MonotonicMillis(base + 1_680)
+        )
+        coord.pumpAnkerBeanForTesting(at: MonotonicMillis(base + 1_700))
+        await coord.drainPendingEvents()
+
+        #expect(coord.beanStatus.phase == .readyIdle)
+        #expect(coord.beanStatus.beanBatteryPct == 100)
+        #expect(coord.beanStatus.caseBatteryPct == 80)
+        #expect(coord.beanStatus.firmware == "04.88")
+        #expect(coord.beanStatus.pairedMac == "00:7F:1D:3E:9F:4F")
+        #expect(beanSession.hasPersistedBeanPairing)
+
+        coord.welcomeSandboxText = ""
+        let fileId: UInt32 = 1_736_099_900
+        var idLE = fileId.littleEndian
+        let startEventPayload = withUnsafeBytes(of: &idLE) { Data($0) }
+        try beanSession.onGattNotify(
+            Self.buildRxFrame(status: 0x01, cmdType: 0x1A, cmdId: 0x06, payload: startEventPayload),
+            at: MonotonicMillis(base + 2_000)
+        )
+        let transferTx = try #require(try Self.popNextWrite(from: beanSession))
+        #expect(transferTx[5] == 0x1A && transferTx[6] == 0x07)
+
+        coord.pumpAnkerBeanForTesting(at: MonotonicMillis(base + 2_005))
+        await coord.drainPendingEvents()
+        #expect(coord.hudSnapshot.state == .capturing)
+        #expect(coord.hudSnapshot.triggerMode == .toggleToTalk)
+        #expect(!coord.audioEngine.isCapturing)
+
+        let fileKey = Data(repeating: 0x5A, count: 32)
+        let fileNonce = Data(repeating: 0x19, count: 16)
+        try beanSession.onGattNotify(
+            Self.buildEncryptedFileHead(
+                fileId: fileId,
+                sessionKey: ecdh.sessionKey,
+                fileKey: fileKey,
+                fileNonce: fileNonce
+            ),
+            at: MonotonicMillis(base + 2_030)
+        )
+        let opus160 = Self.decodeHex(Self.real0488OpusFrameHex)
+        for seq: UInt32 in 0..<4 {
+            try beanSession.onGattNotify(
+                Self.buildEncryptedAudioSlice(
+                    sequence: seq,
+                    flags: 0,
+                    fileKey: fileKey,
+                    fileNonce: fileNonce,
+                    opus160: opus160
+                ),
+                at: MonotonicMillis(base + 2_050 + UInt64(seq) * 20)
+            )
+        }
+        coord.pumpAnkerBeanForTesting(at: MonotonicMillis(base + 2_150))
+        await coord.drainPendingEvents()
+        #expect(coord.beanStatus.phase == .streamingLive)
+        #expect(coord.beanStatus.beanCapturingAudio)
+        #expect(!coord.audioEngine.isCapturing)
+
+        try beanSession.onGattNotify(
+            Self.buildRxFrame(status: 0x01, cmdType: 0x18, cmdId: 0x82, payload: Data([0x00])),
+            at: MonotonicMillis(base + 3_000)
+        )
+        coord.pumpAnkerBeanForTesting(at: MonotonicMillis(base + 3_200))
+        await coord.drainPendingEvents()
+        #expect(coord.beanStatus.phase == .drainingTail)
+        #expect(coord.welcomeSandboxText.isEmpty)
+
+        coord.pumpAnkerBeanForTesting(at: MonotonicMillis(base + 3_390))
+        await coord.drainPendingEvents()
+        #expect(coord.beanStatus.phase == .readyIdle)
+        #expect(coord.sessionStateTag == .committedWatch)
+        #expect(coord.welcomeSandboxText == "Send it tomorrow at 4:00 PM.")
+
+        coord.pumpAnkerBeanForTesting(at: MonotonicMillis(base + 4_650))
+        await coord.drainPendingEvents()
+        let deleteTx = try #require(try Self.popNextWrite(from: beanSession))
+        #expect(deleteTx[5] == 0x1A && deleteTx[6] == 0x10)
+
+        try beanSession.onDisconnected(at: MonotonicMillis(base + 5_000))
+        coord.pumpAnkerBeanForTesting(at: MonotonicMillis(base + 5_600))
+        await coord.drainPendingEvents()
+        #expect(try beanSession.pollTransportCommand() == .startScan)
+        let rotatedUUID = "11223344-5566-7788-99AA-BBCCDDEEFF00"
+        try beanSession.onDiscovered(
+            peripheralId: rotatedUUID,
+            localName: nil,
+            rssi: -39,
+            serviceMatched: false,
+            manufacturerData: mfr,
+            at: MonotonicMillis(base + 5_700)
+        )
+        #expect(try beanSession.pollTransportCommand() == .stopScan)
+        #expect(
+            try beanSession.pollTransportCommand()
+                == .connect(
+                    targetMac: [0x00, 0x7F, 0x1D, 0x3E, 0x9F, 0x4F],
+                    peripheralHint: rotatedUUID
+                )
+        )
+
+        coord.unpairAnkerBeanFromUI(at: MonotonicMillis(base + 6_000))
+        await coord.drainPendingEvents()
+        #expect(coord.beanStatus.phase == .unpaired)
+        #expect(!beanSession.hasPersistedBeanPairing)
     }
 }

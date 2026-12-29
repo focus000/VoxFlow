@@ -1,4 +1,8 @@
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE 1
+#else
 #define _POSIX_C_SOURCE 200809L
+#endif
 
 #include "include/voxflow_ios_shm.h"
 
@@ -235,7 +239,6 @@ void vf_ios_shm_post_notification(const VfIosShmRegion *region, const char *chan
         region->notify_hook(region->notify_user_data, channel_name);
     }
 #if defined(__APPLE__)
-    /* Darwin Notify Center delivers coalesced kernel notifications across App Group processes in < 0.2 ms. */
     CFStringRef cf_name = CFStringCreateWithCString(kCFAllocatorDefault, channel_name, kCFStringEncodingUTF8);
     if (cf_name != NULL) {
         CFNotificationCenterPostNotification(
@@ -764,7 +767,6 @@ int32_t vf_ios_shm_push_lexicon_edit(
     if (region == NULL || region->layout == NULL) {
         return -1;
     }
-    /* Password/secure text inputs bypass lexicon learning completely (break-ui #11). */
     if (is_secure_field || original_utf8 == NULL || corrected_utf8 == NULL || original_len == 0u || corrected_len == 0u) {
         return 0;
     }
