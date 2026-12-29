@@ -1,4 +1,6 @@
+@preconcurrency import AVFoundation
 import AppKit
+import AudioToolbox
 @preconcurrency import Carbon.HIToolbox
 @preconcurrency import CoreML
 import CoreMLANEBridge
@@ -2035,5 +2037,399 @@ struct MacV017LiveRegressionTests {
 
         #expect(injector.commitViaGuardedPasteboard(probe.fallbackTexts[0], synthesizeCommandV: false))
         #expect(pasteboard.string(forType: .string) == "Send it tomorrow at 4:00 PM.")
+    }
+}
+
+@Suite("v0.1.8 Root-Cause Regression Suite: Menu Commit/Cancel, Synchronous TCC Clipboard Rescue, Window Close Focus Guard, BlackHole 2ch 48kHz Resampler & CLI Doctor")
+struct MacV018EndToEndRegressionTests {
+    private static func writeMono16kHzInt16WAV(samples: [Float], to url: URL) throws {
+        let pcmCount = samples.count
+        let dataBytes = pcmCount * 2
+        let totalChunkSize = 36 + dataBytes
+        var bytes = Data()
+        bytes.reserveCapacity(44 + dataBytes)
+
+        func appendASCII(_ s: String) {
+            bytes.append(contentsOf: s.utf8)
+        }
+        func appendU16LE(_ v: UInt16) {
+            bytes.append(UInt8(v & 0xFF))
+            bytes.append(UInt8((v >> 8) & 0xFF))
+        }
+        func appendU32LE(_ v: UInt32) {
+            bytes.append(UInt8(v & 0xFF))
+            bytes.append(UInt8((v >> 8) & 0xFF))
+            bytes.append(UInt8((v >> 16) & 0xFF))
+            bytes.append(UInt8((v >> 24) & 0xFF))
+        }
+
+        appendASCII("RIFF")
+        appendU32LE(UInt32(totalChunkSize))
+        appendASCII("WAVE")
+        appendASCII("fmt ")
+        appendU32LE(16)
+        appendU16LE(1)
+        appendU16LE(1)
+        appendU32LE(16_000)
+        appendU32LE(32_000)
+        appendU16LE(2)
+        appendU16LE(16)
+        appendASCII("data")
+        appendU32LE(UInt32(dataBytes))
+
+        for s in samples {
+            let clamped = min(1.0, max(-1.0, s))
+            let i16 = Int16((clamped * 32_767.0).rounded())
+            appendU16LE(UInt16(bitPattern: i16))
+        }
+        try bytes.write(to: url, options: .atomic)
+    }
+
+    @Test("Root Cause 1 & 5: finishDictationFromMenu() and --stop/--toggle seal and commit speech instead of discarding, while cancelDictationFromMenu() and --cancel discard cleanly")
+    @MainActor
+    func menuBarFinishCommitsWhileCancelDiscardsAndCLICommandsRoute() async throws {
+        let tempLexiconURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voxflow_v018_menu_\(UUID().uuidString).json")
+        defer {
+            try? FileManager.default.removeItem(at: tempLexiconURL)
+        }
+
+        let override = SpeechTranscriberOverride(
+            onPushPCM: { _ in "开放时间早上九点" },
+            onFinalizeUtterance: { "开放时间早上九点至下午五点" }
+        )
+        let runner = CoreMLANERunner(speechOverride: override)
+        let coord = VoxFlowCoordinator(
+            aneRunner: runner,
+            enableHardwareAudioCapture: false,
+            customLexiconURL: tempLexiconURL
+        )
+        coord.axInjector.simulateSelfPIDFrontmost = true
+        _ = coord.openWelcomeWindow()
+        coord.welcomeSandboxText = ""
+
+        let speechPCM: [Float] = (0..<1_600).map { 0.30 * sinf(Float($0) * 0.19) }
+
+        #expect(coord.handleCLICommand("start"))
+        await coord.drainPendingEvents()
+        #expect(coord.hudSnapshot.state == .capturing)
+        #expect(coord.hudSnapshot.triggerMode == .handsFreeLocked)
+
+        coord.audioEngine.onPCMFrames?(speechPCM, 16_000)
+        await coord.drainPendingEvents()
+
+        coord.finishDictationFromMenu()
+        await coord.drainPendingEvents()
+        #expect(coord.sessionStateTag == .committedWatch)
+        #expect(!coord.audioEngine.isCapturing)
+        #expect(coord.welcomeSandboxText.contains("开放时间早上九点至下午五点"))
+        let committedFirst = coord.welcomeSandboxText
+
+        coord.toggleHandsFreeFromMenu()
+        await coord.drainPendingEvents()
+        #expect(coord.hudSnapshot.state == .capturing)
+        coord.audioEngine.onPCMFrames?(speechPCM, 16_000)
+        await coord.drainPendingEvents()
+
+        coord.cancelDictationFromMenu()
+        await coord.drainPendingEvents()
+        #expect(coord.sessionStateTag == .idle)
+        #expect(coord.welcomeSandboxText == committedFirst)
+
+        #expect(coord.handleCLICommand("toggle"))
+        await coord.drainPendingEvents()
+        #expect(coord.hudSnapshot.state == .capturing)
+        coord.audioEngine.onPCMFrames?(speechPCM, 16_000)
+        await coord.drainPendingEvents()
+
+        #expect(coord.handleCLICommand("toggle"))
+        await coord.drainPendingEvents()
+        #expect(coord.sessionStateTag == .committedWatch)
+        #expect(coord.welcomeSandboxText.count > committedFirst.count)
+
+        coord.closeWelcomeWindow()
+    }
+
+    @Test("Root Cause 2 & 3: Synchronous MainActorCallbackBridge.onCommitText with untrusted Accessibility and closed Welcome window copies transcript to NSPasteboard.general and shows Notice HUD")
+    @MainActor
+    func coordinatorSynchronousUntrustedCommitCopiesToPasteboardAndNeverHijacksClosedWelcome() async throws {
+        let pasteboard = NSPasteboard.general
+        let savedPasteboard = pasteboard.string(forType: .string)
+        let tempLexiconURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voxflow_v018_tcc_\(UUID().uuidString).json")
+        defer {
+            try? FileManager.default.removeItem(at: tempLexiconURL)
+            pasteboard.clearContents()
+            if let savedPasteboard {
+                _ = pasteboard.setString(savedPasteboard, forType: .string)
+            }
+        }
+
+        let override = SpeechTranscriberOverride(
+            onPushPCM: { _ in "开放时间早上九点" },
+            onFinalizeUtterance: { "开放时间早上九点至下午五点" }
+        )
+        let runner = CoreMLANERunner(speechOverride: override)
+        let coord = VoxFlowCoordinator(
+            aneRunner: runner,
+            enableHardwareAudioCapture: false,
+            customLexiconURL: tempLexiconURL
+        )
+
+        let win = coord.openWelcomeWindowForShortcutRecording()
+        #expect(coord.showWelcomeCard)
+        #expect(coord.isRecordingShortcut)
+        win.close()
+        #expect(!coord.showWelcomeCard)
+        #expect(!coord.isRecordingShortcut)
+
+        coord.axInjector.simulateSelfPIDFrontmost = false
+        coord.axInjector.simulateAccessibilityUntrusted = true
+        #expect(!coord.isWelcomeSandboxActive)
+
+        pasteboard.clearContents()
+        _ = pasteboard.setString("PRIOR_CLIPBOARD_SENTINEL", forType: .string)
+
+        #expect(coord.handleCLICommand("start"))
+        await coord.drainPendingEvents()
+        let speechPCM: [Float] = (0..<1_600).map { 0.32 * sinf(Float($0) * 0.17) }
+        coord.audioEngine.onPCMFrames?(speechPCM, 16_000)
+        await coord.drainPendingEvents()
+
+        #expect(coord.handleCLICommand("stop"))
+        await coord.drainPendingEvents()
+
+        #expect(coord.welcomeSandboxText.isEmpty)
+        #expect(coord.sessionStateTag == .notice)
+        #expect(coord.hudSnapshot.state == .notice)
+        #expect(coord.hudSnapshot.visible)
+        let rescuedClipboard = pasteboard.string(forType: .string) ?? ""
+        #expect(rescuedClipboard.contains("开放时间早上九点至下午五点"))
+    }
+
+    @Test("Root Cause 3: Welcome window field editor NSTextView stays synchronized with welcomeSandboxText and external focus disables isWelcomeSandboxActive")
+    @MainActor
+    func welcomeWindowFieldEditorSyncAndFocusGuard() async throws {
+        let tempLexiconURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voxflow_v018_sandbox_\(UUID().uuidString).json")
+        defer {
+            try? FileManager.default.removeItem(at: tempLexiconURL)
+        }
+
+        let override = SpeechTranscriberOverride(
+            onPushPCM: { _ in "send it at 4 pm" },
+            onFinalizeUtterance: { "send it at 4 pm" }
+        )
+        let coord = VoxFlowCoordinator(
+            aneRunner: CoreMLANERunner(speechOverride: override),
+            enableHardwareAudioCapture: false,
+            customLexiconURL: tempLexiconURL
+        )
+
+        let win = coord.openWelcomeWindow()
+        coord.axInjector.simulateSelfPIDFrontmost = false
+        #expect(!coord.isWelcomeSandboxActive)
+
+        coord.axInjector.simulateSelfPIDFrontmost = true
+        #expect(coord.isWelcomeSandboxActive)
+
+        let fieldEditor = NSTextView(frame: NSRect(x: 0, y: 0, width: 320, height: 40))
+        fieldEditor.isEditable = true
+        fieldEditor.string = ""
+        win.contentView?.addSubview(fieldEditor)
+        _ = win.makeFirstResponder(fieldEditor)
+
+        #expect(coord.handleCLICommand("start"))
+        await coord.drainPendingEvents()
+        let speechPCM: [Float] = (0..<1_600).map { 0.28 * sinf(Float($0) * 0.20) }
+        coord.audioEngine.onPCMFrames?(speechPCM, 16_000)
+        await coord.drainPendingEvents()
+        #expect(coord.handleCLICommand("stop"))
+        await coord.drainPendingEvents()
+
+        #expect(!coord.welcomeSandboxText.isEmpty)
+        if win.firstResponder === fieldEditor {
+            #expect(fieldEditor.string == coord.welcomeSandboxText)
+        }
+        coord.closeWelcomeWindow()
+    }
+
+    @Test("Root Cause 4: PCM16kHzMonoResampler converts 48,000 Hz 2-channel discrete-layout (BlackHole 2ch) and interleaved stereo Float32/Int16 buffers to exact 16,000 Hz mono with anti-aliasing")
+    func blackHole2ChDiscrete48kHzAndInterleavedStereoResamplerExact16kHzMono() throws {
+        let discreteFormat = try #require(
+            AudioCaptureEngine.make48kHzDiscrete2ChFormat(commonFormat: .pcmFormatFloat32, interleaved: false)
+        )
+        #expect(discreteFormat.sampleRate == 48_000.0)
+        #expect(discreteFormat.channelCount == 2)
+
+        let frameCount48k: AVAudioFrameCount = 960
+        let discreteBuf = try #require(
+            AVAudioPCMBuffer(pcmFormat: discreteFormat, frameCapacity: frameCount48k)
+        )
+        discreteBuf.frameLength = frameCount48k
+        let chData = try #require(discreteBuf.floatChannelData)
+        for n in 0..<Int(frameCount48k) {
+            let phase = 2.0 * Double.pi * 1_000.0 * Double(n) / 48_000.0
+            let s = Float(sin(phase))
+            chData[0][n] = 0.60 * s
+            chData[1][n] = 0.20 * s
+        }
+
+        let mono16k = PCM16kHzMonoResampler.convertBuffer(discreteBuf)
+        #expect(mono16k.count == 320)
+        var maxToneErr: Float = 0.0
+        for m in 16..<304 {
+            let expected = 0.40 * Float(sin(2.0 * Double.pi * 1_000.0 * Double(m) / 16_000.0))
+            let err = abs(mono16k[m] - expected)
+            if err > maxToneErr {
+                maxToneErr = err
+            }
+        }
+        #expect(maxToneErr < 0.03)
+
+        var streamingResampler = PCM16kHzMonoResampler()
+        var streamedCount = 0
+        for chunkIdx in 0..<3 {
+            let chunkBuf = try #require(
+                AVAudioPCMBuffer(pcmFormat: discreteFormat, frameCapacity: 512)
+            )
+            chunkBuf.frameLength = 512
+            let ptrs = try #require(chunkBuf.floatChannelData)
+            for i in 0..<512 {
+                let globalSample = chunkIdx * 512 + i
+                let s = Float(sin(2.0 * Double.pi * 440.0 * Double(globalSample) / 48_000.0))
+                ptrs[0][i] = 0.5 * s
+                ptrs[1][i] = 0.5 * s
+            }
+            streamedCount += streamingResampler.process(chunkBuf).count
+        }
+        #expect(streamedCount == 512)
+
+        let aliasBuf = try #require(
+            AVAudioPCMBuffer(pcmFormat: discreteFormat, frameCapacity: frameCount48k)
+        )
+        aliasBuf.frameLength = frameCount48k
+        let aliasCh = try #require(aliasBuf.floatChannelData)
+        for n in 0..<Int(frameCount48k) {
+            let ultrasonic = 0.50 * Float(sin(2.0 * Double.pi * 14_000.0 * Double(n) / 48_000.0))
+            aliasCh[0][n] = ultrasonic
+            aliasCh[1][n] = ultrasonic
+        }
+        let filtered16k = PCM16kHzMonoResampler.convertBuffer(aliasBuf)
+        #expect(filtered16k.count == 320)
+        let interiorSlice = filtered16k[24..<296]
+        let sumSq = interiorSlice.reduce(Float(0.0)) { $0 + $1 * $1 }
+        let aliasRMS = sqrtf(sumSq / Float(interiorSlice.count))
+        #expect(aliasRMS < 0.08)
+
+        let interleavedF32Format = try #require(
+            AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000.0, channels: 2, interleaved: true)
+        )
+        let interleavedF32Buf = try #require(
+            AVAudioPCMBuffer(pcmFormat: interleavedF32Format, frameCapacity: frameCount48k)
+        )
+        interleavedF32Buf.frameLength = frameCount48k
+        let f32ABL = UnsafeMutableAudioBufferListPointer(interleavedF32Buf.mutableAudioBufferList)
+        let f32Ptr = try #require(f32ABL[0].mData).assumingMemoryBound(to: Float.self)
+        for n in 0..<Int(frameCount48k) {
+            f32Ptr[n * 2] = 0.50
+            f32Ptr[n * 2 + 1] = -0.10
+        }
+        let interleavedF32Out = PCM16kHzMonoResampler.convertBuffer(interleavedF32Buf)
+        #expect(interleavedF32Out.count == 320)
+        for val in interleavedF32Out {
+            #expect(abs(val - 0.20) < 1e-4)
+        }
+
+        let interleavedI16Format = try #require(
+            AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000.0, channels: 2, interleaved: true)
+        )
+        let interleavedI16Buf = try #require(
+            AVAudioPCMBuffer(pcmFormat: interleavedI16Format, frameCapacity: frameCount48k)
+        )
+        interleavedI16Buf.frameLength = frameCount48k
+        let i16ABL = UnsafeMutableAudioBufferListPointer(interleavedI16Buf.mutableAudioBufferList)
+        let i16Ptr = try #require(i16ABL[0].mData).assumingMemoryBound(to: Int16.self)
+        for n in 0..<Int(frameCount48k) {
+            i16Ptr[n * 2] = 16_384
+            i16Ptr[n * 2 + 1] = 16_384
+        }
+        let interleavedI16Out = PCM16kHzMonoResampler.convertBuffer(interleavedI16Buf)
+        #expect(interleavedI16Out.count == 320)
+        for val in interleavedI16Out {
+            #expect(abs(val - 0.50) < 1e-3)
+        }
+    }
+
+    @Test("Root Cause 4 & 5: VOXFLOW_CI_AUDIO_WAV_PATH streams 48 kHz 2ch discrete buffers through RealtimeTapContext + HPF and VoxFlowCLI --doctor reports all 10 diagnostic fields")
+    @MainActor
+    func ciAudioWAVLoopbackPipelineAndCLIDoctorReport() async throws {
+        let wavURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voxflow_v018_ci_\(UUID().uuidString).wav")
+        let tempLexiconURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voxflow_v018_cilex_\(UUID().uuidString).json")
+        defer {
+            try? FileManager.default.removeItem(at: wavURL)
+            try? FileManager.default.removeItem(at: tempLexiconURL)
+        }
+
+        let tone16k: [Float] = (0..<3_200).map { idx in
+            0.35 * Float(sin(2.0 * Double.pi * 440.0 * Double(idx) / 16_000.0))
+        }
+        try Self.writeMono16kHzInt16WAV(samples: tone16k, to: wavURL)
+
+        let receivedSamplesBox = OSAllocatedUnfairLock(initialState: 0)
+        let override = SpeechTranscriberOverride(
+            onPushPCM: { chunk in
+                receivedSamplesBox.withLock { $0 += chunk.count }
+                return "开放时间早上九点"
+            },
+            onFinalizeUtterance: {
+                "开放时间早上九点至下午五点"
+            }
+        )
+        let coord = VoxFlowCoordinator(
+            aneRunner: CoreMLANERunner(speechOverride: override),
+            enableHardwareAudioCapture: false,
+            customLexiconURL: tempLexiconURL,
+            environment: [
+                AudioCaptureEngine.ciAudioWAVEnvKey: wavURL.path,
+                MacTriggerShortcut.envOverrideKey: "f5"
+            ]
+        )
+        coord.axInjector.simulateSelfPIDFrontmost = true
+        _ = coord.openWelcomeWindow()
+        coord.welcomeSandboxText = ""
+
+        #expect(coord.handleCLICommand("start"))
+        await coord.drainPendingEvents()
+        #expect(coord.audioEngine.isCapturing)
+
+        try await Task.sleep(for: .milliseconds(110))
+        #expect(coord.handleCLICommand("stop"))
+        await coord.drainPendingEvents()
+
+        #expect(!coord.audioEngine.isCapturing)
+        #expect(receivedSamplesBox.withLock { $0 } >= 960)
+        #expect(coord.welcomeSandboxText.contains("开放时间早上九点至下午五点"))
+        coord.closeWelcomeWindow()
+
+        let doctor = VoxFlowCLI.buildDoctorReport(
+            environment: [MacTriggerShortcut.envOverrideKey: "f5"]
+        )
+        for key in [
+            "version:",
+            "bundle_path:",
+            "running_pids:",
+            "stale_user_bundles:",
+            "speech_engine_backend:",
+            "coreml_models_ready:",
+            "ncnn_models_ready:",
+            "mic_permission:",
+            "accessibility_trusted:",
+            "trigger_shortcut: F5"
+        ] {
+            #expect(doctor.contains(key), "Expected --doctor report to contain '\(key)' in:\n\(doctor)")
+        }
     }
 }

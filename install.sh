@@ -51,7 +51,7 @@ Installs the latest VoxFlow GitHub release for this machine.
   Linux x86_64 without apt    voxflow-<tag>-linux-x86_64.tar.gz into ~/.local
 
 Environment:
-  VOXFLOW_VERSION         install this tag instead of the latest release (v0.1.7 or 0.1.7)
+  VOXFLOW_VERSION         install this tag instead of the latest release (v0.1.8 or 0.1.8)
   VOXFLOW_INSTALL_METHOD  Linux only: deb or tarball (default: deb when dpkg and apt-get exist)
 EOF
 }
@@ -70,7 +70,7 @@ resolve_tag() {
             v*) tag="${VOXFLOW_VERSION}" ;;
             *) tag="v${VOXFLOW_VERSION}" ;;
         esac
-        valid_tag "${tag}" || die "VOXFLOW_VERSION=${VOXFLOW_VERSION} is not a release tag like v0.1.7"
+        valid_tag "${tag}" || die "VOXFLOW_VERSION=${VOXFLOW_VERSION} is not a release tag like v0.1.8"
         printf '%s\n' "${tag}"
         return 0
     fi
@@ -225,20 +225,132 @@ install_macos_models() {
     fi
 }
 
+register_gnome_shortcut() {
+    case "${XDG_CURRENT_DESKTOP:-}" in
+        *GNOME* | *gnome*) ;;
+        *) return 0 ;;
+    esac
+    command -v gsettings >/dev/null 2>&1 || return 0
+    command -v python3 >/dev/null 2>&1 || return 0
+    VOXFLOW_GNOME_CMD="$1" python3 - <<'PY' >/dev/null 2>&1 || true
+import ast
+import os
+import subprocess
+import sys
+
+SCHEMA = "org.gnome.settings-daemon.plugins.media-keys"
+CUSTOM_SCHEMA = "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding"
+VF_PATH = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/voxflow/"
+CMD = os.environ["VOXFLOW_GNOME_CMD"]
+
+def gget(schema, key):
+    res = subprocess.run(["gsettings", "get", schema, key], capture_output=True, text=True)
+    if res.returncode != 0:
+        return None
+    return res.stdout.strip()
+
+def gset(schema, key, val):
+    subprocess.run(
+        ["gsettings", "set", schema, key, val],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+raw_list = gget(SCHEMA, "custom-keybindings")
+if raw_list is None:
+    sys.exit(0)
+
+if raw_list.startswith("@as "):
+    paths = []
+else:
+    try:
+        parsed = ast.literal_eval(raw_list)
+        paths = [str(p) for p in parsed if isinstance(p, str)]
+    except Exception:
+        sys.exit(0)
+
+f5_taken_elsewhere = False
+for check_schema in ("org.gnome.desktop.wm.keybindings", SCHEMA):
+    all_res = subprocess.run(["gsettings", "list-recursively", check_schema], capture_output=True, text=True)
+    if all_res.returncode == 0:
+        for line in all_res.stdout.splitlines():
+            if "'F5'" in line or '"F5"' in line:
+                f5_taken_elsewhere = True
+                break
+
+for p in paths:
+    if p == VF_PATH:
+        continue
+    b = gget(f"{CUSTOM_SCHEMA}:{p}", "binding") or ""
+    if b.strip(" '\"").upper() == "F5":
+        f5_taken_elsewhere = True
+        break
+
+if VF_PATH not in paths:
+    paths.append(VF_PATH)
+    gset(SCHEMA, "custom-keybindings", repr(paths))
+
+vf_spec = f"{CUSTOM_SCHEMA}:{VF_PATH}"
+gset(vf_spec, "name", "VoxFlow Voice Input")
+gset(vf_spec, "command", CMD)
+existing_binding = (gget(vf_spec, "binding") or "").strip(" '\"")
+if not existing_binding and not f5_taken_elsewhere:
+    gset(vf_spec, "binding", "F5")
+PY
+}
+
 enable_user_service() {
-    command -v systemctl >/dev/null 2>&1 || return 0
-    systemctl --user show-environment >/dev/null 2>&1 || return 0
-    systemctl --user daemon-reload >/dev/null 2>&1 || true
-    systemctl --user enable voxflow.service >/dev/null 2>&1 || true
-    systemctl --user restart voxflow.service >/dev/null 2>&1 || true
+    if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+        dbus-update-activation-environment --systemd \
+            DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP \
+            DBUS_SESSION_BUS_ADDRESS PULSE_SERVER PIPEWIRE_RUNTIME_DIR >/dev/null 2>&1 \
+            || systemctl --user import-environment \
+                DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP \
+                DBUS_SESSION_BUS_ADDRESS PULSE_SERVER PIPEWIRE_RUNTIME_DIR >/dev/null 2>&1 \
+            || true
+        systemctl --user daemon-reload >/dev/null 2>&1 || true
+        systemctl --user enable voxflow.service >/dev/null 2>&1 || true
+        systemctl --user restart voxflow.service >/dev/null 2>&1 || true
+    fi
+
+    sock_path="${VOXFLOW_SOCKET:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/voxflow.sock}"
+    if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+        wait_step=0
+        while [ "${wait_step}" -lt 8 ]; do
+            [ -S "${sock_path}" ] && break
+            sleep 0.25 2>/dev/null || sleep 1
+            wait_step=$((wait_step + 1))
+        done
+        if [ ! -S "${sock_path}" ] && [ -x /usr/bin/voxflow-linux-daemon ]; then
+            nohup /usr/bin/voxflow-linux-daemon --daemon </dev/null >/dev/null 2>&1 &
+        fi
+    fi
+}
+
+remove_stale_macos_user_bundles() {
+    lsreg="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+    for legacy_bundle in \
+        "${HOME}/Library/Input Methods/VoxFlow.app" \
+        "${HOME}/Applications/VoxFlow.app"; do
+        if [ -d "${legacy_bundle}" ]; then
+            say "removing legacy user bundle ${legacy_bundle}"
+            if [ -x "${lsreg}" ]; then
+                "${lsreg}" -u "${legacy_bundle}" >/dev/null 2>&1 || true
+            fi
+            rm -rf "${legacy_bundle}" 2>/dev/null || as_root rm -rf "${legacy_bundle}" 2>/dev/null || true
+        fi
+    done
 }
 
 install_macos() {
     pkg="VoxFlow-${TAG}-macos-universal.pkg"
     fetch_release_asset "${pkg}"
     install_macos_models
+    remove_stale_macos_user_bundles
     say "running installer(8), sudo may ask for your password"
     as_root /usr/sbin/installer -pkg "${WORK}/${pkg}" -target /
+    remove_stale_macos_user_bundles
     say "VoxFlow ${TAG} installed in /Applications/VoxFlow.app and /Library/Input Methods/VoxFlow.app"
 }
 
@@ -255,7 +367,9 @@ install_linux_deb() {
     fi
     install_models
     enable_user_service
+    register_gnome_shortcut "/usr/bin/voxflow-linux-daemon --toggle"
     say "VoxFlow ${TAG} installed in /usr/bin/voxflow-linux-daemon"
+    say "Hold F5 to speak, run 'voxflow toggle' for hands-free, or 'voxflow doctor' to verify"
 }
 
 install_linux_tarball() {
@@ -270,6 +384,7 @@ install_linux_tarball() {
         *":${HOME}/.local/bin:"*) ;;
         *) say "add ${HOME}/.local/bin to PATH to run voxflow-linux-daemon" ;;
     esac
+    say "Hold F5 to speak, run 'voxflow toggle' for hands-free, or 'voxflow doctor' to verify"
 }
 
 install_linux() {

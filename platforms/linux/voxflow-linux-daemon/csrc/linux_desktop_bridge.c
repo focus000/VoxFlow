@@ -2,6 +2,7 @@
 
 #include <ctype.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,7 @@
 #include <gtk/gtk.h>
 #include <pango/pangocairo.h>
 
+#include <X11/XKBlib.h>
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/keysym.h>
@@ -544,6 +546,9 @@ static void on_window_realize(GtkWidget *widget, gpointer user_data) {
     }
 }
 
+static atomic_uint g_sni_toggle_requests = 0;
+static atomic_uint g_sni_cancel_requests = 0;
+
 static void sni_handle_method_call(
     GDBusConnection *connection,
     const gchar *sender,
@@ -558,9 +563,14 @@ static void sni_handle_method_call(
     (void)sender;
     (void)object_path;
     (void)interface_name;
-    (void)method_name;
     (void)parameters;
     (void)user_data;
+
+    if (g_strcmp0(method_name, "Activate") == 0) {
+        atomic_fetch_add_explicit(&g_sni_toggle_requests, 1u, memory_order_relaxed);
+    } else if (g_strcmp0(method_name, "SecondaryActivate") == 0) {
+        atomic_fetch_add_explicit(&g_sni_cancel_requests, 1u, memory_order_relaxed);
+    }
     g_dbus_method_invocation_return_value(invocation, NULL);
 }
 
@@ -982,6 +992,14 @@ void vf_linux_desktop_pump_events(void) {
     }
 }
 
+uint32_t vf_linux_desktop_take_tray_toggle_requests(void) {
+    return (uint32_t)atomic_exchange_explicit(&g_sni_toggle_requests, 0u, memory_order_relaxed);
+}
+
+uint32_t vf_linux_desktop_take_tray_cancel_requests(void) {
+    return (uint32_t)atomic_exchange_explicit(&g_sni_cancel_requests, 0u, memory_order_relaxed);
+}
+
 void vf_linux_desktop_shutdown(void) {
     if (!g_desktop.initialized) {
         return;
@@ -1007,8 +1025,922 @@ void vf_linux_desktop_shutdown(void) {
         g_dbus_node_info_unref(g_desktop.sni_node_info);
         g_desktop.sni_node_info = NULL;
     }
+    atomic_store_explicit(&g_sni_toggle_requests, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_sni_cancel_requests, 0u, memory_order_relaxed);
     vf_linux_desktop_pump_events();
     memset(&g_desktop, 0, sizeof(g_desktop));
+}
+
+typedef struct VfX11HotkeyState {
+    Display *dpy;
+    KeyCode trigger_keycodes[2];
+    unsigned int trigger_keycode_count;
+    unsigned int trigger_base_mod;
+    KeyCode escape_keycode;
+    bool trigger_held;
+    bool escape_grabbed;
+    VfLinuxHotkeyStatus status;
+} VfX11HotkeyState;
+
+static VfX11HotkeyState g_x11 = {0};
+static int g_x11_scoped_err = 0;
+
+static int on_scoped_x11_error(Display *dpy, XErrorEvent *err) {
+    (void)dpy;
+    if (err && g_x11_scoped_err == 0) {
+        g_x11_scoped_err = (int)err->error_code;
+    }
+    return 0;
+}
+
+static void normalize_shortcut_token(const char *raw, char *out, size_t cap) {
+    if (cap == 0) {
+        return;
+    }
+    out[0] = '\0';
+    if (!raw) {
+        return;
+    }
+    while (*raw != '\0' && isspace((unsigned char)*raw)) {
+        ++raw;
+    }
+    size_t w = 0;
+    for (size_t i = 0; raw[i] != '\0' && w + 1 < cap; ++i) {
+        unsigned char c = (unsigned char)raw[i];
+        if (isspace(c)) {
+            continue;
+        }
+        if (c == '+' || c == '-') {
+            out[w++] = '_';
+        } else {
+            out[w++] = (char)tolower(c);
+        }
+    }
+    out[w] = '\0';
+}
+
+static bool resolve_x11_shortcut_spec(
+    Display *dpy,
+    const char *raw_spec,
+    char *out_canonical,
+    size_t canonical_cap,
+    KeyCode out_keycodes[2],
+    unsigned int *out_kc_count,
+    unsigned int *out_base_mod,
+    bool *out_disabled
+) {
+    out_keycodes[0] = 0;
+    out_keycodes[1] = 0;
+    *out_kc_count = 0;
+    *out_base_mod = 0;
+    *out_disabled = false;
+
+    char norm[64];
+    normalize_shortcut_token(raw_spec, norm, sizeof(norm));
+    if (norm[0] == '\0' || strcmp(norm, "default") == 0 || strcmp(norm, "auto") == 0) {
+        snprintf(norm, sizeof(norm), "%s", "f5");
+    }
+
+    if (strcmp(norm, "none") == 0 || strcmp(norm, "disabled") == 0 || strcmp(norm, "off") == 0) {
+        snprintf(out_canonical, canonical_cap, "%s", "none");
+        *out_disabled = true;
+        return true;
+    }
+
+    if (norm[0] == 'f' && isdigit((unsigned char)norm[1])) {
+        char *endp = NULL;
+        long fn_num = strtol(norm + 1, &endp, 10);
+        if (endp && *endp == '\0' && fn_num >= 1 && fn_num <= 20) {
+            KeySym sym = XK_F1 + (KeySym)(fn_num - 1);
+            KeyCode kc = XKeysymToKeycode(dpy, sym);
+            if (kc != 0) {
+                out_keycodes[0] = kc;
+                *out_kc_count = 1;
+                snprintf(out_canonical, canonical_cap, "f%ld", fn_num);
+                return true;
+            }
+            return false;
+        }
+    }
+
+    if (strcmp(norm, "right_alt") == 0 || strcmp(norm, "ralt") == 0 || strcmp(norm, "alt_r") == 0) {
+        /* Physical Right Alt maps to XK_Alt_R on US XKB and XK_ISO_Level3_Shift on international XKB layouts. */
+        KeyCode kc1 = XKeysymToKeycode(dpy, XK_Alt_R);
+        KeyCode kc2 = XKeysymToKeycode(dpy, XK_ISO_Level3_Shift);
+        unsigned int n = 0;
+        if (kc1 != 0) {
+            out_keycodes[n++] = kc1;
+        }
+        if (kc2 != 0 && kc2 != kc1) {
+            out_keycodes[n++] = kc2;
+        }
+        if (n > 0) {
+            *out_kc_count = n;
+            snprintf(out_canonical, canonical_cap, "%s", "right_alt");
+            return true;
+        }
+        return false;
+    }
+
+    if (strcmp(norm, "iso_level3_shift") == 0 || strcmp(norm, "altgr") == 0) {
+        KeyCode kc = XKeysymToKeycode(dpy, XK_ISO_Level3_Shift);
+        if (kc != 0) {
+            out_keycodes[0] = kc;
+            *out_kc_count = 1;
+            snprintf(out_canonical, canonical_cap, "%s", "iso_level3_shift");
+            return true;
+        }
+        return false;
+    }
+
+    if (strcmp(norm, "alt_space") == 0 || strcmp(norm, "option_space") == 0) {
+        KeyCode kc = XKeysymToKeycode(dpy, XK_space);
+        if (kc != 0) {
+            out_keycodes[0] = kc;
+            *out_kc_count = 1;
+            *out_base_mod = Mod1Mask;
+            snprintf(out_canonical, canonical_cap, "%s", "alt_space");
+            return true;
+        }
+        return false;
+    }
+
+    if (strcmp(norm, "ctrl_space") == 0 || strcmp(norm, "control_space") == 0) {
+        KeyCode kc = XKeysymToKeycode(dpy, XK_space);
+        if (kc != 0) {
+            out_keycodes[0] = kc;
+            *out_kc_count = 1;
+            *out_base_mod = ControlMask;
+            snprintf(out_canonical, canonical_cap, "%s", "ctrl_space");
+            return true;
+        }
+        return false;
+    }
+
+    if (strcmp(norm, "super_space") == 0 || strcmp(norm, "meta_space") == 0) {
+        KeyCode kc = XKeysymToKeycode(dpy, XK_space);
+        if (kc != 0) {
+            out_keycodes[0] = kc;
+            *out_kc_count = 1;
+            *out_base_mod = Mod4Mask;
+            snprintf(out_canonical, canonical_cap, "%s", "super_space");
+            return true;
+        }
+        return false;
+    }
+
+    if (strcmp(norm, "ctrl_shift_space") == 0) {
+        KeyCode kc = XKeysymToKeycode(dpy, XK_space);
+        if (kc != 0) {
+            out_keycodes[0] = kc;
+            *out_kc_count = 1;
+            *out_base_mod = ControlMask | ShiftMask;
+            snprintf(out_canonical, canonical_cap, "%s", "ctrl_shift_space");
+            return true;
+        }
+        return false;
+    }
+
+    if (strcmp(norm, "right_ctrl") == 0 || strcmp(norm, "rctrl") == 0 || strcmp(norm, "control_r") == 0) {
+        KeyCode kc = XKeysymToKeycode(dpy, XK_Control_R);
+        if (kc != 0) {
+            out_keycodes[0] = kc;
+            *out_kc_count = 1;
+            snprintf(out_canonical, canonical_cap, "%s", "right_ctrl");
+            return true;
+        }
+        return false;
+    }
+
+    if (strcmp(norm, "pause") == 0) {
+        KeyCode kc = XKeysymToKeycode(dpy, XK_Pause);
+        if (kc != 0) {
+            out_keycodes[0] = kc;
+            *out_kc_count = 1;
+            snprintf(out_canonical, canonical_cap, "%s", "pause");
+            return true;
+        }
+        return false;
+    }
+
+    if (strcmp(norm, "scroll_lock") == 0) {
+        KeyCode kc = XKeysymToKeycode(dpy, XK_Scroll_Lock);
+        if (kc != 0) {
+            out_keycodes[0] = kc;
+            *out_kc_count = 1;
+            snprintf(out_canonical, canonical_cap, "%s", "scroll_lock");
+            return true;
+        }
+        return false;
+    }
+
+    if (strcmp(norm, "insert") == 0) {
+        KeyCode kc = XKeysymToKeycode(dpy, XK_Insert);
+        if (kc != 0) {
+            out_keycodes[0] = kc;
+            *out_kc_count = 1;
+            snprintf(out_canonical, canonical_cap, "%s", "insert");
+            return true;
+        }
+        return false;
+    }
+
+    if (raw_spec && raw_spec[0] != '\0') {
+        KeySym custom_sym = XStringToKeysym(raw_spec);
+        if (custom_sym != NoSymbol) {
+            KeyCode kc = XKeysymToKeycode(dpy, custom_sym);
+            if (kc != 0) {
+                out_keycodes[0] = kc;
+                *out_kc_count = 1;
+                snprintf(out_canonical, canonical_cap, "%s", norm);
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+static void ungrab_keycodes_across_lock_masks(
+    Display *dpy,
+    Window root,
+    const KeyCode *keycodes,
+    unsigned int kc_count,
+    unsigned int base_mod
+) {
+    const unsigned int lock_masks[4] = {
+        0u,
+        (unsigned int)LockMask,
+        (unsigned int)Mod2Mask,
+        (unsigned int)(LockMask | Mod2Mask)
+    };
+    XErrorHandler prev = XSetErrorHandler(on_scoped_x11_error);
+    for (unsigned int i = 0; i < kc_count; ++i) {
+        if (keycodes[i] == 0) {
+            continue;
+        }
+        for (size_t m = 0; m < 4; ++m) {
+            XUngrabKey(dpy, (int)keycodes[i], base_mod | lock_masks[m], root);
+        }
+    }
+    XSync(dpy, False);
+    XSetErrorHandler(prev);
+}
+
+static int grab_keycodes_across_lock_masks(
+    Display *dpy,
+    Window root,
+    const KeyCode *keycodes,
+    unsigned int kc_count,
+    unsigned int base_mod
+) {
+    /* X11 passive grabs match exact modifier bitmasks; grab all 4 CapsLock (LockMask) x NumLock (Mod2Mask) combinations. */
+    const unsigned int lock_masks[4] = {
+        0u,
+        (unsigned int)LockMask,
+        (unsigned int)Mod2Mask,
+        (unsigned int)(LockMask | Mod2Mask)
+    };
+    g_x11_scoped_err = 0;
+    XErrorHandler prev = XSetErrorHandler(on_scoped_x11_error);
+    for (unsigned int i = 0; i < kc_count; ++i) {
+        for (size_t m = 0; m < 4; ++m) {
+            XGrabKey(
+                dpy,
+                (int)keycodes[i],
+                base_mod | lock_masks[m],
+                root,
+                False,
+                GrabModeAsync,
+                GrabModeAsync
+            );
+        }
+    }
+    XSync(dpy, False);
+    int captured = g_x11_scoped_err;
+    XSetErrorHandler(prev);
+
+    if (captured != 0) {
+        ungrab_keycodes_across_lock_masks(dpy, root, keycodes, kc_count, base_mod);
+    }
+    return captured;
+}
+
+int32_t vf_linux_x11_hotkey_init(
+    const char *preferred_shortcut,
+    bool allow_fallback,
+    VfLinuxHotkeyStatus *out_status
+) {
+    vf_linux_x11_hotkey_shutdown();
+
+    const char *req_raw = (preferred_shortcut && preferred_shortcut[0] != '\0')
+        ? preferred_shortcut
+        : "f5";
+    normalize_shortcut_token(
+        req_raw,
+        g_x11.status.requested_shortcut,
+        sizeof(g_x11.status.requested_shortcut)
+    );
+    if (g_x11.status.requested_shortcut[0] == '\0') {
+        snprintf(g_x11.status.requested_shortcut, sizeof(g_x11.status.requested_shortcut), "%s", "f5");
+    }
+    snprintf(g_x11.status.active_shortcut, sizeof(g_x11.status.active_shortcut), "%s", "none");
+
+    const char *disp_env = getenv("DISPLAY");
+    if (!disp_env || disp_env[0] == '\0') {
+        snprintf(
+            g_x11.status.error_detail,
+            sizeof(g_x11.status.error_detail),
+            "%s",
+            "DISPLAY unset (no X11/XWayland server)"
+        );
+        if (out_status) {
+            *out_status = g_x11.status;
+        }
+        return VF_OK;
+    }
+
+    Display *dpy = XOpenDisplay(disp_env);
+    if (!dpy) {
+        snprintf(
+            g_x11.status.error_detail,
+            sizeof(g_x11.status.error_detail),
+            "XOpenDisplay('%s') failed",
+            disp_env
+        );
+        if (out_status) {
+            *out_status = g_x11.status;
+        }
+        return VF_OK;
+    }
+
+    g_x11.dpy = dpy;
+    g_x11.status.display_connected = true;
+    g_x11.escape_keycode = XKeysymToKeycode(dpy, XK_Escape);
+
+    Bool detectable_supported = False;
+    XkbSetDetectableAutoRepeat(dpy, True, &detectable_supported);
+
+    Window root = DefaultRootWindow(dpy);
+    KeyCode kcs[2] = {0, 0};
+    unsigned int kc_count = 0;
+    unsigned int base_mod = 0;
+    bool disabled = false;
+    char canonical[32] = {0};
+
+    if (!resolve_x11_shortcut_spec(
+            dpy,
+            req_raw,
+            canonical,
+            sizeof(canonical),
+            kcs,
+            &kc_count,
+            &base_mod,
+            &disabled)) {
+        snprintf(
+            g_x11.status.error_detail,
+            sizeof(g_x11.status.error_detail),
+            "unmapped X11 shortcut '%s'",
+            req_raw
+        );
+        if (out_status) {
+            *out_status = g_x11.status;
+        }
+        return VF_OK;
+    }
+
+    if (disabled) {
+        snprintf(g_x11.status.active_shortcut, sizeof(g_x11.status.active_shortcut), "%s", "none");
+        snprintf(
+            g_x11.status.error_detail,
+            sizeof(g_x11.status.error_detail),
+            "%s",
+            "disabled via configuration"
+        );
+        if (out_status) {
+            *out_status = g_x11.status;
+        }
+        return VF_OK;
+    }
+
+    int err_code = grab_keycodes_across_lock_masks(dpy, root, kcs, kc_count, base_mod);
+    if (err_code == 0) {
+        g_x11.trigger_keycodes[0] = kcs[0];
+        g_x11.trigger_keycodes[1] = kcs[1];
+        g_x11.trigger_keycode_count = kc_count;
+        g_x11.trigger_base_mod = base_mod;
+        g_x11.status.grab_succeeded = true;
+        g_x11.status.used_fallback = false;
+        snprintf(g_x11.status.active_shortcut, sizeof(g_x11.status.active_shortcut), "%s", canonical);
+        g_x11.status.error_detail[0] = '\0';
+        if (out_status) {
+            *out_status = g_x11.status;
+        }
+        return VF_OK;
+    }
+
+    if (allow_fallback) {
+        const char *fallbacks[4] = {"f5", "right_alt", "iso_level3_shift", "alt_space"};
+        for (size_t i = 0; i < 4; ++i) {
+            if (strcmp(fallbacks[i], canonical) == 0) {
+                continue;
+            }
+            KeyCode fb_kcs[2] = {0, 0};
+            unsigned int fb_count = 0;
+            unsigned int fb_mod = 0;
+            bool fb_disabled = false;
+            char fb_canonical[32] = {0};
+            if (!resolve_x11_shortcut_spec(
+                    dpy,
+                    fallbacks[i],
+                    fb_canonical,
+                    sizeof(fb_canonical),
+                    fb_kcs,
+                    &fb_count,
+                    &fb_mod,
+                    &fb_disabled) || fb_disabled) {
+                continue;
+            }
+            int fb_err = grab_keycodes_across_lock_masks(dpy, root, fb_kcs, fb_count, fb_mod);
+            if (fb_err == 0) {
+                g_x11.trigger_keycodes[0] = fb_kcs[0];
+                g_x11.trigger_keycodes[1] = fb_kcs[1];
+                g_x11.trigger_keycode_count = fb_count;
+                g_x11.trigger_base_mod = fb_mod;
+                g_x11.status.grab_succeeded = true;
+                g_x11.status.used_fallback = true;
+                snprintf(
+                    g_x11.status.active_shortcut,
+                    sizeof(g_x11.status.active_shortcut),
+                    "%s",
+                    fb_canonical
+                );
+                snprintf(
+                    g_x11.status.error_detail,
+                    sizeof(g_x11.status.error_detail),
+                    "primary '%s' conflicted (X11 error %d); fell back to '%s'",
+                    canonical,
+                    err_code,
+                    fb_canonical
+                );
+                if (out_status) {
+                    *out_status = g_x11.status;
+                }
+                return VF_OK;
+            }
+        }
+    }
+
+    if (err_code == BadAccess) {
+        snprintf(
+            g_x11.status.error_detail,
+            sizeof(g_x11.status.error_detail),
+            "BadAccess: X11 shortcut '%s' is already grabbed by another client",
+            canonical
+        );
+    } else {
+        snprintf(
+            g_x11.status.error_detail,
+            sizeof(g_x11.status.error_detail),
+            "XGrabKey failed on '%s' with X11 error %d",
+            canonical,
+            err_code
+        );
+    }
+
+    if (out_status) {
+        *out_status = g_x11.status;
+    }
+    return VF_OK;
+}
+
+void vf_linux_x11_hotkey_get_status(VfLinuxHotkeyStatus *out_status) {
+    if (!out_status) {
+        return;
+    }
+    g_x11.status.escape_grabbed = g_x11.escape_grabbed;
+    *out_status = g_x11.status;
+}
+
+int32_t vf_linux_x11_set_escape_grab(bool active) {
+    if (!g_x11.dpy || g_x11.escape_keycode == 0) {
+        g_x11.escape_grabbed = false;
+        g_x11.status.escape_grabbed = false;
+        return VF_OK;
+    }
+    if (g_x11.escape_grabbed == active) {
+        return VF_OK;
+    }
+
+    Window root = DefaultRootWindow(g_x11.dpy);
+    KeyCode esc_arr[1] = {g_x11.escape_keycode};
+    if (active) {
+        int err = grab_keycodes_across_lock_masks(g_x11.dpy, root, esc_arr, 1, 0u);
+        g_x11.escape_grabbed = (err == 0);
+    } else {
+        ungrab_keycodes_across_lock_masks(g_x11.dpy, root, esc_arr, 1, 0u);
+        g_x11.escape_grabbed = false;
+    }
+    g_x11.status.escape_grabbed = g_x11.escape_grabbed;
+    return VF_OK;
+}
+
+static bool is_grabbed_trigger_keycode(KeyCode kc) {
+    for (unsigned int i = 0; i < g_x11.trigger_keycode_count; ++i) {
+        if (g_x11.trigger_keycodes[i] != 0 && g_x11.trigger_keycodes[i] == kc) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool vf_linux_x11_poll_hotkey_event(VfLinuxHotkeyEvent *out_event) {
+    if (!out_event) {
+        return false;
+    }
+    out_event->kind = VF_LINUX_HOTKEY_EVENT_NONE;
+    out_event->x11_time_ms = 0;
+
+    if (!g_x11.dpy) {
+        return false;
+    }
+
+    while (XPending(g_x11.dpy) > 0) {
+        XEvent ev;
+        XNextEvent(g_x11.dpy, &ev);
+
+        if (ev.type == KeyPress) {
+            KeyCode kc = (KeyCode)ev.xkey.keycode;
+            if (g_x11.escape_grabbed && kc == g_x11.escape_keycode) {
+                g_x11.trigger_held = false;
+                out_event->kind = VF_LINUX_HOTKEY_EVENT_ESCAPE;
+                out_event->x11_time_ms = (uint64_t)ev.xkey.time;
+                return true;
+            }
+            if (g_x11.status.grab_succeeded && is_grabbed_trigger_keycode(kc)) {
+                if (g_x11.trigger_held) {
+                    continue;
+                }
+                g_x11.trigger_held = true;
+                out_event->kind = VF_LINUX_HOTKEY_EVENT_TRIGGER_DOWN;
+                out_event->x11_time_ms = (uint64_t)ev.xkey.time;
+                return true;
+            }
+        } else if (ev.type == KeyRelease) {
+            KeyCode kc = (KeyCode)ev.xkey.keycode;
+            if (g_x11.status.grab_succeeded && is_grabbed_trigger_keycode(kc)) {
+                /* X11 auto-repeat emits paired KeyRelease + KeyPress with identical keycode and server timestamp. */
+                if (XEventsQueued(g_x11.dpy, QueuedAfterFlush) > 0) {
+                    XEvent next_ev;
+                    XPeekEvent(g_x11.dpy, &next_ev);
+                    if (next_ev.type == KeyPress &&
+                        next_ev.xkey.keycode == ev.xkey.keycode &&
+                        next_ev.xkey.time >= ev.xkey.time &&
+                        (next_ev.xkey.time - ev.xkey.time) <= 2UL) {
+                        XNextEvent(g_x11.dpy, &next_ev);
+                        continue;
+                    }
+                }
+                if (!g_x11.trigger_held) {
+                    continue;
+                }
+                g_x11.trigger_held = false;
+                out_event->kind = VF_LINUX_HOTKEY_EVENT_TRIGGER_UP;
+                out_event->x11_time_ms = (uint64_t)ev.xkey.time;
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+void vf_linux_x11_hotkey_shutdown(void) {
+    if (g_x11.dpy) {
+        Window root = DefaultRootWindow(g_x11.dpy);
+        if (g_x11.escape_grabbed && g_x11.escape_keycode != 0) {
+            KeyCode esc_arr[1] = {g_x11.escape_keycode};
+            ungrab_keycodes_across_lock_masks(g_x11.dpy, root, esc_arr, 1, 0u);
+        }
+        if (g_x11.status.grab_succeeded && g_x11.trigger_keycode_count > 0) {
+            ungrab_keycodes_across_lock_masks(
+                g_x11.dpy,
+                root,
+                g_x11.trigger_keycodes,
+                g_x11.trigger_keycode_count,
+                g_x11.trigger_base_mod
+            );
+        }
+        XCloseDisplay(g_x11.dpy);
+    }
+    memset(&g_x11, 0, sizeof(g_x11));
+}
+
+static void read_x11_utf8_or_string_prop(
+    Display *dpy,
+    Window win,
+    Atom prop,
+    Atom utf8_atom,
+    char *out_buf,
+    size_t cap
+) {
+    if (cap == 0 || out_buf[0] != '\0') {
+        return;
+    }
+    Atom actual_type = None;
+    int actual_format = 0;
+    unsigned long nitems = 0;
+    unsigned long bytes_after = 0;
+    unsigned char *data = NULL;
+    int rc = XGetWindowProperty(
+        dpy,
+        win,
+        prop,
+        0,
+        256,
+        False,
+        AnyPropertyType,
+        &actual_type,
+        &actual_format,
+        &nitems,
+        &bytes_after,
+        &data
+    );
+    if (rc != Success || !data) {
+        return;
+    }
+    if (actual_format == 8 && nitems > 0 && (actual_type == utf8_atom || actual_type == XA_STRING)) {
+        size_t copy_len = (size_t)nitems < (cap - 1) ? (size_t)nitems : (cap - 1);
+        memcpy(out_buf, data, copy_len);
+        out_buf[copy_len] = '\0';
+    }
+    XFree(data);
+}
+
+int32_t vf_linux_x11_query_active_window(VfLinuxX11WindowContext *out_ctx) {
+    if (!out_ctx) {
+        return VF_ERR_INVALID_VALUE;
+    }
+    memset(out_ctx, 0, sizeof(*out_ctx));
+
+    Display *dpy = g_x11.dpy;
+    bool close_after = false;
+    if (!dpy) {
+        const char *disp_env = getenv("DISPLAY");
+        if (!disp_env || disp_env[0] == '\0') {
+            return VF_OK;
+        }
+        dpy = XOpenDisplay(disp_env);
+        if (!dpy) {
+            return VF_OK;
+        }
+        close_after = true;
+    }
+
+    g_x11_scoped_err = 0;
+    XErrorHandler prev = XSetErrorHandler(on_scoped_x11_error);
+
+    Window root = DefaultRootWindow(dpy);
+    Window active_win = None;
+    Atom net_active = XInternAtom(dpy, "_NET_ACTIVE_WINDOW", False);
+    Atom actual_type = None;
+    int actual_format = 0;
+    unsigned long nitems = 0;
+    unsigned long bytes_after = 0;
+    unsigned char *prop_data = NULL;
+
+    if (XGetWindowProperty(
+            dpy,
+            root,
+            net_active,
+            0,
+            1,
+            False,
+            XA_WINDOW,
+            &actual_type,
+            &actual_format,
+            &nitems,
+            &bytes_after,
+            &prop_data) == Success && prop_data) {
+        if (actual_type == XA_WINDOW && actual_format == 32 && nitems >= 1) {
+            active_win = *(const Window *)prop_data;
+        }
+        XFree(prop_data);
+    }
+
+    if (active_win == None || active_win == PointerRoot) {
+        int revert_to = 0;
+        XGetInputFocus(dpy, &active_win, &revert_to);
+    }
+
+    if (active_win != None && active_win != PointerRoot && active_win != root) {
+        Atom net_wm_name = XInternAtom(dpy, "_NET_WM_NAME", False);
+        Atom utf8_string = XInternAtom(dpy, "UTF8_STRING", False);
+        Window cur = active_win;
+        Window chosen_xid = active_win;
+
+        for (int depth = 0; depth < 8 && cur != None && cur != root; ++depth) {
+            if (out_ctx->window_title[0] == '\0') {
+                read_x11_utf8_or_string_prop(
+                    dpy,
+                    cur,
+                    net_wm_name,
+                    utf8_string,
+                    out_ctx->window_title,
+                    sizeof(out_ctx->window_title)
+                );
+                if (out_ctx->window_title[0] == '\0') {
+                    read_x11_utf8_or_string_prop(
+                        dpy,
+                        cur,
+                        XA_WM_NAME,
+                        utf8_string,
+                        out_ctx->window_title,
+                        sizeof(out_ctx->window_title)
+                    );
+                }
+            }
+
+            if (out_ctx->wm_class[0] == '\0') {
+                Atom cls_type = None;
+                int cls_fmt = 0;
+                unsigned long cls_nitems = 0;
+                unsigned long cls_after = 0;
+                unsigned char *cls_data = NULL;
+                if (XGetWindowProperty(
+                        dpy,
+                        cur,
+                        XA_WM_CLASS,
+                        0,
+                        128,
+                        False,
+                        XA_STRING,
+                        &cls_type,
+                        &cls_fmt,
+                        &cls_nitems,
+                        &cls_after,
+                        &cls_data) == Success && cls_data) {
+                    if (cls_fmt == 8 && cls_nitems > 0) {
+                        const char *raw = (const char *)cls_data;
+                        size_t inst_len = strnlen(raw, (size_t)cls_nitems);
+                        size_t copy_inst = inst_len < (sizeof(out_ctx->wm_instance) - 1)
+                            ? inst_len
+                            : (sizeof(out_ctx->wm_instance) - 1);
+                        memcpy(out_ctx->wm_instance, raw, copy_inst);
+                        out_ctx->wm_instance[copy_inst] = '\0';
+
+                        if (inst_len + 1 < (size_t)cls_nitems) {
+                            const char *cls_ptr = raw + inst_len + 1;
+                            size_t rem = (size_t)cls_nitems - (inst_len + 1);
+                            size_t cls_len = strnlen(cls_ptr, rem);
+                            size_t copy_cls = cls_len < (sizeof(out_ctx->wm_class) - 1)
+                                ? cls_len
+                                : (sizeof(out_ctx->wm_class) - 1);
+                            memcpy(out_ctx->wm_class, cls_ptr, copy_cls);
+                            out_ctx->wm_class[copy_cls] = '\0';
+                        } else {
+                            snprintf(
+                                out_ctx->wm_class,
+                                sizeof(out_ctx->wm_class),
+                                "%s",
+                                out_ctx->wm_instance
+                            );
+                        }
+                        chosen_xid = cur;
+                    }
+                    XFree(cls_data);
+                }
+            }
+
+            if (out_ctx->wm_class[0] != '\0' && out_ctx->window_title[0] != '\0') {
+                break;
+            }
+
+            Window root_ret = None;
+            Window parent_ret = None;
+            Window *children = NULL;
+            unsigned int nchildren = 0;
+            if (!XQueryTree(dpy, cur, &root_ret, &parent_ret, &children, &nchildren)) {
+                break;
+            }
+            if (children) {
+                XFree(children);
+            }
+            cur = parent_ret;
+        }
+
+        out_ctx->found = true;
+        out_ctx->window_xid = (uint64_t)chosen_xid;
+    }
+
+    XSync(dpy, False);
+    XSetErrorHandler(prev);
+    if (close_after) {
+        XCloseDisplay(dpy);
+    }
+    return VF_OK;
+}
+
+bool vf_linux_x11_has_xtest(void) {
+    const char *disp_name = getenv("DISPLAY");
+    if (!disp_name || disp_name[0] == '\0') {
+        return false;
+    }
+    Display *dpy = XOpenDisplay(disp_name);
+    if (!dpy) {
+        return false;
+    }
+    int ev_base = 0;
+    int err_base = 0;
+    int maj = 0;
+    int min = 0;
+    bool ok = XTestQueryExtension(dpy, &ev_base, &err_base, &maj, &min) != False;
+    XCloseDisplay(dpy);
+    return ok;
+}
+
+static GdkDisplay *ensure_gtk_display_for_clipboard(void) {
+    if (!g_desktop.initialized) {
+        const char *wl_env = getenv("WAYLAND_DISPLAY");
+        const char *x11_env = getenv("DISPLAY");
+        if ((!wl_env || wl_env[0] == '\0') && (!x11_env || x11_env[0] == '\0')) {
+            return NULL;
+        }
+        int argc = 0;
+        char **argv = NULL;
+        if (!gtk_init_check(&argc, &argv)) {
+            return NULL;
+        }
+    }
+    return gdk_display_get_default();
+}
+
+int32_t vf_linux_clipboard_get_utf8(char **out_utf8, size_t *out_len, bool *out_has_text) {
+    if (!out_utf8 || !out_len || !out_has_text) {
+        return VF_ERR_INVALID_VALUE;
+    }
+    *out_utf8 = NULL;
+    *out_len = 0;
+    *out_has_text = false;
+
+    GdkDisplay *dpy = ensure_gtk_display_for_clipboard();
+    if (!dpy) {
+        return VF_ERR_CONTEXT_UNAVAILABLE;
+    }
+    vf_linux_desktop_pump_events();
+    GtkClipboard *cb = gtk_clipboard_get_for_display(dpy, GDK_SELECTION_CLIPBOARD);
+    if (!cb) {
+        return VF_ERR_CONTEXT_UNAVAILABLE;
+    }
+    gchar *text = gtk_clipboard_wait_for_text(cb);
+    if (text) {
+        *out_utf8 = text;
+        *out_len = strlen(text);
+        *out_has_text = true;
+    }
+    vf_linux_desktop_pump_events();
+    return VF_OK;
+}
+
+void vf_linux_clipboard_free_utf8(char *utf8_ptr) {
+    if (utf8_ptr) {
+        g_free(utf8_ptr);
+    }
+}
+
+int32_t vf_linux_clipboard_set_utf8(const char *utf8_ptr, size_t utf8_len) {
+    GdkDisplay *dpy = ensure_gtk_display_for_clipboard();
+    if (!dpy) {
+        return VF_ERR_CONTEXT_UNAVAILABLE;
+    }
+    GtkClipboard *cb = gtk_clipboard_get_for_display(dpy, GDK_SELECTION_CLIPBOARD);
+    if (!cb) {
+        return VF_ERR_CONTEXT_UNAVAILABLE;
+    }
+    if (!utf8_ptr) {
+        gtk_clipboard_clear(cb);
+    } else {
+        gtk_clipboard_set_text(cb, utf8_ptr, (gint)utf8_len);
+    }
+    /* Flush XSetSelectionOwner to the X server before XTestFakeKeyEvent synthesizes Ctrl+V on another connection. */
+    gdk_display_flush(dpy);
+    if (GDK_IS_X11_DISPLAY(dpy)) {
+        XSync(GDK_DISPLAY_XDISPLAY(dpy), False);
+    }
+    vf_linux_desktop_pump_events();
+    return VF_OK;
+}
+
+static void release_if_keycode_held(Display *dpy, const char keymap[32], KeySym sym) {
+    KeyCode kc = XKeysymToKeycode(dpy, sym);
+    if (kc == 0) {
+        return;
+    }
+    unsigned int byte_idx = ((unsigned int)kc) >> 3;
+    unsigned int bit_mask = 1u << (((unsigned int)kc) & 7u);
+    if (byte_idx < 32 && (((unsigned char)keymap[byte_idx]) & bit_mask) != 0) {
+        XTestFakeKeyEvent(dpy, kc, False, CurrentTime);
+    }
 }
 
 int32_t vf_linux_x11_send_paste_shortcut(bool terminal_shift) {
@@ -1038,6 +1970,28 @@ int32_t vf_linux_x11_send_paste_shortcut(bool terminal_shift) {
         return VF_ERR_INJECTION_REJECTED;
     }
 
+    char keymap[32] = {0};
+    XQueryKeymap(dpy, keymap);
+    const KeySym non_ctrl_mods[] = {
+        XK_Alt_L,
+        XK_Alt_R,
+        XK_ISO_Level3_Shift,
+        XK_Meta_L,
+        XK_Meta_R,
+        XK_Super_L,
+        XK_Super_R,
+        XK_Hyper_L,
+        XK_Hyper_R,
+        XK_Control_R
+    };
+    for (size_t i = 0; i < sizeof(non_ctrl_mods) / sizeof(non_ctrl_mods[0]); ++i) {
+        release_if_keycode_held(dpy, keymap, non_ctrl_mods[i]);
+    }
+    if (!terminal_shift) {
+        release_if_keycode_held(dpy, keymap, XK_Shift_L);
+        release_if_keycode_held(dpy, keymap, XK_Shift_R);
+    }
+
     XTestFakeKeyEvent(dpy, ctrl, True, CurrentTime);
     if (terminal_shift && shift != 0) {
         XTestFakeKeyEvent(dpy, shift, True, CurrentTime);
@@ -1048,7 +2002,7 @@ int32_t vf_linux_x11_send_paste_shortcut(bool terminal_shift) {
         XTestFakeKeyEvent(dpy, shift, False, CurrentTime);
     }
     XTestFakeKeyEvent(dpy, ctrl, False, CurrentTime);
-    XFlush(dpy);
+    XSync(dpy, False);
     XCloseDisplay(dpy);
     return VF_OK;
 }

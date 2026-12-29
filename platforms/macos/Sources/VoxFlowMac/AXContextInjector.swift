@@ -30,19 +30,13 @@ public final class AXContextInjector {
         !simulateAccessibilityUntrusted && AXIsProcessTrusted()
     }
 
-    /// True when `VoxFlowMac` itself owns the active frontmost window, requiring `0 ms` in-process access instead of `AXUIElement` Mach IPC.
+    /// True when `VoxFlowMac` itself is the frontmost macOS application, requiring `0 ms` in-process access instead of `AXUIElement` Mach IPC.
     public var isSelfProcessFocused: Bool {
         if simulateSelfPIDFrontmost {
             return true
         }
         let selfPID = ProcessInfo.processInfo.processIdentifier
-        if NSWorkspace.shared.frontmostApplication?.processIdentifier == selfPID {
-            return true
-        }
-        if NSApp?.isActive == true || NSApp?.keyWindow != nil {
-            return true
-        }
-        return false
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier == selfPID
     }
 
     /// Returns `true` when `pid` matches the running `VoxFlowMac` process identifier.
@@ -300,7 +294,12 @@ public final class AXContextInjector {
 
     /// Tier-3 `NSPasteboard.general.changeCount`-guarded `500 ms`-mutex fallback paste (`break-ui` #14).
     public func commitViaGuardedPasteboard(_ text: String, synthesizeCommandV: Bool = true) -> Bool {
-        if synthesizeCommandV && !isAccessibilityTrusted {
+        if !synthesizeCommandV {
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            return pasteboard.setString(text, forType: .string)
+        }
+        if !isAccessibilityTrusted {
             return false
         }
         let now = MonotonicMillis.now()
@@ -320,11 +319,6 @@ public final class AXContextInjector {
             return false
         }
         let ourChangeCount = pasteboard.changeCount
-
-        guard synthesizeCommandV else {
-            pasteMutexLockedUntil = MonotonicMillis(0)
-            return true
-        }
 
         guard postCommandVKeyEvents() else {
             restorePasteboardIfUnchanged(pasteboard, expectedChangeCount: ourChangeCount, snapshot: snapshot)

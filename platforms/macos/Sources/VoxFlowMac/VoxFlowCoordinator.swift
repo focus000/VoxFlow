@@ -119,17 +119,15 @@ private final class MainActorCallbackBridge: VoxClientCallbackSink, @unchecked S
     }
 
     func onCommitText(_ committedText: String, replaceSelection: Bool) -> Bool {
-        dispatchToMainActor { coord in
-            _ = coord.applyClientCommitText(committedText, replaceSelection: replaceSelection)
+        performSyncOnMainActor(defaultValue: false) { coord in
+            coord.applyClientCommitText(committedText, replaceSelection: replaceSelection)
         }
-        return true
     }
 
     func onReplaceLastCommit(oldText: String, newText: String) -> Bool {
-        dispatchToMainActor { coord in
-            _ = coord.applyClientReplaceLastCommit(oldText: oldText, newText: newText)
+        performSyncOnMainActor(defaultValue: false) { coord in
+            coord.applyClientReplaceLastCommit(oldText: oldText, newText: newText)
         }
-        return true
     }
 
     func onHudUpdate(_ snapshot: HudCapsuleSnapshot) {
@@ -139,10 +137,9 @@ private final class MainActorCallbackBridge: VoxClientCallbackSink, @unchecked S
     }
 
     func onClipboardFallback(_ text: String) -> Bool {
-        dispatchToMainActor { coord in
-            _ = coord.applyClientClipboardFallback(text)
+        performSyncOnMainActor(defaultValue: false) { coord in
+            coord.applyClientClipboardFallback(text)
         }
-        return true
     }
 
     func onRuntimeStatusChanged(_ status: ANERuntimeStatus) {
@@ -160,6 +157,37 @@ private final class MainActorCallbackBridge: VoxClientCallbackSink, @unchecked S
                 block(coord)
             }
         }
+    }
+
+    private func performSyncOnMainActor<T: Sendable>(
+        defaultValue: T,
+        _ block: @MainActor @Sendable (VoxFlowCoordinator) -> T
+    ) -> T {
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated {
+                guard let coord = self.currentCoordinator() else { return defaultValue }
+                return block(coord)
+            }
+        }
+        return DispatchQueue.main.sync {
+            MainActor.assumeIsolated {
+                guard let coord = self.currentCoordinator() else { return defaultValue }
+                return block(coord)
+            }
+        }
+    }
+}
+
+@MainActor
+private final class WelcomeWindowDelegate: NSObject, NSWindowDelegate {
+    weak var coordinator: VoxFlowCoordinator?
+
+    init(coordinator: VoxFlowCoordinator) {
+        self.coordinator = coordinator
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        coordinator?.handleWelcomeWindowWillClose()
     }
 }
 
@@ -205,6 +233,7 @@ private final class TickTimerCleanupBox: @unchecked Sendable {
 public final class VoxFlowCoordinator {
     public static let shared = VoxFlowCoordinator()
     public static let openWelcomeNotificationName = Notification.Name("com.voxflow.macos.openWelcome")
+    public static let cliCommandNotificationName = Notification.Name("com.voxflow.macos.cliCommand")
 
     nonisolated private static let modelAutoFetchGuard = OSAllocatedUnfairLock(initialState: false)
     nonisolated private static let requiredModelRelativeFiles: [String] = [
@@ -286,6 +315,8 @@ public final class VoxFlowCoordinator {
     private var isWantingMic: Bool = false
     @ObservationIgnored
     private var welcomeWindow: NSWindow?
+    @ObservationIgnored
+    private var welcomeWindowDelegate: WelcomeWindowDelegate?
 
     public convenience init() {
         self.init(
@@ -304,7 +335,10 @@ public final class VoxFlowCoordinator {
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) {
         let initialShortcut = MacTriggerShortcut.load(from: userDefaults, environment: environment)
-        let createdAudioEngine = AudioCaptureEngine(enableHardwareCapture: enableHardwareAudioCapture)
+        let createdAudioEngine = AudioCaptureEngine(
+            enableHardwareCapture: enableHardwareAudioCapture,
+            environment: environment
+        )
         let createdAXInjector = AXContextInjector()
         self.aneRunner = aneRunner
         self.engineRuntimeStatus = aneRunner.runtimeStatus
@@ -354,10 +388,13 @@ public final class VoxFlowCoordinator {
         shadowStateBox.withLock { $0 }
     }
 
-    /// True when `VoxFlow`'s own Welcome / Test Pad window is visible and focused in-process.
+    /// True when `VoxFlow`'s own Welcome / Test Pad window is visible, key, and focused in-process.
     public var isWelcomeSandboxActive: Bool {
-        let windowOpen = (welcomeWindow?.isVisible == true) || showWelcomeCard
-        return windowOpen && axInjector.isSelfProcessFocused
+        guard axInjector.isSelfProcessFocused else { return false }
+        if let window = welcomeWindow {
+            return window.isVisible && (window.isKeyWindow || axInjector.simulateSelfPIDFrontmost)
+        }
+        return showWelcomeCard
     }
 
     /// Refreshes observable Microphone and Accessibility TCC state for SwiftUI Menu Bar and Welcome views.
@@ -468,6 +505,9 @@ public final class VoxFlowCoordinator {
             created.isMovableByWindowBackground = true
             created.isReleasedWhenClosed = false
             created.contentView = hostingView
+            let delegate = WelcomeWindowDelegate(coordinator: self)
+            created.delegate = delegate
+            self.welcomeWindowDelegate = delegate
             created.center()
             self.welcomeWindow = created
             window = created
@@ -494,9 +534,16 @@ public final class VoxFlowCoordinator {
         welcomeWindow?.orderOut(nil)
     }
 
-    public func completeWelcomeOnboarding() {
+    fileprivate func handleWelcomeWindowWillClose() {
+        isRecordingShortcut = false
         showWelcomeCard = false
+    }
+
+    public func completeWelcomeOnboarding() {
         userDefaults.set(true, forKey: "com.voxflow.macos.welcomeCompleted")
+        if welcomeWindow?.isVisible != true {
+            showWelcomeCard = false
+        }
     }
 
     public func registerActiveIMKController(_ controller: VoxFlowIMKController) {
@@ -509,24 +556,102 @@ public final class VoxFlowCoordinator {
         }
     }
 
+    /// Starts continuous `HandsFreeLocked` dictation from the Menu Bar or `--start` CLI command.
+    public func startHandsFreeFromMenu() {
+        let now = MonotonicMillis.now()
+        let shadow = currentShadowState
+        guard shadow == .idle || shadow == .committedWatch || shadow == .notice else {
+            return
+        }
+        let ctx = captureCurrentEditorContext()
+        activeCaretScreenRect = ctx.caretScreenRect
+        activeContextIsSecure = ctx.isSecureField
+        enqueueSession { session in
+            let tag = session.stateTag
+            if tag == .idle || tag == .committedWatch || tag == .notice {
+                try? session.swipeUpLock(at: now, context: ctx)
+            }
+        }
+    }
+
+    /// Finalizes, polishes, and commits active dictation from the Menu Bar (`Finish & Paste Dictation (↩)`) or `--stop` CLI command.
+    public func finishDictationFromMenu() {
+        let now = MonotonicMillis.now()
+        let mainHudMode = hudSnapshot.triggerMode
+        enqueueSession { session in
+            Self.sealActiveCaptureForCommit(session: session, fallbackMode: mainHudMode, at: now)
+        }
+    }
+
+    /// Discards active dictation without committing (`Cancel Dictation (Esc)` or `--cancel` CLI command).
+    public func cancelDictationFromMenu() {
+        let now = MonotonicMillis.now()
+        enqueueSession { session in
+            try? session.cancel(at: now)
+        }
+    }
+
+    /// Starts `HandsFreeLocked` dictation when idle, or seals and commits active speech when capturing (`--toggle`).
     public func toggleHandsFreeFromMenu() {
         let now = MonotonicMillis.now()
         let shadow = currentShadowState
-        if shadow == .idle || shadow == .committedWatch {
+        if shadow == .capturing || hudSnapshot.state == .capturing {
+            finishDictationFromMenu()
+            return
+        }
+        if shadow == .idle || shadow == .committedWatch || shadow == .notice {
             let ctx = captureCurrentEditorContext()
             activeCaretScreenRect = ctx.caretScreenRect
             activeContextIsSecure = ctx.isSecureField
+            let mainHudMode = hudSnapshot.triggerMode
             enqueueSession { session in
-                if session.stateTag == .idle || session.stateTag == .committedWatch {
+                let tag = session.stateTag
+                if tag == .idle || tag == .committedWatch || tag == .notice {
                     try? session.swipeUpLock(at: now, context: ctx)
-                } else {
-                    try? session.cancel(at: now)
+                } else if tag == .capturing {
+                    Self.sealActiveCaptureForCommit(session: session, fallbackMode: mainHudMode, at: now)
                 }
             }
-        } else {
-            enqueueSession { session in
-                try? session.cancel(at: now)
-            }
+        }
+    }
+
+    /// Executes a `com.voxflow.macos.cliCommand` IPC command (`toggle`, `start`, `stop`, `cancel`, `open-welcome`).
+    @discardableResult
+    public func handleCLICommand(_ rawCommand: String) -> Bool {
+        switch rawCommand.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "toggle":
+            toggleHandsFreeFromMenu()
+            return true
+        case "start":
+            startHandsFreeFromMenu()
+            return true
+        case "stop":
+            finishDictationFromMenu()
+            return true
+        case "cancel":
+            cancelDictationFromMenu()
+            return true
+        case "open-welcome":
+            _ = openWelcomeWindow()
+            return true
+        default:
+            logger.warning("Ignored unknown CLI command: \(rawCommand, privacy: .public)")
+            return false
+        }
+    }
+
+    nonisolated private static func sealActiveCaptureForCommit(
+        session: VoxCoreSession,
+        fallbackMode: VoxTriggerModeTag,
+        at now: MonotonicMillis
+    ) {
+        guard session.stateTag == .capturing else { return }
+        let liveMode = (try? session.hudSnapshot(at: now).triggerMode) ?? fallbackMode
+        if liveMode == .pushToTalk {
+            try? session.triggerUp(at: now)
+        }
+        if session.stateTag == .capturing {
+            try? session.enterPressed(at: now)
         }
     }
 
@@ -638,6 +763,8 @@ public final class VoxFlowCoordinator {
             if shouldCaptureMic {
                 do {
                     try audioEngine.startCapture()
+                } catch AudioCaptureStartError.microphonePermissionDenied {
+                    handleMicrophonePermissionDenied()
                 } catch {
                     isWantingMic = false
                     logger.error("Microphone start failed: \(error.localizedDescription, privacy: .public)")
@@ -652,6 +779,18 @@ public final class VoxFlowCoordinator {
         } else if !shouldCaptureMic && audioEngine.isCapturing {
             audioEngine.stopCapture()
         }
+    }
+
+    private func handleMicrophonePermissionDenied() {
+        isWantingMic = false
+        refreshPermissionStatus()
+        logger.warning("Microphone TCC permission denied; cancelling session and opening Microphone privacy settings")
+        let now = MonotonicMillis.now()
+        enqueueSession { session in
+            try? session.cancel(at: now)
+        }
+        _ = openWelcomeWindow()
+        audioEngine.openSystemMicrophonePrivacySettings()
     }
 
     fileprivate func applyClientClipboardFallback(_ text: String) -> Bool {
@@ -726,22 +865,70 @@ public final class VoxFlowCoordinator {
 
     private func commitIntoWelcomeSandboxIfActive(_ text: String, replaceSelection: Bool) -> Bool {
         guard isWelcomeSandboxActive else { return false }
-        if let textView = welcomeWindow?.firstResponder as? NSTextView, textView.isEditable {
-            let range = replaceSelection ? textView.selectedRange() : NSRange(location: textView.selectedRange().location, length: 0)
-            textView.insertText(text, replacementRange: range)
+        let activeTextView: NSTextView?
+        if let tv = welcomeWindow?.firstResponder as? NSTextView, tv.isEditable {
+            activeTextView = tv
+        } else {
+            activeTextView = nil
+        }
+
+        if let textView = activeTextView, textView.string != welcomeSandboxText, !textView.string.isEmpty {
             welcomeSandboxText = textView.string
+        }
+
+        let updatedText: String
+        let nextCaretUTF16Offset: Int
+        if let textView = activeTextView {
+            let nsCurrent = welcomeSandboxText as NSString
+            let rawSel = textView.selectedRange()
+            let safeLoc = (rawSel.location != NSNotFound && rawSel.location >= 0)
+                ? min(rawSel.location, nsCurrent.length)
+                : nsCurrent.length
+            let safeLen = replaceSelection
+                ? min(max(0, rawSel.length), nsCurrent.length - safeLoc)
+                : 0
+            let targetRange = NSRange(location: safeLoc, length: safeLen)
+            updatedText = nsCurrent.replacingCharacters(in: targetRange, with: text)
+            nextCaretUTF16Offset = safeLoc + (text as NSString).length
         } else if replaceSelection || welcomeSandboxText.isEmpty {
-            welcomeSandboxText = text
+            updatedText = text
+            nextCaretUTF16Offset = (updatedText as NSString).length
         } else {
             let needsSpace = !welcomeSandboxText.hasSuffix(" ")
                 && !welcomeSandboxText.hasSuffix("\n")
                 && !text.hasPrefix(" ")
-            welcomeSandboxText += (needsSpace ? " " : "") + text
+                && !Self.endsOrStartsWithCJK(prefix: welcomeSandboxText, suffix: text)
+            updatedText = welcomeSandboxText + (needsSpace ? " " : "") + text
+            nextCaretUTF16Offset = (updatedText as NSString).length
+        }
+
+        welcomeSandboxText = updatedText
+        if let textView = activeTextView {
+            textView.string = welcomeSandboxText
+            let clampedCaret = min(nextCaretUTF16Offset, (welcomeSandboxText as NSString).length)
+            textView.setSelectedRange(NSRange(location: clampedCaret, length: 0))
         }
         if welcomeSandboxText.count >= 12 {
             completeWelcomeOnboarding()
         }
         return true
+    }
+
+    nonisolated private static func endsOrStartsWithCJK(prefix: String, suffix: String) -> Bool {
+        func isCJKScalar(_ scalar: Unicode.Scalar) -> Bool {
+            let v = scalar.value
+            return (0x4E00...0x9FFF).contains(v)
+                || (0x3400...0x4DBF).contains(v)
+                || (0x3000...0x303F).contains(v)
+                || (0xFF00...0xFFEF).contains(v)
+        }
+        if let last = prefix.unicodeScalars.last, isCJKScalar(last) {
+            return true
+        }
+        if let first = suffix.unicodeScalars.first, isCJKScalar(first) {
+            return true
+        }
+        return false
     }
 
     private func replaceInWelcomeSandboxIfActive(oldText: String, newText: String) -> Bool {
@@ -777,6 +964,10 @@ public final class VoxFlowCoordinator {
             }
         }
 
+        audioEngine.onMicrophonePermissionDenied = { [weak self] in
+            self?.handleMicrophonePermissionDenied()
+        }
+
         audioEngine.onPermissionStateChanged = { [weak self] in
             self?.refreshPermissionStatus()
         }
@@ -801,7 +992,7 @@ public final class VoxFlowCoordinator {
         globalTrigger.onDoubleTap = { [weak self] now in
             guard let self else { return }
             let shadow = self.currentShadowState
-            let capturedCtx: EditorContextSnapshot? = (shadow == .idle || shadow == .committedWatch)
+            let capturedCtx: EditorContextSnapshot? = (shadow == .idle || shadow == .committedWatch || shadow == .notice)
                 ? self.captureCurrentEditorContext()
                 : nil
             if let ctx = capturedCtx {
@@ -809,7 +1000,8 @@ public final class VoxFlowCoordinator {
                 self.activeContextIsSecure = ctx.isSecureField
             }
             self.enqueueSession { session in
-                if session.stateTag == .idle || session.stateTag == .committedWatch {
+                let tag = session.stateTag
+                if tag == .idle || tag == .committedWatch || tag == .notice {
                     let ctx = capturedCtx ?? AXContextInjector.makeInProcessSelfContextSnapshot()
                     try? session.triggerDown(at: now, context: ctx)
                 }
@@ -852,7 +1044,8 @@ public final class VoxFlowCoordinator {
         return true
     }
 
-    nonisolated private static func hasInstalledCoreMLModels() -> Bool {
+    /// Returns `true` when a complete CoreML ANE speech bundle is installed on disk.
+    nonisolated public static func hasInstalledCoreMLModels() -> Bool {
         var candidates: [URL] = []
         if let envPath = ProcessInfo.processInfo.environment["VOXFLOW_COREML_MODELS_DIR"], !envPath.isEmpty {
             candidates.append(URL(fileURLWithPath: envPath, isDirectory: true))
@@ -871,7 +1064,8 @@ public final class VoxFlowCoordinator {
         return candidates.contains(where: CoreMLANERunner.hasCompleteCoreMLBundle(at:))
     }
 
-    nonisolated private static func hasInstalledMultilingualModels() -> Bool {
+    /// Returns `true` when a complete multilingual `ncnn` speech bundle is installed on disk.
+    nonisolated public static func hasInstalledMultilingualModels() -> Bool {
         var candidates: [URL] = []
         if let envPath = ProcessInfo.processInfo.environment["VOXFLOW_MODELS_DIR"], !envPath.isEmpty {
             candidates.append(URL(fileURLWithPath: envPath, isDirectory: true))
@@ -899,8 +1093,9 @@ public final class VoxFlowCoordinator {
         logger: Logger
     ) {
         #if arch(arm64)
+        let needsNcnnOnArm = !CoreMLANERunner.hostHasNeuralEngineComputeDevice || runner.isCoreMLANEUnavailableOnHost
         let needsInitialFetch = !hasInstalledCoreMLModels()
-            || (runner.isCoreMLANEUnavailableOnHost && !hasInstalledMultilingualModels())
+            || (needsNcnnOnArm && !hasInstalledMultilingualModels())
         #else
         let needsInitialFetch = !hasInstalledMultilingualModels()
         #endif
@@ -955,7 +1150,9 @@ public final class VoxFlowCoordinator {
                     }
                 }
             }
-            guard runner.isCoreMLANEUnavailableOnHost, !hasInstalledMultilingualModels() else {
+            guard !CoreMLANERunner.hostHasNeuralEngineComputeDevice || runner.isCoreMLANEUnavailableOnHost,
+                  !hasInstalledMultilingualModels()
+            else {
                 return
             }
             #else

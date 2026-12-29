@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::env;
 use std::fs;
 use std::io::BufReader;
 use std::os::unix::fs::PermissionsExt;
@@ -18,18 +19,23 @@ use voxflow_audio::{
 use voxflow_core::{
     AppContextProfile, CommitObservation, HardwareCapabilities, HudViewModel, InjectionOutcome,
     Millis, OrchestratorObserver, RuntimeProfile, SampleRateHz, SurroundingContext, TextInjector,
-    VoxError, VoxOrchestrator, VoxResult,
+    TriggerMode, VoxError, VoxOrchestrator, VoxResult, VoxSessionState,
 };
 use voxflow_dict::UserLexicon;
-use voxflow_hw::auto_profile;
+use voxflow_hw::{auto_profile, discover_models_dir, ModelBundlePaths};
 use voxflow_polish::FastPolishEngine;
 
-use crate::fallback::{copy_to_system_clipboard, inject_fallback_text};
+use crate::fallback::{copy_to_system_clipboard, inject_fallback_text, probe_clipboard_readiness};
 use crate::ipc::{
     read_ipc_frame, resolve_lexicon_path, resolve_socket_path, write_ipc_event, IpcContextPayload,
     IpcEvent, IpcRequest, WireFraming,
 };
-use crate::platform_bridge::{DesktopHudHandle, LinuxHudBackend};
+use crate::platform_bridge::{
+    classify_hud_backend, desktop_pump_events, resolve_trigger_key_config,
+    take_tray_cancel_requests, take_tray_toggle_requests, x11_has_xtest, x11_query_active_window,
+    x11_window_to_ipc_context, DesktopHudHandle, HotkeyEventKind, LinuxHudBackend,
+    X11HotkeyHandle,
+};
 
 static SHUTDOWN_SIGNALED: AtomicBool = AtomicBool::new(false);
 static NEXT_CLIPBOARD_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -64,6 +70,87 @@ pub struct DaemonStatusSummary {
     pub lexicon_entries: usize,
     pub capabilities: HardwareCapabilities,
     pub profile: RuntimeProfile,
+    #[serde(default)]
+    pub daemon_running: bool,
+    #[serde(default)]
+    pub daemon_pid: Option<u32>,
+    #[serde(default)]
+    pub session_state: String,
+    #[serde(default)]
+    pub active_session_id: Option<u64>,
+    #[serde(default)]
+    pub trigger_key: String,
+    #[serde(default)]
+    pub hotkey_grabbed: bool,
+    #[serde(default)]
+    pub hotkey_used_fallback: bool,
+    #[serde(default)]
+    pub hotkey_detail: String,
+    #[serde(default)]
+    pub escape_grabbed: bool,
+    #[serde(default)]
+    pub audio_backend: String,
+    #[serde(default)]
+    pub hud_backend: String,
+    #[serde(default)]
+    pub focused_ime_active: bool,
+}
+
+/// CLI control action sent to a live running `voxflow-linux-daemon` over the Unix domain socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlAction {
+    Toggle,
+    Start,
+    Stop,
+    Cancel,
+}
+
+impl ControlAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Toggle => "toggle",
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Cancel => "cancel",
+        }
+    }
+}
+
+/// Acknowledgement returned by a live daemon after executing a [`ControlAction`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlResponse {
+    pub action: String,
+    pub session_state: String,
+    pub active_session_id: Option<u64>,
+}
+
+/// Structured live desktop health report returned by `--doctor`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoctorReport {
+    pub healthy: bool,
+    pub version: String,
+    pub socket_path: String,
+    pub daemon_reachable: bool,
+    pub daemon_pid: Option<u32>,
+    pub daemon_session_state: String,
+    pub display_server: String,
+    pub hud_backend: String,
+    pub trigger_key: String,
+    pub hotkey_grabbed: bool,
+    pub hotkey_used_fallback: bool,
+    pub hotkey_detail: String,
+    pub audio_backend_kind: String,
+    pub audio_device_name: String,
+    pub audio_live_rms_dbfs: f32,
+    pub audio_hardware_ok: bool,
+    pub models_ready: bool,
+    pub models_dir: String,
+    pub models_detail: String,
+    pub clipboard_ready: bool,
+    pub clipboard_backend: String,
+    pub xtest_ready: bool,
+    pub hardware_tier: String,
+    pub compute_backend: String,
 }
 
 /// Structured output returned by `--transcribe-wav`.
@@ -82,7 +169,93 @@ pub struct WavTranscriptionReport {
     pub compute_backend: String,
 }
 
-/// Collects zero-config host hardware capabilities, runtime tier profile, and lexicon status.
+fn read_event_frame<R: std::io::Read>(reader: &mut BufReader<R>) -> VoxResult<Option<IpcEvent>> {
+    use std::io::BufRead;
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .map_err(|e| VoxError::ContextUnavailable {
+            detail: format!("failed reading daemon reply: {e}"),
+        })?;
+    if n == 0 {
+        return Ok(None);
+    }
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let ev: IpcEvent = serde_json::from_str(trimmed).map_err(|e| VoxError::InvalidValue {
+        field: "ipc_event_json",
+        reason: format!("invalid daemon event JSON: {e}"),
+    })?;
+    Ok(Some(ev))
+}
+
+fn query_daemon_ipc(
+    socket_path: &Path,
+    request: &IpcRequest,
+    timeout: Duration,
+) -> VoxResult<IpcEvent> {
+    use std::io::Write;
+    let mut stream = UnixStream::connect(socket_path).map_err(|e| VoxError::ContextUnavailable {
+        detail: format!(
+            "voxflow-linux-daemon is not reachable at '{}' ({e})",
+            socket_path.display()
+        ),
+    })?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let mut payload = serde_json::to_vec(request).map_err(|e| VoxError::InvalidValue {
+        field: "ipc_request",
+        reason: e.to_string(),
+    })?;
+    payload.push(b'\n');
+    stream
+        .write_all(&payload)
+        .and_then(|()| stream.flush())
+        .map_err(|e| VoxError::ContextUnavailable {
+            detail: format!("failed writing request to daemon socket: {e}"),
+        })?;
+
+    let mut reader = BufReader::new(stream);
+    for _ in 0..256 {
+        let Some(ev) = read_event_frame(&mut reader)? else {
+            break;
+        };
+        if matches!(ev, IpcEvent::HudSnapshot { .. }) {
+            continue;
+        }
+        return Ok(ev);
+    }
+
+    Err(VoxError::ContextUnavailable {
+        detail: format!("daemon closed socket '{}' without reply", socket_path.display()),
+    })
+}
+
+fn is_daemon_alive_on_socket(socket_path: &Path) -> bool {
+    if !socket_path.exists() {
+        return false;
+    }
+    matches!(
+        query_daemon_ipc(socket_path, &IpcRequest::Ping, Duration::from_millis(500)),
+        Ok(IpcEvent::Pong)
+    )
+}
+
+fn detect_display_server_label() -> String {
+    let has_wl = env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    let has_x11 = env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+    match (has_wl, has_x11) {
+        (true, true) => "xwayland".to_owned(),
+        (true, false) => "wayland".to_owned(),
+        (false, true) => "x11".to_owned(),
+        (false, false) => "headless".to_owned(),
+    }
+}
+
+/// Collects zero-config host hardware capabilities, runtime tier profile, lexicon status, and live daemon state.
 pub fn query_local_status(socket_override: Option<&Path>) -> VoxResult<DaemonStatusSummary> {
     let (capabilities, profile) = auto_profile()?;
     let socket_path = resolve_socket_path(socket_override);
@@ -90,6 +263,57 @@ pub fn query_local_status(socket_override: Option<&Path>) -> VoxResult<DaemonSta
     let lexicon_entries = UserLexicon::load_from_path(&lexicon_path)
         .map(|l| l.entries().len())
         .unwrap_or(0);
+    let (configured_trigger, _) = resolve_trigger_key_config();
+
+    if let Ok(IpcEvent::StatusReport {
+        capabilities: live_caps,
+        profile: live_prof,
+        lexicon_path: live_lex_path,
+        lexicon_entries: live_lex_entries,
+        audio_backend,
+        hud_backend,
+        daemon_pid,
+        session_state,
+        active_session_id,
+        trigger_key,
+        hotkey_grabbed,
+        hotkey_used_fallback,
+        hotkey_detail,
+        escape_grabbed,
+        focused_ime_active,
+    }) = query_daemon_ipc(&socket_path, &IpcRequest::Status, Duration::from_millis(1500))
+    {
+        return Ok(DaemonStatusSummary {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            socket_path: socket_path.display().to_string(),
+            lexicon_path: live_lex_path,
+            lexicon_entries: live_lex_entries,
+            capabilities: live_caps,
+            profile: live_prof,
+            daemon_running: true,
+            daemon_pid: if daemon_pid > 0 { Some(daemon_pid) } else { None },
+            session_state,
+            active_session_id,
+            trigger_key,
+            hotkey_grabbed,
+            hotkey_used_fallback,
+            hotkey_detail,
+            escape_grabbed,
+            audio_backend,
+            hud_backend,
+            focused_ime_active,
+        });
+    }
+
+    let wl = env::var("WAYLAND_DISPLAY").ok();
+    let x11 = env::var("DISPLAY").ok();
+    let desk = env::var("XDG_CURRENT_DESKTOP").ok();
+    let offline_hud = classify_hud_backend(
+        wl.as_deref(),
+        x11.as_deref(),
+        desk.as_deref(),
+        false,
+    );
 
     Ok(DaemonStatusSummary {
         version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -98,6 +322,206 @@ pub fn query_local_status(socket_override: Option<&Path>) -> VoxResult<DaemonSta
         lexicon_entries,
         capabilities,
         profile,
+        daemon_running: false,
+        daemon_pid: None,
+        session_state: "offline".to_owned(),
+        active_session_id: None,
+        trigger_key: configured_trigger,
+        hotkey_grabbed: false,
+        hotkey_used_fallback: false,
+        hotkey_detail: "daemon not running".to_owned(),
+        escape_grabbed: false,
+        audio_backend: "offline".to_owned(),
+        hud_backend: offline_hud.as_str().to_owned(),
+        focused_ime_active: false,
+    })
+}
+
+/// Sends a live dictation control command (`--toggle`, `--start`, `--stop`, `--cancel`) to the running daemon.
+pub fn send_control_action(
+    socket_override: Option<&Path>,
+    action: ControlAction,
+) -> VoxResult<ControlResponse> {
+    let socket_path = resolve_socket_path(socket_override);
+    let request = match action {
+        ControlAction::Toggle => IpcRequest::Toggle {
+            timestamp_ms: None,
+            context: None,
+        },
+        ControlAction::Start => IpcRequest::Start {
+            timestamp_ms: None,
+            context: None,
+        },
+        ControlAction::Stop => IpcRequest::Stop { timestamp_ms: None },
+        ControlAction::Cancel => IpcRequest::Cancel { timestamp_ms: None },
+    };
+
+    match query_daemon_ipc(&socket_path, &request, Duration::from_secs(15))? {
+        IpcEvent::ControlAck {
+            op,
+            session_state,
+            active_session_id,
+        } => Ok(ControlResponse {
+            action: op,
+            session_state,
+            active_session_id,
+        }),
+        IpcEvent::Ack { op } => Ok(ControlResponse {
+            action: op,
+            session_state: "acknowledged".to_owned(),
+            active_session_id: None,
+        }),
+        IpcEvent::Error { message } => Err(VoxError::ContextUnavailable { detail: message }),
+        other => Err(VoxError::ContextUnavailable {
+            detail: format!("unexpected reply from daemon: {other:?}"),
+        }),
+    }
+}
+
+/// Executes a live Linux desktop readiness check (`--doctor`) covering daemon socket, X11/Wayland HUD,
+/// global hotkey grab, `HardwareCpal` microphone stream + live RMS, `ncnn` models, and GTK clipboard/XTest.
+pub fn run_doctor(socket_override: Option<&Path>) -> VoxResult<DoctorReport> {
+    let (_caps, profile) = auto_profile()?;
+    let socket_path = resolve_socket_path(socket_override);
+    let display_server = detect_display_server_label();
+
+    let wl = env::var("WAYLAND_DISPLAY").ok();
+    let x11 = env::var("DISPLAY").ok();
+    let desk = env::var("XDG_CURRENT_DESKTOP").ok();
+    let predicted_hud = classify_hud_backend(wl.as_deref(), x11.as_deref(), desk.as_deref(), false);
+
+    let (
+        daemon_reachable,
+        daemon_pid,
+        daemon_session_state,
+        hud_backend,
+        trigger_key,
+        hotkey_grabbed,
+        hotkey_used_fallback,
+        hotkey_detail,
+    ) = match query_daemon_ipc(&socket_path, &IpcRequest::Status, Duration::from_millis(1500)) {
+        Ok(IpcEvent::StatusReport {
+            hud_backend,
+            daemon_pid,
+            session_state,
+            trigger_key,
+            hotkey_grabbed,
+            hotkey_used_fallback,
+            hotkey_detail,
+            ..
+        }) => (
+            true,
+            if daemon_pid > 0 { Some(daemon_pid) } else { None },
+            session_state,
+            hud_backend,
+            trigger_key,
+            hotkey_grabbed,
+            hotkey_used_fallback,
+            if hotkey_detail.is_empty() && hotkey_grabbed {
+                "active on X11 root window".to_owned()
+            } else {
+                hotkey_detail
+            },
+        ),
+        _ => {
+            let hk_probe = X11HotkeyHandle::init_from_config();
+            let st = hk_probe.status();
+            let key = if st.active_shortcut != "none" && !st.active_shortcut.is_empty() {
+                st.active_shortcut.clone()
+            } else {
+                st.requested_shortcut.clone()
+            };
+            let detail = if st.grab_succeeded {
+                "shortcut available (daemon not currently running)".to_owned()
+            } else {
+                st.error_detail.clone()
+            };
+            drop(hk_probe);
+            (
+                false,
+                None,
+                "offline".to_owned(),
+                predicted_hud.as_str().to_owned(),
+                key,
+                st.grab_succeeded,
+                st.used_fallback,
+                detail,
+            )
+        }
+    };
+
+    let (audio_backend_kind, audio_device_name, audio_live_rms_dbfs, audio_hardware_ok) =
+        match AudioCaptureEngine::open_default_or_mock(Millis::new(300)) {
+            Ok(engine) => {
+                thread::sleep(Duration::from_millis(90));
+                let rms_db = engine.front_end().latest_rms_db().as_f32();
+                match engine.backend_kind() {
+                    CaptureBackendKind::HardwareCpal { device_name } => (
+                        "HardwareCpal".to_owned(),
+                        device_name.clone(),
+                        rms_db,
+                        true,
+                    ),
+                    CaptureBackendKind::HeadlessMock { reason } => (
+                        "HeadlessMock".to_owned(),
+                        reason.clone(),
+                        rms_db,
+                        false,
+                    ),
+                }
+            }
+            Err(err) => ("Error".to_owned(), err.to_string(), -96.0, false),
+        };
+
+    let (models_ready, models_dir, models_detail) = match discover_models_dir() {
+        Ok(dir) => match ModelBundlePaths::auto_discover(&profile) {
+            Ok(_) => (
+                true,
+                dir.display().to_string(),
+                "silero-vad + streaming-zipformer-small + sense-voice-int8 verified".to_owned(),
+            ),
+            Err(err) => (false, dir.display().to_string(), err.to_string()),
+        },
+        Err(err) => (false, String::new(), err.to_string()),
+    };
+
+    let (clipboard_ready, clipboard_backend) = probe_clipboard_readiness();
+    let xtest_ready = x11_has_xtest();
+
+    let hotkey_requirement_ok = hotkey_grabbed || display_server == "wayland";
+    let injection_requirement_ok =
+        clipboard_ready && (xtest_ready || display_server == "wayland");
+    let healthy = daemon_reachable
+        && models_ready
+        && audio_hardware_ok
+        && hotkey_requirement_ok
+        && injection_requirement_ok;
+
+    Ok(DoctorReport {
+        healthy,
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        socket_path: socket_path.display().to_string(),
+        daemon_reachable,
+        daemon_pid,
+        daemon_session_state,
+        display_server,
+        hud_backend,
+        trigger_key,
+        hotkey_grabbed,
+        hotkey_used_fallback,
+        hotkey_detail,
+        audio_backend_kind,
+        audio_device_name,
+        audio_live_rms_dbfs,
+        audio_hardware_ok,
+        models_ready,
+        models_dir,
+        models_detail,
+        clipboard_ready,
+        clipboard_backend,
+        xtest_ready,
+        hardware_tier: format!("{:?}", profile.tier),
+        compute_backend: format!("{:?}", profile.backend),
     })
 }
 
@@ -125,7 +549,11 @@ impl TextInjector for InMemoryCaptureSink {
         Ok(())
     }
 
-    fn commit_text(&mut self, final_text: &str, _replace_selection: bool) -> VoxResult<InjectionOutcome> {
+    fn commit_text(
+        &mut self,
+        final_text: &str,
+        _replace_selection: bool,
+    ) -> VoxResult<InjectionOutcome> {
         let mut guard = self.shared.lock().expect("capture sink mutex poisoned");
         guard.committed = Some(final_text.to_owned());
         Ok(InjectionOutcome::CommittedNativeIme)
@@ -152,7 +580,10 @@ impl OrchestratorObserver for InMemoryCaptureSink {
 /// Runs the full local DSP (`Butterworth 80Hz HPF` + `SpeechGatedAgc` + `SoftKneeLimiter`) +
 /// `ncnn` (`Silero VAD` + `StreamingZipformer` + `SenseVoiceSmall-INT8`) + `FastPolishEngine`
 /// + `VoxOrchestrator` pipeline on a `.wav` file.
-pub fn transcribe_wav_file(wav_path: &Path, app_id: Option<&str>) -> VoxResult<WavTranscriptionReport> {
+pub fn transcribe_wav_file(
+    wav_path: &Path,
+    app_id: Option<&str>,
+) -> VoxResult<WavTranscriptionReport> {
     let t_start = Instant::now();
     let (_caps, profile) = auto_profile()?;
     let mut pcm_16k = read_wav_16khz_mono(wav_path)?;
@@ -218,9 +649,7 @@ pub fn transcribe_wav_file(wav_path: &Path, app_id: Option<&str>) -> VoxResult<W
     orchestrator.trigger_up(Millis::new(clock_ms))?;
 
     let raw_transcript = match orchestrator.state() {
-        voxflow_core::VoxSessionState::CommittedWatch { raw_transcript, .. } => {
-            raw_transcript.text.clone()
-        }
+        VoxSessionState::CommittedWatch { raw_transcript, .. } => raw_transcript.text.clone(),
         _ => String::new(),
     };
 
@@ -250,6 +679,7 @@ type ClientWriter = Arc<Mutex<(UnixStream, WireFraming)>>;
 
 struct RouterShared {
     clients: HashMap<u64, ClientWriter>,
+    focused_ime_client: Option<u64>,
     active_ime_client: Option<u64>,
     active_session_id: u64,
     active_profile: AppContextProfile,
@@ -264,6 +694,7 @@ impl Default for RouterShared {
     fn default() -> Self {
         Self {
             clients: HashMap::new(),
+            focused_ime_client: None,
             active_ime_client: None,
             active_session_id: 0,
             active_profile: AppContextProfile::ProseDocument,
@@ -283,6 +714,9 @@ impl RouterShared {
         };
         let Some(writer_arc) = self.clients.get(&cid).cloned() else {
             self.active_ime_client = None;
+            if self.focused_ime_client == Some(cid) {
+                self.focused_ime_client = None;
+            }
             return false;
         };
         let mut guard = match writer_arc.lock() {
@@ -290,6 +724,9 @@ impl RouterShared {
             Err(_) => {
                 self.clients.remove(&cid);
                 self.active_ime_client = None;
+                if self.focused_ime_client == Some(cid) {
+                    self.focused_ime_client = None;
+                }
                 return false;
             }
         };
@@ -298,6 +735,9 @@ impl RouterShared {
             drop(guard);
             self.clients.remove(&cid);
             self.active_ime_client = None;
+            if self.focused_ime_client == Some(cid) {
+                self.focused_ime_client = None;
+            }
             return false;
         }
         true
@@ -338,6 +778,9 @@ impl RouterShared {
             self.clients.remove(&cid);
             if self.active_ime_client == Some(cid) {
                 self.active_ime_client = None;
+            }
+            if self.focused_ime_client == Some(cid) {
+                self.focused_ime_client = None;
             }
         }
     }
@@ -446,7 +889,7 @@ enum DaemonLoopMsg {
     },
 }
 
-fn prepare_unix_listener(socket_path: &Path) -> VoxResult<UnixListener> {
+fn prepare_unix_listener(socket_path: &Path) -> VoxResult<Option<UnixListener>> {
     if let Some(parent) = socket_path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| VoxError::ContextUnavailable {
@@ -456,14 +899,12 @@ fn prepare_unix_listener(socket_path: &Path) -> VoxResult<UnixListener> {
     }
 
     if socket_path.exists() {
+        if is_daemon_alive_on_socket(socket_path) {
+            return Ok(None);
+        }
         match UnixStream::connect(socket_path) {
             Ok(_) => {
-                return Err(VoxError::ContextUnavailable {
-                    detail: format!(
-                        "another voxflow-linux-daemon instance is already listening on '{}'",
-                        socket_path.display()
-                    ),
-                });
+                return Ok(None);
             }
             Err(_) => {
                 let _ = fs::remove_file(socket_path);
@@ -475,7 +916,7 @@ fn prepare_unix_listener(socket_path: &Path) -> VoxResult<UnixListener> {
         detail: format!("failed binding Unix socket '{}': {e}", socket_path.display()),
     })?;
     let _ = fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600));
-    Ok(listener)
+    Ok(Some(listener))
 }
 
 fn send_direct_reply(writer: &ClientWriter, event: &IpcEvent) {
@@ -494,7 +935,10 @@ fn persist_observations_to_lexicon(
     while let Some(obs) = orchestrator.pop_observation() {
         let before_count = lexicon.entries().len();
         let promoted: Option<_> = lexicon.observe_commit_edit(&obs);
-        if promoted.is_some() || lexicon.entries().len() != before_count || is_valid_observation(&obs) {
+        if promoted.is_some()
+            || lexicon.entries().len() != before_count
+            || is_valid_observation(&obs)
+        {
             mutated = true;
         }
     }
@@ -508,13 +952,115 @@ fn is_valid_observation(obs: &CommitObservation) -> bool {
     !obs.committed_text.is_empty() && !obs.edited_text.is_empty()
 }
 
-/// Runs the resident Linux voice IME daemon serving Unix domain socket IPC, PipeWire/ALSA mic capture,
-/// and the non-activating Wayland/X11 floating capsule HUD.
+fn format_session_state(state: &VoxSessionState) -> String {
+    match state {
+        VoxSessionState::Idle => "idle".to_owned(),
+        VoxSessionState::Capturing { mode, .. } => format!("capturing:{mode:?}"),
+        VoxSessionState::Polishing { .. } => "polishing".to_owned(),
+        VoxSessionState::Injecting { .. } => "injecting".to_owned(),
+        VoxSessionState::CommittedWatch { .. } => "committed_watch".to_owned(),
+        VoxSessionState::Notice { .. } => "notice".to_owned(),
+    }
+}
+
+fn bind_desktop_or_explicit_context(
+    router: &Arc<Mutex<RouterShared>>,
+    explicit_context: Option<IpcContextPayload>,
+) -> (AppContextProfile, SurroundingContext) {
+    let focused_ime = router
+        .lock()
+        .expect("router mutex poisoned")
+        .focused_ime_client;
+    let payload = explicit_context.unwrap_or_else(|| {
+        let win = x11_query_active_window();
+        x11_window_to_ipc_context(&win, focused_ime.is_some())
+    });
+    let (ctx_profile, surrounding) = payload.into_domain_context();
+    {
+        let mut guard = router.lock().expect("router mutex poisoned");
+        guard.active_ime_client = focused_ime;
+        guard.active_profile = ctx_profile.clone();
+        guard.active_is_secure = surrounding.is_secure_field;
+    }
+    (ctx_profile, surrounding)
+}
+
+fn sync_router_session_id(orchestrator: &VoxOrchestrator, router: &Arc<Mutex<RouterShared>>) {
+    if let Some(sid) = orchestrator.state().active_session_id() {
+        let mut guard = router.lock().expect("router mutex poisoned");
+        guard.active_session_id = sid.as_u64();
+    }
+}
+
+fn drain_live_audio_into_orchestrator(
+    live_audio: &mut Option<AudioCaptureEngine>,
+    last_audio_backend: &mut String,
+    pcm_drain_buf: &mut [f32],
+    orchestrator: &mut VoxOrchestrator,
+    now: Millis,
+) {
+    let Some(ref engine) = *live_audio else {
+        return;
+    };
+    let fe = engine.front_end();
+    if fe.is_device_lost() {
+        let _ = orchestrator.mic_disconnected(now);
+        *live_audio = None;
+        *last_audio_backend = "closed_device_lost".to_owned();
+        return;
+    }
+    loop {
+        let popped = fe.ring.pop_samples(pcm_drain_buf);
+        if popped == 0 {
+            break;
+        }
+        let bars = fe.step_waveform_bars(0.016);
+        orchestrator.set_custom_meter_bars(Some(bars));
+        let _ = orchestrator.push_audio(
+            &pcm_drain_buf[..popped],
+            SampleRateHz::PCM_16KHZ,
+            now,
+        );
+    }
+}
+
+fn seal_and_commit_active_capture(
+    orchestrator: &mut VoxOrchestrator,
+    at: Millis,
+) -> VoxResult<()> {
+    let mode_opt = match orchestrator.state() {
+        VoxSessionState::Capturing { mode, .. } => Some(*mode),
+        _ => None,
+    };
+    let Some(mode) = mode_opt else {
+        return Ok(());
+    };
+    if mode == TriggerMode::PushToTalk {
+        orchestrator.trigger_up(at)?;
+        if matches!(orchestrator.state(), VoxSessionState::Capturing { .. }) {
+            orchestrator.enter_pressed(at)?;
+        }
+    } else {
+        orchestrator.enter_pressed(at)?;
+    }
+    Ok(())
+}
+
+/// Runs the resident Linux voice IME daemon serving Unix domain socket IPC, X11 global hotkeys,
+/// PipeWire/PulseAudio/ALSA mic capture, and the non-activating Wayland/X11 floating capsule HUD.
 pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResult<()> {
+    let socket_path = resolve_socket_path(socket_override);
+    if is_daemon_alive_on_socket(&socket_path) {
+        return Ok(());
+    }
+
+    let Some(listener) = prepare_unix_listener(&socket_path)? else {
+        return Ok(());
+    };
+
     install_signal_handlers();
 
     let (capabilities, profile) = auto_profile()?;
-    let socket_path = resolve_socket_path(socket_override);
     let lexicon_path = resolve_lexicon_path();
     let mut lexicon = UserLexicon::load_from_path(&lexicon_path).unwrap_or_default();
 
@@ -526,6 +1072,8 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
     let hud_backend = hud_handle
         .as_ref()
         .map_or(LinuxHudBackend::HeadlessNone, DesktopHudHandle::backend);
+
+    let hotkey_handle = X11HotkeyHandle::init_from_config();
 
     let vad = NcnnSileroVad::from_profile(&profile)?;
     let speech = NcnnSpeechEngine::from_profile(profile.clone())?;
@@ -550,7 +1098,6 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
         .build();
     orchestrator.set_lexicon(lexicon.entries().to_vec())?;
 
-    let listener = prepare_unix_listener(&socket_path)?;
     let (tx, rx) = mpsc::channel::<DaemonLoopMsg>();
     let accept_tx = tx.clone();
     let socket_cleanup_path: PathBuf = socket_path.clone();
@@ -610,14 +1157,84 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
     let mut last_audio_backend = "closed_idle".to_owned();
     let mut pcm_drain_buf = vec![0.0_f32; 2_048];
     let mut external_wav_fed_in_session = false;
+    let mut x11_press_anchor: Option<(u64, u64)> = None;
 
     while !SHUTDOWN_SIGNALED.load(Ordering::Acquire) {
-        let msg_opt = rx.recv_timeout(Duration::from_millis(16)).ok();
+        let msg_opt = rx.recv_timeout(Duration::from_millis(8)).ok();
         let mut queued = Vec::new();
         if let Some(first) = msg_opt {
             queued.push(first);
             while let Ok(more) = rx.try_recv() {
                 queued.push(more);
+            }
+        }
+
+        while let Some(hk_ev) = hotkey_handle.poll_event() {
+            let now_ms = epoch.elapsed().as_millis() as u64;
+            match hk_ev.kind {
+                HotkeyEventKind::Escape => {
+                    x11_press_anchor = None;
+                    let _ = orchestrator.cancel(Millis::new(now_ms));
+                    hotkey_handle.set_escape_grab(false);
+                }
+                HotkeyEventKind::TriggerDown => {
+                    let (ctx_profile, surrounding) = bind_desktop_or_explicit_context(&router, None);
+                    external_wav_fed_in_session = false;
+                    x11_press_anchor = Some((hk_ev.x11_time_ms, now_ms));
+                    let _ = orchestrator.trigger_down(Millis::new(now_ms), ctx_profile, surrounding);
+                    sync_router_session_id(&orchestrator, &router);
+                }
+                HotkeyEventKind::TriggerUp => {
+                    let release_ms = if let Some((press_x11, press_daemon)) = x11_press_anchor.take() {
+                        if hk_ev.x11_time_ms >= press_x11
+                            && (hk_ev.x11_time_ms - press_x11) < 600_000
+                        {
+                            press_daemon
+                                .saturating_add(hk_ev.x11_time_ms - press_x11)
+                                .max(now_ms)
+                        } else {
+                            now_ms
+                        }
+                    } else {
+                        now_ms
+                    };
+                    drain_live_audio_into_orchestrator(
+                        &mut live_audio,
+                        &mut last_audio_backend,
+                        &mut pcm_drain_buf,
+                        &mut orchestrator,
+                        Millis::new(release_ms),
+                    );
+                    let _ = orchestrator.trigger_up(Millis::new(release_ms));
+                }
+            }
+        }
+
+        let tray_cancels = take_tray_cancel_requests();
+        if tray_cancels > 0 {
+            let now_ms = epoch.elapsed().as_millis() as u64;
+            x11_press_anchor = None;
+            let _ = orchestrator.cancel(Millis::new(now_ms));
+        }
+
+        let tray_toggles = take_tray_toggle_requests();
+        for _ in 0..tray_toggles {
+            let now_ms = epoch.elapsed().as_millis() as u64;
+            let at = Millis::new(now_ms);
+            if matches!(orchestrator.state(), VoxSessionState::Capturing { .. }) {
+                drain_live_audio_into_orchestrator(
+                    &mut live_audio,
+                    &mut last_audio_backend,
+                    &mut pcm_drain_buf,
+                    &mut orchestrator,
+                    at,
+                );
+                let _ = seal_and_commit_active_capture(&mut orchestrator, at);
+            } else {
+                let (ctx_profile, surrounding) = bind_desktop_or_explicit_context(&router, None);
+                external_wav_fed_in_session = false;
+                let _ = orchestrator.swipe_up_lock(at, ctx_profile, surrounding);
+                sync_router_session_id(&orchestrator, &router);
             }
         }
 
@@ -633,6 +1250,9 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                     {
                         let mut guard = router.lock().expect("router mutex poisoned");
                         guard.clients.remove(&client_id);
+                        if guard.focused_ime_client == Some(client_id) {
+                            guard.focused_ime_client = None;
+                        }
                         if guard.active_ime_client == Some(client_id) {
                             guard.active_ime_client = None;
                             was_active = true;
@@ -652,11 +1272,7 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                         guard.1 = framing;
                     }
                     match request {
-                        IpcRequest::Hello { client_kind, .. } => {
-                            if client_kind == "fcitx5" || client_kind == "ibus" {
-                                let mut guard = router.lock().expect("router mutex poisoned");
-                                guard.active_ime_client = Some(client_id);
-                            }
+                        IpcRequest::Hello { .. } => {
                             send_direct_reply(
                                 &writer,
                                 &IpcEvent::Welcome {
@@ -669,10 +1285,14 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                         }
                         IpcRequest::FocusIn { .. } => {
                             let mut guard = router.lock().expect("router mutex poisoned");
+                            guard.focused_ime_client = Some(client_id);
                             guard.active_ime_client = Some(client_id);
                         }
                         IpcRequest::FocusOut { .. } => {
                             let mut guard = router.lock().expect("router mutex poisoned");
+                            if guard.focused_ime_client == Some(client_id) {
+                                guard.focused_ime_client = None;
+                            }
                             if guard.active_ime_client == Some(client_id)
                                 && !orchestrator.is_mic_active()
                             {
@@ -684,8 +1304,10 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                             context,
                         } => {
                             let at = Millis::new(timestamp_ms.unwrap_or(now_ms));
-                            let (ctx_profile, surrounding): (AppContextProfile, SurroundingContext) =
-                                context.into_domain_context();
+                            let (ctx_profile, surrounding): (
+                                AppContextProfile,
+                                SurroundingContext,
+                            ) = context.into_domain_context();
                             {
                                 let mut guard = router.lock().expect("router mutex poisoned");
                                 guard.active_ime_client = Some(client_id);
@@ -703,13 +1325,17 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                                     },
                                 );
                             }
-                            if let Some(sid) = orchestrator.state().active_session_id() {
-                                let mut guard = router.lock().expect("router mutex poisoned");
-                                guard.active_session_id = sid.as_u64();
-                            }
+                            sync_router_session_id(&orchestrator, &router);
                         }
                         IpcRequest::TriggerUp { timestamp_ms } => {
                             let at = Millis::new(timestamp_ms.unwrap_or(now_ms));
+                            drain_live_audio_into_orchestrator(
+                                &mut live_audio,
+                                &mut last_audio_backend,
+                                &mut pcm_drain_buf,
+                                &mut orchestrator,
+                                at,
+                            );
                             if let Err(err) = orchestrator.trigger_up(at) {
                                 send_direct_reply(
                                     &writer,
@@ -723,13 +1349,141 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                             let at = Millis::new(timestamp_ms.unwrap_or(now_ms));
                             let _ = orchestrator.trigger_double_tap(at);
                         }
+                        IpcRequest::Toggle {
+                            timestamp_ms,
+                            context,
+                        } => {
+                            let at = Millis::new(timestamp_ms.unwrap_or(now_ms));
+                            let res = if matches!(
+                                orchestrator.state(),
+                                VoxSessionState::Capturing { .. }
+                            ) {
+                                drain_live_audio_into_orchestrator(
+                                    &mut live_audio,
+                                    &mut last_audio_backend,
+                                    &mut pcm_drain_buf,
+                                    &mut orchestrator,
+                                    at,
+                                );
+                                seal_and_commit_active_capture(&mut orchestrator, at)
+                            } else {
+                                let (ctx_profile, surrounding) =
+                                    bind_desktop_or_explicit_context(&router, context);
+                                external_wav_fed_in_session = false;
+                                let r = orchestrator
+                                    .swipe_up_lock(at, ctx_profile, surrounding)
+                                    .map(|_| ());
+                                sync_router_session_id(&orchestrator, &router);
+                                r
+                            };
+                            match res {
+                                Ok(()) => send_direct_reply(
+                                    &writer,
+                                    &IpcEvent::ControlAck {
+                                        op: "toggle".to_owned(),
+                                        session_state: format_session_state(orchestrator.state()),
+                                        active_session_id: orchestrator
+                                            .state()
+                                            .active_session_id()
+                                            .map(|s| s.as_u64()),
+                                    },
+                                ),
+                                Err(err) => send_direct_reply(
+                                    &writer,
+                                    &IpcEvent::Error {
+                                        message: err.to_string(),
+                                    },
+                                ),
+                            }
+                        }
+                        IpcRequest::Start {
+                            timestamp_ms,
+                            context,
+                        } => {
+                            let at = Millis::new(timestamp_ms.unwrap_or(now_ms));
+                            let (ctx_profile, surrounding) =
+                                bind_desktop_or_explicit_context(&router, context);
+                            if !matches!(orchestrator.state(), VoxSessionState::Capturing { .. }) {
+                                external_wav_fed_in_session = false;
+                            }
+                            match orchestrator.swipe_up_lock(at, ctx_profile, surrounding) {
+                                Ok(_) => {
+                                    sync_router_session_id(&orchestrator, &router);
+                                    send_direct_reply(
+                                        &writer,
+                                        &IpcEvent::ControlAck {
+                                            op: "start".to_owned(),
+                                            session_state: format_session_state(
+                                                orchestrator.state(),
+                                            ),
+                                            active_session_id: orchestrator
+                                                .state()
+                                                .active_session_id()
+                                                .map(|s| s.as_u64()),
+                                        },
+                                    );
+                                }
+                                Err(err) => send_direct_reply(
+                                    &writer,
+                                    &IpcEvent::Error {
+                                        message: err.to_string(),
+                                    },
+                                ),
+                            }
+                        }
+                        IpcRequest::Stop { timestamp_ms } => {
+                            let at = Millis::new(timestamp_ms.unwrap_or(now_ms));
+                            drain_live_audio_into_orchestrator(
+                                &mut live_audio,
+                                &mut last_audio_backend,
+                                &mut pcm_drain_buf,
+                                &mut orchestrator,
+                                at,
+                            );
+                            match seal_and_commit_active_capture(&mut orchestrator, at) {
+                                Ok(()) => send_direct_reply(
+                                    &writer,
+                                    &IpcEvent::ControlAck {
+                                        op: "stop".to_owned(),
+                                        session_state: format_session_state(orchestrator.state()),
+                                        active_session_id: orchestrator
+                                            .state()
+                                            .active_session_id()
+                                            .map(|s| s.as_u64()),
+                                    },
+                                ),
+                                Err(err) => send_direct_reply(
+                                    &writer,
+                                    &IpcEvent::Error {
+                                        message: err.to_string(),
+                                    },
+                                ),
+                            }
+                        }
                         IpcRequest::Enter { timestamp_ms } => {
                             let at = Millis::new(timestamp_ms.unwrap_or(now_ms));
+                            drain_live_audio_into_orchestrator(
+                                &mut live_audio,
+                                &mut last_audio_backend,
+                                &mut pcm_drain_buf,
+                                &mut orchestrator,
+                                at,
+                            );
                             let _ = orchestrator.enter_pressed(at);
                         }
                         IpcRequest::Cancel { timestamp_ms } => {
                             let at = Millis::new(timestamp_ms.unwrap_or(now_ms));
+                            x11_press_anchor = None;
                             let _ = orchestrator.cancel(at);
+                            hotkey_handle.set_escape_grab(false);
+                            send_direct_reply(
+                                &writer,
+                                &IpcEvent::ControlAck {
+                                    op: "cancel".to_owned(),
+                                    session_state: format_session_state(orchestrator.state()),
+                                    active_session_id: None,
+                                },
+                            );
                         }
                         IpcRequest::Undo { timestamp_ms } => {
                             let at = Millis::new(timestamp_ms.unwrap_or(now_ms));
@@ -785,6 +1539,19 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                             }
                         }
                         IpcRequest::Status => {
+                            let hk_status = hotkey_handle.status();
+                            let trigger_key = if hk_status.active_shortcut != "none"
+                                && !hk_status.active_shortcut.is_empty()
+                            {
+                                hk_status.active_shortcut
+                            } else {
+                                hk_status.requested_shortcut
+                            };
+                            let focused_ime_active = router
+                                .lock()
+                                .expect("router mutex poisoned")
+                                .focused_ime_client
+                                .is_some();
                             send_direct_reply(
                                 &writer,
                                 &IpcEvent::StatusReport {
@@ -794,6 +1561,18 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                                     lexicon_entries: lexicon.entries().len(),
                                     audio_backend: last_audio_backend.clone(),
                                     hud_backend: hud_backend.as_str().to_owned(),
+                                    daemon_pid: std::process::id(),
+                                    session_state: format_session_state(orchestrator.state()),
+                                    active_session_id: orchestrator
+                                        .state()
+                                        .active_session_id()
+                                        .map(|s| s.as_u64()),
+                                    trigger_key,
+                                    hotkey_grabbed: hk_status.grab_succeeded,
+                                    hotkey_used_fallback: hk_status.used_fallback,
+                                    hotkey_detail: hk_status.error_detail,
+                                    escape_grabbed: hk_status.escape_grabbed,
+                                    focused_ime_active,
                                 },
                             );
                         }
@@ -832,28 +1611,13 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                 }
             }
 
-            if let Some(ref engine) = live_audio {
-                let fe = engine.front_end();
-                if fe.is_device_lost() {
-                    let _ = orchestrator.mic_disconnected(now);
-                    live_audio = None;
-                    last_audio_backend = "closed_device_lost".to_owned();
-                } else {
-                    loop {
-                        let popped = fe.ring.pop_samples(&mut pcm_drain_buf);
-                        if popped == 0 {
-                            break;
-                        }
-                        let bars = fe.step_waveform_bars(0.016);
-                        orchestrator.set_custom_meter_bars(Some(bars));
-                        let _ = orchestrator.push_audio(
-                            &pcm_drain_buf[..popped],
-                            SampleRateHz::PCM_16KHZ,
-                            now,
-                        );
-                    }
-                }
-            }
+            drain_live_audio_into_orchestrator(
+                &mut live_audio,
+                &mut last_audio_backend,
+                &mut pcm_drain_buf,
+                &mut orchestrator,
+                now,
+            );
         } else if live_audio.is_some() {
             live_audio = None;
             external_wav_fed_in_session = false;
@@ -862,6 +1626,12 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
 
         let _ = orchestrator.tick_timer(now);
         persist_observations_to_lexicon(&mut orchestrator, &mut lexicon, &lexicon_path);
+
+        let want_escape_grab = matches!(
+            orchestrator.state(),
+            VoxSessionState::Capturing { .. } | VoxSessionState::Polishing { .. }
+        );
+        hotkey_handle.set_escape_grab(want_escape_grab);
 
         if let Some(ref hud) = hud_handle {
             let pending_snap = {
@@ -876,10 +1646,11 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
             if let Some(ref snap) = pending_snap {
                 let _ = hud.apply_snapshot(snap, orchestrator.state());
             }
-            hud.pump_events();
         }
+        desktop_pump_events();
     }
 
+    hotkey_handle.set_escape_grab(false);
     let _ = fs::remove_file(&socket_cleanup_path);
     Ok(())
 }

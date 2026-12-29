@@ -163,9 +163,28 @@ impl IpcContextPayload {
             self.locale
         };
 
+        let app_low = self.app_name.trim().to_ascii_lowercase();
+        let id_low = self.app_id.trim().to_ascii_lowercase();
+        let title_low = self.window_title.trim().to_ascii_lowercase();
+        let normalized_app_id = if id_low.is_empty()
+            && (matches!(
+                app_low.as_str(),
+                "code" | "code-oss" | "code-insiders" | "codium" | "vscodium"
+            ) || title_low.contains("visual studio code"))
+        {
+            "com.microsoft.VSCode".to_owned()
+        } else if matches!(
+            id_low.as_str(),
+            "code" | "code-oss" | "code-insiders" | "codium"
+        ) {
+            "com.microsoft.VSCode".to_owned()
+        } else {
+            self.app_id.clone()
+        };
+
         let raw_surrounding = SurroundingContext {
             app_name: self.app_name.clone(),
-            app_id: self.app_id.clone(),
+            app_id: normalized_app_id,
             window_title: self.window_title.clone(),
             locale,
             chinese_script: None,
@@ -248,6 +267,22 @@ pub enum IpcRequest {
         #[serde(default)]
         timestamp_ms: Option<u64>,
     },
+    Toggle {
+        #[serde(default)]
+        timestamp_ms: Option<u64>,
+        #[serde(default)]
+        context: Option<IpcContextPayload>,
+    },
+    Start {
+        #[serde(default)]
+        timestamp_ms: Option<u64>,
+        #[serde(default)]
+        context: Option<IpcContextPayload>,
+    },
+    Stop {
+        #[serde(default)]
+        timestamp_ms: Option<u64>,
+    },
     Enter {
         #[serde(default)]
         timestamp_ms: Option<u64>,
@@ -298,7 +333,7 @@ pub enum IpcEvent {
     },
     ClearPreedit {
         session_id: u64,
-    },
+        },
     CommitText {
         session_id: u64,
         text: String,
@@ -324,6 +359,30 @@ pub enum IpcEvent {
         lexicon_entries: usize,
         audio_backend: String,
         hud_backend: String,
+        #[serde(default)]
+        daemon_pid: u32,
+        #[serde(default)]
+        session_state: String,
+        #[serde(default)]
+        active_session_id: Option<u64>,
+        #[serde(default)]
+        trigger_key: String,
+        #[serde(default)]
+        hotkey_grabbed: bool,
+        #[serde(default)]
+        hotkey_used_fallback: bool,
+        #[serde(default)]
+        hotkey_detail: String,
+        #[serde(default)]
+        escape_grabbed: bool,
+        #[serde(default)]
+        focused_ime_active: bool,
+    },
+    ControlAck {
+        op: String,
+        session_state: String,
+        #[serde(default)]
+        active_session_id: Option<u64>,
     },
     Pong,
     Ack {

@@ -79,6 +79,7 @@ let package = Package(
                 .unsafeFlags(["-I\(ffiIncludePath)"])
             ],
             linkerSettings: [
+                .linkedFramework("Accelerate"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("InputMethodKit"),

@@ -1,10 +1,219 @@
 import AppKit
+@preconcurrency import ApplicationServices
 import CoreMLANEBridge
+import Darwin
+import Foundation
 import InputMethodKit
 import RustCoreBridge
 import SwiftUI
 
-/// AppKit delegate registering `IMKServer`, listening for Launchpad companion notifications, and auto-opening the Welcome window on install or first run.
+/// Pre-GUI command-line diagnostic (`--doctor`) and `DistributedNotificationCenter` IPC dispatcher (`--toggle`, `--start`, `--stop`, `--cancel`).
+public enum VoxFlowCLI {
+    /// Intercepts CLI diagnostic and IPC control flags before `NSApplication` or `IMKServer` starts.
+    nonisolated public static func handleCommandLineIfRequested(arguments: [String]) -> Int32? {
+        for rawArg in arguments.dropFirst() {
+            switch rawArg {
+            case "--doctor", "doctor":
+                print(buildDoctorReport())
+                _ = fflush(stdout)
+                return 0
+            case "--toggle", "toggle":
+                postCLICommand("toggle")
+                return 0
+            case "--start", "start":
+                postCLICommand("start")
+                return 0
+            case "--stop", "stop":
+                postCLICommand("stop")
+                return 0
+            case "--cancel", "cancel":
+                postCLICommand("cancel")
+                return 0
+            case "--help", "-h":
+                print("Usage: VoxFlowMac [--doctor | --toggle | --start | --stop | --cancel | --open-welcome]")
+                _ = fflush(stdout)
+                return 0
+            default:
+                continue
+            }
+        }
+        return nil
+    }
+
+    /// Posts an immediate `com.voxflow.macos.cliCommand` notification to the live `VoxFlowMac` agent.
+    nonisolated public static func postCLICommand(_ command: String) {
+        DistributedNotificationCenter.default().postNotificationName(
+            VoxFlowCoordinator.cliCommandNotificationName,
+            object: nil,
+            userInfo: ["cmd": command],
+            deliverImmediately: true
+        )
+        _ = CFRunLoopRunInMode(CFRunLoopMode.defaultMode, 0.03, false)
+    }
+
+    /// Builds a machine-parseable and human-readable 10-line macOS health report.
+    nonisolated public static func buildDoctorReport(
+        bundle: Bundle = .main,
+        defaults: UserDefaults = .standard,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String {
+        let shortVer = (bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.1.8"
+        let buildVer = (bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "9"
+        let bundlePath = bundle.bundleURL.standardizedFileURL.path
+
+        let runningPIDs = findOtherRunningVoxFlowPIDs()
+        let runningPIDsText = runningPIDs.isEmpty
+            ? "none"
+            : runningPIDs.map(String.init).joined(separator: ",")
+
+        let staleBundles = detectStaleUserBundles()
+        let staleBundlesText = staleBundles.isEmpty ? "none" : staleBundles.joined(separator: ",")
+
+        let profile = ANEHardwareProfile.probeCurrentHost()
+        let hasANE = CoreMLANERunner.hostHasNeuralEngineComputeDevice
+        let coremlReady = VoxFlowCoordinator.hasInstalledCoreMLModels()
+        let ncnnReady = VoxFlowCoordinator.hasInstalledMultilingualModels()
+
+        let backendLabel: String
+        #if arch(arm64)
+        if hasANE && coremlReady {
+            backendLabel = "coreml_ane (\(profile.chipGeneration.rawValue))"
+        } else if ncnnReady {
+            backendLabel = "ncnn_simd (\(profile.chipGeneration.rawValue))"
+        } else if hasANE {
+            backendLabel = "coreml_ane_models_missing (\(profile.chipGeneration.rawValue))"
+        } else {
+            backendLabel = "speech_framework_fallback (\(profile.chipGeneration.rawValue))"
+        }
+        #else
+        if ncnnReady {
+            backendLabel = "ncnn_simd (\(profile.chipGeneration.rawValue))"
+        } else {
+            backendLabel = "speech_framework_fallback (\(profile.chipGeneration.rawValue))"
+        }
+        #endif
+
+        let micPerm = AudioCaptureEngine.systemMicrophoneAuthorizationLabel
+        let axTrusted = AXIsProcessTrusted()
+        let shortcut = MacTriggerShortcut.load(from: defaults, environment: environment)
+        let hotkeyHealth = GlobalFnTrigger.probeHotKeyHealthForDoctor(
+            shortcut: shortcut,
+            hasRunningAgentInstance: !runningPIDs.isEmpty
+        )
+
+        return [
+            "version: \(shortVer) (\(buildVer))",
+            "bundle_path: \(bundlePath)",
+            "running_pids: \(runningPIDsText)",
+            "stale_user_bundles: \(staleBundlesText)",
+            "speech_engine_backend: \(backendLabel)",
+            "coreml_models_ready: \(coremlReady)",
+            "ncnn_models_ready: \(ncnnReady)",
+            "mic_permission: \(micPerm)",
+            "accessibility_trusted: \(axTrusted)",
+            "trigger_shortcut: \(shortcut.shortLabel) (\(hotkeyHealth))"
+        ].joined(separator: "\n")
+    }
+
+    /// Terminates stale legacy-bundle processes or forwards `--open-welcome` to an already-running primary agent instance.
+    @MainActor
+    public static func enforceSingleInstanceOrForward(arguments: [String]) -> Bool {
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let selfBundlePath = Bundle.main.bundleURL.standardizedFileURL.path
+        let systemBundlePath = "/Library/Input Methods/VoxFlow.app"
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: "com.voxflow.inputmethod.macos")
+            .filter { $0.processIdentifier != selfPID && !$0.isTerminated }
+
+        var shouldExitBecausePrimaryAlreadyAlive = false
+        for other in running {
+            let otherPath = other.bundleURL?.standardizedFileURL.path ?? ""
+            if !otherPath.isEmpty && otherPath != selfBundlePath {
+                if selfBundlePath == systemBundlePath || !FileManager.default.fileExists(atPath: otherPath) {
+                    if !other.terminate() {
+                        _ = other.forceTerminate()
+                    }
+                    _ = CFRunLoopRunInMode(CFRunLoopMode.defaultMode, 0.15, false)
+                } else if otherPath == systemBundlePath {
+                    shouldExitBecausePrimaryAlreadyAlive = true
+                }
+            } else {
+                shouldExitBecausePrimaryAlreadyAlive = true
+            }
+        }
+
+        if shouldExitBecausePrimaryAlreadyAlive {
+            if arguments.contains("--open-welcome") {
+                DistributedNotificationCenter.default().postNotificationName(
+                    VoxFlowCoordinator.openWelcomeNotificationName,
+                    object: nil,
+                    userInfo: nil,
+                    deliverImmediately: true
+                )
+                _ = CFRunLoopRunInMode(CFRunLoopMode.defaultMode, 0.03, false)
+            }
+            return true
+        }
+        return false
+    }
+
+    nonisolated private static func findOtherRunningVoxFlowPIDs() -> [pid_t] {
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        var pids = Set<pid_t>()
+
+        for app in NSRunningApplication.runningApplications(withBundleIdentifier: "com.voxflow.inputmethod.macos")
+        where app.processIdentifier != selfPID && !app.isTerminated {
+            pids.insert(app.processIdentifier)
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        proc.arguments = ["-x", "VoxFlowMac"]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        if (try? proc.run()) != nil {
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            if let out = String(data: data, encoding: .utf8) {
+                for line in out.split(whereSeparator: \.isNewline) {
+                    if let parsed = Int32(line.trimmingCharacters(in: .whitespaces)), parsed != selfPID, parsed > 0 {
+                        pids.insert(parsed)
+                    }
+                }
+            }
+        }
+        return pids.sorted()
+    }
+
+    nonisolated private static func detectStaleUserBundles() -> [String] {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: "/Library/Input Methods/VoxFlow.app") else {
+            return []
+        }
+        let home = fm.homeDirectoryForCurrentUser
+        let candidates = [
+            home.appendingPathComponent("Library/Input Methods/VoxFlow.app", isDirectory: true).path,
+            home.appendingPathComponent("Applications/VoxFlow.app", isDirectory: true).path
+        ]
+        return candidates.filter { fm.fileExists(atPath: $0) }
+    }
+}
+
+@main
+enum VoxFlowEntrypoint {
+    @MainActor
+    static func main() {
+        if let exitCode = VoxFlowCLI.handleCommandLineIfRequested(arguments: CommandLine.arguments) {
+            Darwin.exit(exitCode)
+        }
+        if VoxFlowCLI.enforceSingleInstanceOrForward(arguments: CommandLine.arguments) {
+            Darwin.exit(0)
+        }
+        VoxFlowMacApp.main()
+    }
+}
+
+/// AppKit delegate registering `IMKServer`, listening for Launchpad and CLI IPC notifications, and auto-opening the Welcome window on install or first run.
 @MainActor
 public final class VoxFlowAppDelegate: NSObject, NSApplicationDelegate {
     private var imkServer: IMKServer?
@@ -23,13 +232,22 @@ public final class VoxFlowAppDelegate: NSObject, NSApplicationDelegate {
             suspensionBehavior: .deliverImmediately
         )
 
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(handleDistributedCLICommand(_:)),
+            name: VoxFlowCoordinator.cliCommandNotificationName,
+            object: nil,
+            suspensionBehavior: .deliverImmediately
+        )
+
         let coordinator = VoxFlowCoordinator.shared
         coordinator.bootstrapAsync()
 
         let requestedViaArg = CommandLine.arguments.contains("--open-welcome")
+        let suppressAutoWelcome = ProcessInfo.processInfo.environment["VOXFLOW_SUPPRESS_WELCOME"] == "1"
         let onboardingIncomplete = !UserDefaults.standard.bool(forKey: "com.voxflow.macos.welcomeCompleted")
         let missingPermissions = !coordinator.audioEngine.isMicrophoneAuthorized || !AXIsProcessTrusted()
-        if requestedViaArg || onboardingIncomplete || missingPermissions {
+        if requestedViaArg || (!suppressAutoWelcome && (onboardingIncomplete || missingPermissions)) {
             Task { @MainActor in
                 _ = coordinator.openWelcomeWindow()
             }
@@ -46,10 +264,16 @@ public final class VoxFlowAppDelegate: NSObject, NSApplicationDelegate {
             _ = VoxFlowCoordinator.shared.openWelcomeWindow()
         }
     }
+
+    @objc nonisolated private func handleDistributedCLICommand(_ notification: Notification) {
+        guard let rawCommand = notification.userInfo?["cmd"] as? String else { return }
+        Task { @MainActor in
+            _ = VoxFlowCoordinator.shared.handleCLICommand(rawCommand)
+        }
+    }
 }
 
-/// Zero-config macOS 15+ Voice Input Method entry point (`MenuBarExtra` + AppKit-managed Welcome sandbox window).
-@main
+/// Zero-config macOS 15+ Voice Input Method SwiftUI application (`MenuBarExtra` + AppKit-managed Welcome sandbox window).
 public struct VoxFlowMacApp: App {
     @NSApplicationDelegateAdaptor(VoxFlowAppDelegate.self) private var appDelegate
     @State private var coordinator = VoxFlowCoordinator.shared
@@ -93,8 +317,18 @@ struct VoxMenuBarDropdownView: View {
         let micAuthorized = coordinator.isMicrophoneAuthorized && coordinator.audioEngine.isMicrophoneAuthorized
         let axTrusted = coordinator.isAccessibilityTrusted && coordinator.axInjector.isAccessibilityTrusted
 
-        Button(isCapturing ? "Stop Dictation (Esc)" : coordinator.triggerShortcut.menuStartHandsFreeTitle) {
-            coordinator.toggleHandsFreeFromMenu()
+        if isCapturing {
+            Button("Finish & Paste Dictation (↩)") {
+                coordinator.finishDictationFromMenu()
+            }
+
+            Button("Cancel Dictation (Esc)") {
+                coordinator.cancelDictationFromMenu()
+            }
+        } else {
+            Button(coordinator.triggerShortcut.menuStartHandsFreeTitle) {
+                coordinator.toggleHandsFreeFromMenu()
+            }
         }
 
         if !micAuthorized || !axTrusted {

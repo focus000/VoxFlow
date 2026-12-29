@@ -18,9 +18,9 @@ permissions:
 
 jobs:
   macos:
-    name: macOS 15+ install.sh (.pkg + CoreML ANE & ncnn bundles)
+    name: macOS 15+ install.sh (.pkg + CoreML ANE & ncnn bundles + Aqua E2E)
     runs-on: macos-26-intel
-    timeout-minutes: 15
+    timeout-minutes: 25
     env:
       VOXFLOW_VERSION: ${{ inputs.version }}
     steps:
@@ -42,13 +42,17 @@ jobs:
           printf 'Resolved tag: %s\n' "${TAG}"
           echo "VOXFLOW_TAG=${TAG}" >> "${GITHUB_ENV}"
 
-      - name: Install from stdin like curl | sh (x86_64 ncnn path)
-        run: sh < install.sh
+      - name: Seed dummy legacy user bundles and install from stdin like curl | sh (x86_64 ncnn path)
+        run: |
+          mkdir -p "${HOME}/Library/Input Methods/VoxFlow.app" "${HOME}/Applications/VoxFlow.app"
+          sh < install.sh
 
-      - name: Assert installed bundles and multilingual ncnn speech models on x86_64
+      - name: Assert installed bundles, legacy cleanup, and multilingual ncnn speech models on x86_64
         run: |
           test -d "/Library/Input Methods/VoxFlow.app"
           test -d "/Applications/VoxFlow.app"
+          test ! -d "${HOME}/Library/Input Methods/VoxFlow.app"
+          test ! -d "${HOME}/Applications/VoxFlow.app"
           test -x "/Library/Input Methods/VoxFlow.app/Contents/MacOS/VoxFlowMac"
           test -x "/Applications/VoxFlow.app/Contents/MacOS/VoxFlowLauncher"
           lipo -archs "/Library/Input Methods/VoxFlow.app/Contents/MacOS/VoxFlowMac" | grep -q "arm64"
@@ -61,6 +65,16 @@ jobs:
           printf 'Installed CFBundleShortVersionString: %s\n' "${INSTALLED}"
           test "${INSTALLED}" = "${VOXFLOW_TAG#v}"
           pkgutil --pkg-info com.voxflow.inputmethod.macos.pkg
+
+      - name: Verify VoxFlowMac --doctor and run mandatory macOS Aqua + BlackHole 2ch desktop E2E
+        run: |
+          "/Library/Input Methods/VoxFlow.app/Contents/MacOS/VoxFlowMac" --doctor | tee /tmp/voxflow-macos-smoke-doctor.txt
+          grep -F "version: ${VOXFLOW_TAG#v}" /tmp/voxflow-macos-smoke-doctor.txt
+          grep -F "stale_user_bundles: none" /tmp/voxflow-macos-smoke-doctor.txt
+          grep -F "ncnn_models_ready: true" /tmp/voxflow-macos-smoke-doctor.txt
+          chmod +x scripts/e2e-macos-desktop.sh
+          ./scripts/e2e-macos-desktop.sh
+          test -s /tmp/voxflow-macos-e2e-desktop.png
 
       - name: Rerun x86_64 upgrades in place and test install-macos.sh
         run: |
@@ -115,6 +129,16 @@ jobs:
           print(f"[ok] verified silero_vad_silence_prob={prob:.4f} (< 0.10) and silero_vad_speech_prob={float(m_speech.group(1)):.4f} (> 0.50)")
           PY
 
+      - name: Upload macOS smoke E2E desktop screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-e2e-macos
+          path: |
+            /tmp/voxflow-macos-e2e-desktop.png
+            /tmp/voxflow-macos-doctor.txt
+          if-no-files-found: warn
+
   macos-arm64:
     name: macOS 15+ Apple Silicon arm64 Hardware Proof (optional pool)
     if: ${{ inputs.enable_arm64_runner == true }}
@@ -147,9 +171,9 @@ jobs:
           /tmp/verify_coreml_ane_bundle "${HOME}/Library/Application Support/VoxFlow/CoreMLModels" /tmp/lei-jun-test.wav /tmp/Obama.wav
 
   linux:
-    name: Ubuntu 24.04 install.sh (.deb and tarball)
+    name: Ubuntu 24.04 install.sh (.deb, tarball, and live desktop E2E)
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     env:
       VOXFLOW_VERSION: ${{ inputs.version }}
     steps:
@@ -172,13 +196,27 @@ jobs:
       - name: Install .deb from stdin like curl | sh
         run: sh < install.sh
 
-      - name: Assert .deb install
+      - name: Assert .deb install and /usr/bin/voxflow CLI symlink
         run: |
           dpkg -s voxflow | grep -x "Version: ${VOXFLOW_TAG#v}"
           /usr/bin/voxflow-linux-daemon --status | tee /tmp/vf-status.txt
           grep -F "VoxFlow Linux Daemon ${VOXFLOW_TAG}" /tmp/vf-status.txt
+          /usr/bin/voxflow --status | grep -F "VoxFlow Linux Daemon ${VOXFLOW_TAG}"
           test -s "${HOME}/.local/share/voxflow/models/sense-voice-int8/model.ncnn.bin"
           test -s "${HOME}/.local/share/voxflow/models/streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.bin"
+
+      - name: Install Xvfb/PulseAudio/GTK3 desktop dependencies and run mandatory Linux E2E on installed .deb
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb openbox pulseaudio pulseaudio-utils libasound2-plugins \
+            dbus-daemon dbus-x11 x11-utils x11-xserver-utils libglib2.0-bin \
+            xdotool python3-gi gir1.2-gtk-3.0 imagemagick fonts-noto-cjk
+          chmod +x scripts/e2e-linux-desktop.sh
+          VOXFLOW_E2E_DAEMON_BIN=/usr/bin/voxflow-linux-daemon \
+            VOXFLOW_MODELS_DIR="${HOME}/.local/share/voxflow/models" \
+            ./scripts/e2e-linux-desktop.sh
+          test -s /tmp/voxflow-linux-e2e-hud.png
 
       - name: Rerun .deb install in place
         run: sh install.sh
@@ -190,6 +228,7 @@ jobs:
           VOXFLOW_INSTALL_METHOD=tarball sh install.sh
           "${HOME}/.local/bin/voxflow-linux-daemon" --status | tee /tmp/vf-tar-status.txt
           grep -F "VoxFlow Linux Daemon ${VOXFLOW_TAG}" /tmp/vf-tar-status.txt
+          "${HOME}/.local/bin/voxflow" --status | grep -F "VoxFlow Linux Daemon ${VOXFLOW_TAG}"
           test -x "${HOME}/.local/libexec/ibus-engine-voxflow"
           test -f "${HOME}/.local/lib/fcitx5/libvoxflow-fcitx5.so"
           VOXFLOW_INSTALL_METHOD=tarball sh install.sh
@@ -211,6 +250,14 @@ jobs:
       - name: Assert temp directories are cleaned
         run: |
           if ls -d /tmp/voxflow-install.* 2>/dev/null; then exit 1; fi
+
+      - name: Upload Linux smoke E2E HUD screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-e2e-linux
+          path: /tmp/voxflow-linux-e2e-hud.png
+          if-no-files-found: warn
 
   windows:
     name: Windows install.ps1 (zip)

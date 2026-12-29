@@ -737,6 +737,7 @@ static void ibus_voxflow_engine_disable(IBusEngine *engine) {
     }
     self->trigger_held = FALSE;
     self->phase = VF_IBUS_PHASE_IDLE;
+    (void)engine_send_json_line(self, "{\"op\":\"focus_out\"}");
     IBUS_ENGINE_CLASS(ibus_voxflow_engine_parent_class)->disable(engine);
 }
 

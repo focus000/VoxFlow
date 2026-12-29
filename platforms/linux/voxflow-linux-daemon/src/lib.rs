@@ -317,9 +317,153 @@ mod tests {
         handle.join().expect("join daemon thread");
 
         if lex_path.exists() {
-            let loaded = UserLexicon::load_from_path(&lex_path).expect("valid persisted lexicon JSON");
+            let loaded =
+                UserLexicon::load_from_path(&lex_path).expect("valid persisted lexicon JSON");
             let _ = loaded.entries();
             let _ = std::fs::remove_file(&lex_path);
         }
+    }
+
+    #[test]
+    fn x11_active_window_classifies_terminals_ides_chat_email_and_prose() {
+        use crate::platform_bridge::{
+            resolve_trigger_key_from_sources, x11_window_to_ipc_context, X11WindowContext,
+        };
+
+        assert_eq!(
+            resolve_trigger_key_from_sources(None, None),
+            ("f5".to_owned(), true)
+        );
+        assert_eq!(
+            resolve_trigger_key_from_sources(Some("right_alt"), None),
+            ("right_alt".to_owned(), false)
+        );
+        assert_eq!(
+            resolve_trigger_key_from_sources(None, Some(r#"{"trigger_key":"alt_space"}"#)),
+            ("alt_space".to_owned(), false)
+        );
+
+        for (inst, cls) in [
+            ("gnome-terminal-server", "Gnome-terminal"),
+            ("kitty", "kitty"),
+            ("Alacritty", "Alacritty"),
+            ("org.wezfurlong.wezterm", "org.wezfurlong.wezterm"),
+            ("konsole", "konsole"),
+            ("xterm", "XTerm"),
+            ("foot", "foot"),
+            ("tilix", "Tilix"),
+        ] {
+            let win = X11WindowContext {
+                found: true,
+                window_xid: 42,
+                wm_instance: inst.to_owned(),
+                wm_class: cls.to_owned(),
+                window_title: "bash".to_owned(),
+            };
+            let (prof, _) = x11_window_to_ipc_context(&win, false).into_domain_context();
+            assert_eq!(prof, AppContextProfile::TerminalCli, "failed terminal {cls}");
+        }
+
+        for (inst, cls, title) in [
+            ("code", "Code", "runtime.rs - voxflow - Visual Studio Code"),
+            ("cursor", "Cursor", "lib.rs - Cursor"),
+            ("zed", "dev.zed.Zed", "main.rs"),
+            ("jetbrains-rustrover", "jetbrains-rustrover", "voxflow - main.rs"),
+        ] {
+            let win = X11WindowContext {
+                found: true,
+                window_xid: 99,
+                wm_instance: inst.to_owned(),
+                wm_class: cls.to_owned(),
+                window_title: title.to_owned(),
+            };
+            let (prof, _) = x11_window_to_ipc_context(&win, false).into_domain_context();
+            assert!(
+                matches!(prof, AppContextProfile::CodeIde { .. }),
+                "expected CodeIde for {cls}, got {prof:?}"
+            );
+        }
+
+        let chat_win = X11WindowContext {
+            found: true,
+            window_xid: 100,
+            wm_instance: "Navigator".to_owned(),
+            wm_class: "firefox".to_owned(),
+            window_title: "engineering | Slack — Mozilla Firefox".to_owned(),
+        };
+        let (chat_prof, _) = x11_window_to_ipc_context(&chat_win, false).into_domain_context();
+        assert_eq!(chat_prof, AppContextProfile::ChatMessaging);
+
+        let email_win = X11WindowContext {
+            found: true,
+            window_xid: 101,
+            wm_instance: "Mail".to_owned(),
+            wm_class: "Thunderbird".to_owned(),
+            window_title: "Write: Quarterly Update - Thunderbird".to_owned(),
+        };
+        let (email_prof, _) = x11_window_to_ipc_context(&email_win, false).into_domain_context();
+        assert_eq!(email_prof, AppContextProfile::Email);
+
+        let prose_win = X11WindowContext {
+            found: true,
+            window_xid: 102,
+            wm_instance: "voxflow-e2e-editor".to_owned(),
+            wm_class: "VoxflowEditor".to_owned(),
+            window_title: "VoxFlow GTK3 Test Editor".to_owned(),
+        };
+        let (prose_prof, _) = x11_window_to_ipc_context(&prose_win, false).into_domain_context();
+        assert_eq!(prose_prof, AppContextProfile::ProseDocument);
+    }
+
+    #[test]
+    fn cli_toggle_start_stop_cancel_and_duplicate_daemon_noop() {
+        use crate::runtime::{send_control_action, ControlAction};
+
+        let sock_path = unique_temp_path("ctrl", "sock");
+        let daemon_sock = sock_path.clone();
+        let handle = thread::spawn(move || {
+            run_daemon(Some(&daemon_sock), true).expect("primary daemon exited cleanly");
+        });
+
+        for _ in 0..80 {
+            if UnixStream::connect(&sock_path).is_ok() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        run_daemon(Some(&sock_path), true).expect("duplicate daemon must exit cleanly as no-op");
+
+        let live_status = query_local_status(Some(&sock_path)).expect("live status");
+        assert!(live_status.daemon_running);
+        assert_eq!(live_status.session_state, "idle");
+
+        let toggled_on =
+            send_control_action(Some(&sock_path), ControlAction::Toggle).expect("toggle on");
+        assert!(
+            toggled_on.session_state.starts_with("capturing:"),
+            "toggle from idle must enter capturing, got {}",
+            toggled_on.session_state
+        );
+
+        let cancelled =
+            send_control_action(Some(&sock_path), ControlAction::Cancel).expect("cancel");
+        assert_eq!(cancelled.session_state, "idle");
+
+        let started = send_control_action(Some(&sock_path), ControlAction::Start).expect("start");
+        assert_eq!(started.session_state, "capturing:HandsFreeLocked");
+
+        let stopped = send_control_action(Some(&sock_path), ControlAction::Stop).expect("stop");
+        assert_eq!(stopped.session_state, "idle");
+
+        let mut writer = UnixStream::connect(&sock_path).expect("connect for shutdown");
+        {
+            use std::io::Write;
+            let mut bytes = serde_json::to_vec(&IpcRequest::Shutdown).unwrap();
+            bytes.push(b'\n');
+            writer.write_all(&bytes).unwrap();
+            writer.flush().unwrap();
+        }
+        handle.join().expect("join primary daemon");
     }
 }

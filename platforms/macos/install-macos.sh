@@ -192,6 +192,17 @@ if [[ "${MODE}" == "system" ]]; then
     else
         sudo /usr/sbin/installer -pkg "${PKG_PATH}" -target /
     fi
+    LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+    for legacy_bundle in \
+        "${HOME}/Library/Input Methods/VoxFlow.app" \
+        "${HOME}/Applications/VoxFlow.app"; do
+        if [[ -d "${legacy_bundle}" ]]; then
+            if [[ -x "${LSREGISTER}" ]]; then
+                "${LSREGISTER}" -u "${legacy_bundle}" >/dev/null 2>&1 || true
+            fi
+            rm -rf "${legacy_bundle}" 2>/dev/null || sudo rm -rf "${legacy_bundle}" 2>/dev/null || true
+        fi
+    done
     TARGET_APP="/Library/Input Methods/VoxFlow.app"
 else
     EXPAND_DIR="${WORK_DIR}/expanded"
@@ -226,9 +237,6 @@ else
     fi
     killall VoxFlowMac 2>/dev/null || true
     sleep 0.2
-    if /usr/bin/codesign -dv "${TARGET_APP}" 2>&1 | /usr/bin/grep -q "TeamIdentifier=not set"; then
-        /usr/bin/tccutil reset Accessibility com.voxflow.inputmethod.macos 2>/dev/null || true
-    fi
     /usr/bin/open -a "${TARGET_APP}" --args --open-welcome 2>/dev/null || true
 fi
 

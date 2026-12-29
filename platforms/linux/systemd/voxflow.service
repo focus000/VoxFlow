@@ -1,6 +1,6 @@
 [Unit]
 Description=VoxFlow Zero-Config Local Voice Input Method Daemon
-Documentation=https://voxflow.local
+Documentation=https://github.com/focus000/VoxFlow
 After=graphical-session.target pipewire.service pulseaudio.service
 PartOf=graphical-session.target
 

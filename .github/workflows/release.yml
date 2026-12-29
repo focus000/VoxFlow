@@ -32,14 +32,17 @@ jobs:
       - name: Cache Cargo build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Install Ubuntu 24.04 native build dependencies
+      - name: Install Ubuntu 24.04 native build and desktop E2E dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build pkg-config curl git zip file python3 clang dpkg-dev \
             libasound2-dev libgtk-3-dev libgtk-layer-shell-dev libxtst-dev \
             libx11-dev libxfixes-dev libxext-dev libibus-1.0-dev libfcitx5core-dev \
-            libfcitx5utils-dev libvulkan1 mesa-vulkan-drivers
+            libfcitx5utils-dev libvulkan1 mesa-vulkan-drivers \
+            xvfb openbox pulseaudio pulseaudio-utils libasound2-plugins \
+            dbus-daemon dbus-x11 x11-utils x11-xserver-utils libglib2.0-bin \
+            xdotool python3-gi gir1.2-gtk-3.0 imagemagick fonts-noto-cjk
 
       - name: Fetch quantized ncnn SDK and speech models
         run: ./scripts/fetch-models.sh
@@ -64,6 +67,12 @@ jobs:
           cmake --build platforms/linux/fcitx5-voxflow/build --parallel
           cmake -S platforms/linux/ibus-voxflow -B platforms/linux/ibus-voxflow/build -DCMAKE_BUILD_TYPE=Release
           cmake --build platforms/linux/ibus-voxflow/build --parallel
+
+      - name: Run mandatory Linux desktop GUI + virtual-mic E2E gate
+        run: |
+          chmod +x scripts/e2e-linux-desktop.sh
+          ./scripts/e2e-linux-desktop.sh --screenshot /tmp/voxflow-linux-e2e-hud.png
+          test -s /tmp/voxflow-linux-e2e-hud.png
 
       - name: Package Linux .deb, .tar.gz, ncnn & CoreML ANE model bundles, and workbench simulator
         run: |
@@ -106,6 +115,7 @@ jobs:
           dpkg-deb --contents "${OUT_DIR}/voxflow_${CLEAN_VERSION}_amd64.deb"
           sudo dpkg -i "${OUT_DIR}/voxflow_${CLEAN_VERSION}_amd64.deb"
           /usr/bin/voxflow-linux-daemon --status
+          /usr/bin/voxflow --status
           sudo dpkg -r voxflow
 
           LC_ALL=C tar -C models --exclude='sense-voice-int8/test_wavs' \
@@ -132,9 +142,18 @@ jobs:
             cd /tmp
             HOME="${SMOKE_HOME}" "${SMOKE_ROOT}/${STAGE_NAME}/install-linux.sh" --user --skip-systemd
             HOME="${SMOKE_HOME}" "${SMOKE_HOME}/.local/bin/voxflow-linux-daemon" --status
+            HOME="${SMOKE_HOME}" "${SMOKE_HOME}/.local/bin/voxflow" --status
             HOME="${SMOKE_HOME}" "${SMOKE_HOME}/.local/bin/voxflow-linux-daemon" --transcribe-wav "${SMOKE_ROOT}/zh.wav" --app-id org.telegram.desktop
           )
           rm -rf "${SMOKE_ROOT}" "${SMOKE_HOME}"
+
+      - name: Upload Linux desktop E2E HUD screenshot proof
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-proof-linux
+          path: /tmp/voxflow-linux-e2e-hud.png
+          if-no-files-found: warn
 
       - name: Upload Linux and shared release artifacts
         uses: actions/upload-artifact@v4
@@ -349,6 +368,34 @@ jobs:
 
           ls -lh "${OUT_DIR}"
 
+      - name: Install packaged .pkg and run mandatory macOS Aqua + BlackHole 2ch desktop E2E gate
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+          else
+            VERSION="${{ inputs.tag }}"
+          fi
+          PKG_FILE="/tmp/vf-ci-macos-dist/VoxFlow-${VERSION}-macos-universal.pkg"
+          test -s "${PKG_FILE}"
+          sudo /usr/sbin/installer -pkg "${PKG_FILE}" -target /
+          mkdir -p "${HOME}/Library/Application Support/VoxFlow"
+          rm -rf "${HOME}/Library/Application Support/VoxFlow/models"
+          cp -R models "${HOME}/Library/Application Support/VoxFlow/models"
+          chmod +x scripts/e2e-macos-desktop.sh
+          ./scripts/e2e-macos-desktop.sh
+          test -s /tmp/voxflow-macos-e2e-desktop.png
+          test -s /tmp/voxflow-macos-doctor.txt
+
+      - name: Upload macOS Aqua desktop E2E screenshot and doctor report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-proof-macos
+          path: |
+            /tmp/voxflow-macos-e2e-desktop.png
+            /tmp/voxflow-macos-doctor.txt
+          if-no-files-found: warn
+
       - name: Upload macOS universal release artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -450,6 +497,7 @@ jobs:
       - name: Download built release artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: dist-*
           path: /tmp/vf-publish-raw
 
       - name: Assemble release directory and SHA256SUMS.txt

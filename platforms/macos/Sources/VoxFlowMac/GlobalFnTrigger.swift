@@ -3,6 +3,7 @@ import AppKit
 @preconcurrency import Carbon.HIToolbox
 import Foundation
 import RustCoreBridge
+import os
 
 /// User-selectable macOS global dictation trigger shortcut persisted in `UserDefaults`.
 public enum MacTriggerShortcut: Codable, Equatable, Hashable, Sendable {
@@ -530,6 +531,10 @@ public final class GlobalFnTrigger {
     private static let carbonHotKeySourceKeyCode: UInt16 = UInt16.max - 1
 
     private let cleanup = TriggerCleanupBox()
+    private let logger = Logger(subsystem: "com.voxflow.inputmethod.macos", category: "GlobalTrigger")
+
+    public private(set) var lastCarbonHandlerInstallStatus: OSStatus = noErr
+    public private(set) var lastCarbonTriggerHotKeyStatus: OSStatus = noErr
 
     public var shortcut: MacTriggerShortcut {
         didSet {
@@ -598,6 +603,60 @@ public final class GlobalFnTrigger {
         cleanup.hasActiveCarbonTriggerHotKey
     }
 
+    /// Diagnostic summary of global trigger shortcut registration health.
+    public var triggerRegistrationHealthSummary: String {
+        if shortcut.carbonHotKeyDescriptor == nil {
+            return isCGEventTapActive ? "active (cg_event_tap)" : "active (modifier_monitor)"
+        }
+        if isCarbonHotKeyActive {
+            return "active (carbon_hotkey status=0)"
+        }
+        if lastCarbonTriggerHotKeyStatus == OSStatus(eventHotKeyExistsErr) {
+            return isCGEventTapActive
+                ? "conflict_fallback (eventHotKeyExistsErr=-9878 cg_event_tap)"
+                : "conflict (eventHotKeyExistsErr=-9878)"
+        }
+        if isCGEventTapActive {
+            return "active (cg_event_tap status=\(lastCarbonTriggerHotKeyStatus))"
+        }
+        return "inactive (status=\(lastCarbonTriggerHotKeyStatus))"
+    }
+
+    /// Non-destructively probes Carbon `RegisterEventHotKey` health for `--doctor` and releases the probe immediately.
+    nonisolated public static func probeHotKeyHealthForDoctor(
+        shortcut: MacTriggerShortcut,
+        hasRunningAgentInstance: Bool
+    ) -> String {
+        guard let descriptor = shortcut.carbonHotKeyDescriptor else {
+            return "modifier_monitor_ready"
+        }
+        guard let target = GetApplicationEventTarget() ?? GetEventDispatcherTarget() else {
+            return hasRunningAgentInstance ? "agent_running" : "no_event_target"
+        }
+        var probeRef: EventHotKeyRef?
+        let probeID = EventHotKeyID(signature: carbonHotKeySignature, id: 99)
+        let status = RegisterEventHotKey(
+            descriptor.keyCode,
+            descriptor.modifiers,
+            probeID,
+            target,
+            0,
+            &probeRef
+        )
+        if let probeRef {
+            _ = UnregisterEventHotKey(probeRef)
+        }
+        if status == noErr {
+            return "carbon_hotkey_ready"
+        }
+        if status == OSStatus(eventHotKeyExistsErr) {
+            return hasRunningAgentInstance
+                ? "carbon_hotkey_active_in_running_agent"
+                : "conflict_eventHotKeyExistsErr_-9878"
+        }
+        return "status_\(status)"
+    }
+
     public func start() {
         isStarted = true
         refreshMonitoringBackend()
@@ -606,6 +665,7 @@ public final class GlobalFnTrigger {
     public func stop() {
         isStarted = false
         cleanup.stopAll()
+        lastCarbonTriggerHotKeyStatus = noErr
         resetTransientPressState()
     }
 
@@ -1054,11 +1114,12 @@ public final class GlobalFnTrigger {
     }
 
     // Carbon RegisterEventHotKey operates via WindowServer without AXIsProcessTrusted(), surviving ad-hoc CDHash upgrades while swallowing trigger keys and delivering exact press/release edges.
+    // HIToolbox requires GetApplicationEventTarget() for background LSUIElement menu-bar apps, falling back to GetEventDispatcherTarget() before NSApp initialization.
     private func ensureCarbonEventHandlerInstalled() {
         if cleanup.hasActiveCarbonHandler {
             return
         }
-        guard let appTarget = GetEventDispatcherTarget() else {
+        guard let appTarget = GetApplicationEventTarget() ?? GetEventDispatcherTarget() else {
             return
         }
         let targetBox = EventTapTargetBox(trigger: self)
@@ -1120,18 +1181,26 @@ public final class GlobalFnTrigger {
             Unmanaged.passUnretained(targetBox).toOpaque(),
             &handlerRef
         )
+        lastCarbonHandlerInstallStatus = installStatus
         if installStatus == noErr, let handlerRef {
             cleanup.setCarbonEventHandler(handler: handlerRef, targetBox: targetBox)
+        } else {
+            logger.error("Carbon InstallEventHandler failed with OSStatus \(installStatus, privacy: .public)")
         }
     }
 
     private func updateCarbonTriggerHotKeyRegistration() {
         cleanup.setCarbonTriggerHotKey(nil)
-        guard isStarted,
-              !isRecordingCustomShortcut,
-              let descriptor = shortcut.carbonHotKeyDescriptor,
-              let appTarget = GetEventDispatcherTarget()
-        else {
+        guard isStarted, !isRecordingCustomShortcut else {
+            lastCarbonTriggerHotKeyStatus = noErr
+            return
+        }
+        guard let descriptor = shortcut.carbonHotKeyDescriptor else {
+            lastCarbonTriggerHotKeyStatus = noErr
+            return
+        }
+        guard let appTarget = GetApplicationEventTarget() ?? GetEventDispatcherTarget() else {
+            lastCarbonTriggerHotKeyStatus = OSStatus(eventInternalErr)
             return
         }
         var hotKeyRef: EventHotKeyRef?
@@ -1147,8 +1216,17 @@ public final class GlobalFnTrigger {
             0,
             &hotKeyRef
         )
+        lastCarbonTriggerHotKeyStatus = status
         if status == noErr, let hotKeyRef {
             cleanup.setCarbonTriggerHotKey(hotKeyRef)
+        } else if status == OSStatus(eventHotKeyExistsErr) {
+            logger.warning(
+                "Carbon RegisterEventHotKey conflict (eventHotKeyExistsErr=-9878) for \(self.shortcut.shortLabel, privacy: .public); another application already holds this global shortcut"
+            )
+        } else {
+            logger.error(
+                "Carbon RegisterEventHotKey failed (OSStatus=\(status, privacy: .public)) for \(self.shortcut.shortLabel, privacy: .public)"
+            )
         }
     }
 
@@ -1156,7 +1234,7 @@ public final class GlobalFnTrigger {
         guard isStarted,
               !isRecordingCustomShortcut,
               isSessionCancelHotKeyArmed,
-              let appTarget = GetEventDispatcherTarget()
+              let appTarget = GetApplicationEventTarget() ?? GetEventDispatcherTarget()
         else {
             cleanup.setCarbonEscapeHotKey(nil)
             return

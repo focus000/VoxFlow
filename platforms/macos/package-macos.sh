@@ -62,9 +62,31 @@ DMG_NAME="VoxFlow-${VERSION}-macos-universal.dmg"
 PKG_OUT="${OUT_DIR}/${PKG_NAME}"
 DMG_OUT="${OUT_DIR}/${DMG_NAME}"
 
-mkdir -p "${PKG_ROOT}/Library/Input Methods" "${PKG_ROOT}/Applications" "${PKG_SCRIPTS}"
+mkdir -p "${PKG_ROOT}/Library/Input Methods" "${PKG_ROOT}/Applications" "${PKG_ROOT}/Library/LaunchAgents" "${PKG_SCRIPTS}"
 ditto "${APP_BUNDLE}" "${PKG_ROOT}/Library/Input Methods/VoxFlow.app"
 ditto "${LAUNCHER_BUNDLE}" "${PKG_ROOT}/Applications/VoxFlow.app"
+
+cat > "${PKG_ROOT}/Library/LaunchAgents/com.voxflow.macos.agent.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.voxflow.macos.agent</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Library/Input Methods/VoxFlow.app/Contents/MacOS/VoxFlowMac</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+</dict>
+</plist>
+EOF
+chmod 0644 "${PKG_ROOT}/Library/LaunchAgents/com.voxflow.macos.agent.plist"
 
 cat > "${PKG_SCRIPTS}/postinstall" <<'EOF'
 #!/bin/bash
@@ -72,6 +94,7 @@ set -e
 
 IME_APP="/Library/Input Methods/VoxFlow.app"
 LAUNCHER_APP="/Applications/VoxFlow.app"
+LAUNCH_AGENT_PLIST="/Library/LaunchAgents/com.voxflow.macos.agent.plist"
 HELPER_BIN="${IME_APP}/Contents/MacOS/voxflow-register-ime"
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
@@ -82,15 +105,40 @@ for bundle in "${IME_APP}" "${LAUNCHER_APP}"; do
     fi
 done
 
-if [[ -x "${LSREGISTER}" ]]; then
-    "${LSREGISTER}" -f "${LAUNCHER_APP}" >/dev/null 2>&1 || true
-    "${LSREGISTER}" -f "${IME_APP}" >/dev/null 2>&1 || true
+if [[ -f "${LAUNCH_AGENT_PLIST}" ]]; then
+    /usr/sbin/chown root:wheel "${LAUNCH_AGENT_PLIST}" 2>/dev/null || true
+    /bin/chmod 0644 "${LAUNCH_AGENT_PLIST}" 2>/dev/null || true
 fi
 
 CONSOLE_USER="$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || true)"
 CONSOLE_UID=""
 if [[ -n "${CONSOLE_USER}" && "${CONSOLE_USER}" != "root" && "${CONSOLE_USER}" != "loginwindow" && "${CONSOLE_USER}" != "_mbsetupuser" ]]; then
     CONSOLE_UID="$(/usr/bin/id -u "${CONSOLE_USER}" 2>/dev/null || true)"
+fi
+
+if [[ -n "${CONSOLE_UID}" && -f "${LAUNCH_AGENT_PLIST}" ]]; then
+    /bin/launchctl bootout "gui/${CONSOLE_UID}/com.voxflow.macos.agent" >/dev/null 2>&1 || true
+fi
+
+/usr/bin/killall VoxFlowMac 2>/dev/null || true
+/bin/sleep 0.2
+
+if [[ -n "${CONSOLE_USER}" && -d "/Users/${CONSOLE_USER}" ]]; then
+    for legacy_bundle in \
+        "/Users/${CONSOLE_USER}/Library/Input Methods/VoxFlow.app" \
+        "/Users/${CONSOLE_USER}/Applications/VoxFlow.app"; do
+        if [[ -d "${legacy_bundle}" ]]; then
+            if [[ -x "${LSREGISTER}" ]]; then
+                "${LSREGISTER}" -u "${legacy_bundle}" >/dev/null 2>&1 || true
+            fi
+            /bin/rm -rf "${legacy_bundle}" 2>/dev/null || true
+        fi
+    done
+fi
+
+if [[ -x "${LSREGISTER}" ]]; then
+    "${LSREGISTER}" -f "${LAUNCHER_APP}" >/dev/null 2>&1 || true
+    "${LSREGISTER}" -f "${IME_APP}" >/dev/null 2>&1 || true
 fi
 
 if [[ -x "${HELPER_BIN}" ]]; then
@@ -101,14 +149,10 @@ if [[ -x "${HELPER_BIN}" ]]; then
     fi
 fi
 
-/usr/bin/killall VoxFlowMac 2>/dev/null || true
-/bin/sleep 0.2
-
-if [[ -d "${IME_APP}" ]] && /usr/bin/codesign -dv "${IME_APP}" 2>&1 | /usr/bin/grep -q "TeamIdentifier=not set"; then
-    /usr/bin/tccutil reset Accessibility com.voxflow.inputmethod.macos 2>/dev/null || true
-fi
-
 if [[ -n "${CONSOLE_UID}" && -d "${IME_APP}" ]]; then
+    if [[ -f "${LAUNCH_AGENT_PLIST}" ]]; then
+        /bin/launchctl bootstrap "gui/${CONSOLE_UID}" "${LAUNCH_AGENT_PLIST}" >/dev/null 2>&1 || true
+    fi
     /bin/launchctl asuser "${CONSOLE_UID}" /usr/bin/open -a "${IME_APP}" --args --open-welcome >/dev/null 2>&1 || true
 fi
 

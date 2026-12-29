@@ -2,7 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CANDIDATE_REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." 2>/dev/null && pwd || true)"
+CANDIDATE_REPO_ROOT="$(if cd "${SCRIPT_DIR}/../.." 2>/dev/null; then pwd; fi)"
 if [[ -n "${CANDIDATE_REPO_ROOT}" && -f "${CANDIDATE_REPO_ROOT}/Cargo.toml" && -d "${CANDIDATE_REPO_ROOT}/crates/voxflow-hw" ]]; then
     REPO_ROOT="${CANDIDATE_REPO_ROOT}"
     IN_SOURCE_REPO=1
@@ -225,6 +225,7 @@ IBUS_XML_IN="$(resolve_asset_path "${SCRIPT_DIR}/voxflow.xml.in" "${SCRIPT_DIR}/
 SYSTEMD_SERVICE_IN="$(resolve_asset_path "${SCRIPT_DIR}/voxflow.service" "${SCRIPT_DIR}/systemd/voxflow.service")"
 
 install_atomic "${DAEMON_BIN}" "${PREFIX}/bin/voxflow-linux-daemon" 0755
+ln -sf voxflow-linux-daemon "${PREFIX}/bin/voxflow"
 install_atomic "${IBUS_BIN}" "${PREFIX}/libexec/ibus-engine-voxflow" 0755
 
 if [[ "${MODE}" == "system" ]]; then
@@ -372,7 +373,107 @@ if [[ "${SKIP_MODELS}" -eq 0 ]]; then
     install_models_zero_config
 fi
 
+install_autostart_desktop_entry() {
+    local autostart_dst="$1"
+    local tmp_desktop
+    tmp_desktop="$(mktemp)"
+    cat > "${tmp_desktop}" <<EOF
+[Desktop Entry]
+Type=Application
+Name=VoxFlow Voice Input
+Comment=Local zero-configuration voice input daemon
+Exec=${PREFIX}/bin/voxflow-linux-daemon --daemon
+Icon=audio-input-microphone
+Terminal=false
+Categories=Utility;Accessibility;
+StartupNotify=false
+X-GNOME-Autostart-enabled=true
+EOF
+    install_atomic "${tmp_desktop}" "${autostart_dst}" 0644
+    rm -f "${tmp_desktop}"
+}
+
+daemon_socket_is_live() {
+    "${PREFIX}/bin/voxflow-linux-daemon" --status --json 2>/dev/null \
+        | grep -q '"daemon_running":[[:space:]]*true'
+}
+
+register_gnome_wayland_shortcut() {
+    local desk_low="${XDG_CURRENT_DESKTOP:-}"
+    desk_low="${desk_low,,}"
+    if [[ "${desk_low}" != *gnome* ]] || ! command -v gsettings >/dev/null 2>&1; then
+        return 0
+    fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        return 0
+    fi
+
+    VOXFLOW_GNOME_CMD="${PREFIX}/bin/voxflow-linux-daemon --toggle" python3 - <<'PY' >/dev/null 2>&1 || true
+import ast
+import os
+import subprocess
+import sys
+
+SCHEMA = "org.gnome.settings-daemon.plugins.media-keys"
+CUSTOM_SCHEMA = "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding"
+VF_PATH = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/voxflow/"
+CMD = os.environ["VOXFLOW_GNOME_CMD"]
+
+def gget(schema, key):
+    res = subprocess.run(["gsettings", "get", schema, key], capture_output=True, text=True)
+    if res.returncode != 0:
+        return None
+    return res.stdout.strip()
+
+def gset(schema, key, val):
+    subprocess.run(["gsettings", "set", schema, key, val], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+raw_list = gget(SCHEMA, "custom-keybindings")
+if raw_list is None:
+    sys.exit(0)
+
+if raw_list.startswith("@as "):
+    paths = []
+else:
+    try:
+        parsed = ast.literal_eval(raw_list)
+        paths = [str(p) for p in parsed if isinstance(p, str)]
+    except Exception:
+        sys.exit(0)
+
+f5_taken_elsewhere = False
+for check_schema in ("org.gnome.desktop.wm.keybindings", SCHEMA):
+    all_res = subprocess.run(["gsettings", "list-recursively", check_schema], capture_output=True, text=True)
+    if all_res.returncode == 0:
+        for line in all_res.stdout.splitlines():
+            if "'F5'" in line or '"F5"' in line:
+                f5_taken_elsewhere = True
+                break
+
+for p in paths:
+    if p == VF_PATH:
+        continue
+    b = gget(f"{CUSTOM_SCHEMA}:{p}", "binding") or ""
+    if b.strip(" '\"") .upper() == "F5":
+        f5_taken_elsewhere = True
+        break
+
+if VF_PATH not in paths:
+    paths.append(VF_PATH)
+    gset(SCHEMA, "custom-keybindings", repr(paths))
+
+vf_spec = f"{CUSTOM_SCHEMA}:{VF_PATH}"
+gset(vf_spec, "name", "VoxFlow Voice Input")
+gset(vf_spec, "command", CMD)
+existing_binding = (gget(vf_spec, "binding") or "").strip(" '\"")
+if not existing_binding and not f5_taken_elsewhere:
+    gset(vf_spec, "binding", "F5")
+PY
+}
+
 if [[ "${MODE}" == "user" ]]; then
+    install_autostart_desktop_entry "${XDG_CONFIG_HOME:-${HOME}/.config}/autostart/voxflow.desktop"
+
     UNIT_DST="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user/voxflow.service"
     TMP_UNIT="$(mktemp)"
     sed "s|%h/.local/share/voxflow/models|${MODELS_DST}|g; s|%h/.local|${PREFIX}|g" \
@@ -380,10 +481,38 @@ if [[ "${MODE}" == "user" ]]; then
     install_atomic "${TMP_UNIT}" "${UNIT_DST}" 0644
     rm -f "${TMP_UNIT}"
 
-    if [[ "${SKIP_SYSTEMD}" -eq 0 ]] && command -v systemctl >/dev/null 2>&1; then
-        systemctl --user daemon-reload >/dev/null 2>&1 || true
-        systemctl --user enable --now voxflow.service >/dev/null 2>&1 || true
+    if [[ "${SKIP_SYSTEMD}" -eq 0 ]]; then
+        dbus-update-activation-environment --systemd \
+            DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP \
+            DBUS_SESSION_BUS_ADDRESS PULSE_SERVER PIPEWIRE_RUNTIME_DIR 2>/dev/null \
+            || systemctl --user import-environment \
+                DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP \
+                DBUS_SESSION_BUS_ADDRESS PULSE_SERVER PIPEWIRE_RUNTIME_DIR 2>/dev/null \
+            || true
+
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl --user daemon-reload >/dev/null 2>&1 || true
+            systemctl --user enable --now voxflow.service >/dev/null 2>&1 || true
+            systemctl --user restart voxflow.service >/dev/null 2>&1 || true
+        fi
+
+        if [[ -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" ]]; then
+            for _ in 1 2 3 4 5 6 7 8; do
+                if daemon_socket_is_live; then
+                    break
+                fi
+                sleep 0.25
+            done
+            if ! daemon_socket_is_live; then
+                VOXFLOW_MODELS_DIR="${MODELS_DST}" \
+                    nohup "${PREFIX}/bin/voxflow-linux-daemon" --daemon >/dev/null 2>&1 &
+            fi
+        fi
     fi
+
+    register_gnome_wayland_shortcut
+elif [[ "${MODE}" == "system" ]]; then
+    install_autostart_desktop_entry "/etc/xdg/autostart/voxflow.desktop"
 fi
 
 if command -v fcitx5-remote >/dev/null 2>&1; then

@@ -85,6 +85,7 @@ targets:
     dependencies:
       - target: CoreMLANEBridge
       - target: RustCoreBridge
+      - sdk: Accelerate.framework
       - sdk: AppKit.framework
       - sdk: SwiftUI.framework
       - sdk: InputMethodKit.framework

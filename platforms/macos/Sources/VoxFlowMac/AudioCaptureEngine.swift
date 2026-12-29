@@ -1,4 +1,5 @@
 @preconcurrency import AVFoundation
+import Accelerate
 import AppKit
 import AudioToolbox
 import CoreAudio
@@ -86,10 +87,352 @@ struct Butterworth80HzHighPassFilter: Sendable {
     }
 }
 
+/// Typed capture startup errors distinguishing TCC Microphone denial from missing CoreAudio hardware formats.
+public enum AudioCaptureStartError: Error, LocalizedError, Sendable, Equatable {
+    case microphonePermissionDenied
+    case noActiveInputFormat
+    case ciAudioFileUnreadable(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .microphonePermissionDenied:
+            return "Microphone permission denied in System Settings -> Privacy & Security -> Microphone"
+        case .noActiveInputFormat:
+            return "No active audio input device format"
+        case .ciAudioFileUnreadable(let path):
+            return "Unable to read VOXFLOW_CI_AUDIO_WAV_PATH at \(path)"
+        }
+    }
+}
+
+/// Direct multi-channel (`1..N` discrete or interleaved Float32/Int16/Int32) to `16,000 Hz` mono downmixer and anti-aliased Hann-windowed sinc resampler.
+///
+/// CoreAudio discrete multi-channel devices (`BlackHole 2ch`, USB interfaces, aggregate devices) report `kAudioChannelLayoutTag_DiscreteInOrder`, causing `AVAudioConverter` `N -> 1` downmixing to fail with `kAudioConverterErr_FormatNotSupported` (`-50`).
+public struct PCM16kHzMonoResampler: Sendable {
+    public static let targetSampleRate: Double = 16_000.0
+
+    private var readPhase: Double = 0.0
+    private var lastSourceSampleRate: Double = 0.0
+    private var prevTail: [Float] = [Float](repeating: 0.0, count: 64)
+    private var prevTailCount: Int = 0
+    private var monoScratch: [Float] = []
+    private var channelScratch: [Float] = []
+    private var loggedUnexpectedFormat: Bool = false
+
+    public init() {}
+
+    /// Resets fractional phase and FIR filter history between utterances.
+    public mutating func reset() {
+        readPhase = 0.0
+        lastSourceSampleRate = 0.0
+        prevTailCount = 0
+        loggedUnexpectedFormat = false
+    }
+
+    /// Converts a single `AVAudioPCMBuffer` into `16,000 Hz` mono `Float` samples in `[-1.0, 1.0]`.
+    public static func convertBuffer(_ buffer: AVAudioPCMBuffer) -> [Float] {
+        var resampler = PCM16kHzMonoResampler()
+        return resampler.process(buffer)
+    }
+
+    /// Downmixes `buffer` across all channels and resamples continuously to `16,000 Hz` mono `Float`.
+    public mutating func process(_ buffer: AVAudioPCMBuffer, logger: Logger? = nil) -> [Float] {
+        let format = buffer.format
+        let frameCount = Int(buffer.frameLength)
+        let channels = Int(format.channelCount)
+        let srcRate = format.sampleRate
+        guard frameCount > 0, channels > 0, srcRate > 0 else {
+            return []
+        }
+
+        if monoScratch.count < frameCount {
+            monoScratch = [Float](repeating: 0.0, count: max(frameCount, 1_024))
+        }
+
+        guard extractMonoFloat32(from: buffer, frameCount: frameCount, channels: channels, logger: logger) else {
+            return []
+        }
+
+        if abs(srcRate - Self.targetSampleRate) < 0.5 {
+            readPhase = 0.0
+            lastSourceSampleRate = srcRate
+            prevTailCount = 0
+            return Array(monoScratch.prefix(frameCount))
+        }
+
+        if abs(srcRate - lastSourceSampleRate) > 0.5 {
+            readPhase = 0.0
+            prevTailCount = 0
+            lastSourceSampleRate = srcRate
+        }
+
+        let ratio = srcRate / Self.targetSampleRate
+        let estimatedOut = Int(ceil(Double(frameCount) / ratio)) + 2
+        var output: [Float] = []
+        output.reserveCapacity(max(1, estimatedOut))
+
+        if ratio > 1.0 {
+            let cutoffCycles = 0.46 / ratio
+            let radius = min(28, max(4, Int(ceil(2.5 * ratio))))
+            let radiusD = Double(radius)
+            let twoPiCutoff = 2.0 * Double.pi * cutoffCycles
+
+            while readPhase < Double(frameCount) {
+                let center = Int(floor(readPhase))
+                var acc: Double = 0.0
+                var weightSum: Double = 0.0
+                let kStart = center - radius
+                let kEnd = center + radius
+
+                for k in kStart...kEnd {
+                    let dist = Double(k) - readPhase
+                    if abs(dist) >= radiusD {
+                        continue
+                    }
+                    let window = 0.5 * (1.0 + cos(Double.pi * dist / radiusD))
+                    let x = twoPiCutoff * dist
+                    let sinc = (abs(x) < 1e-9) ? 1.0 : (sin(x) / x)
+                    let weight = window * sinc
+
+                    let sample: Float
+                    if k >= 0 && k < frameCount {
+                        sample = monoScratch[k]
+                    } else if k < 0 {
+                        if prevTailCount > 0 {
+                            let tailIdx = max(0, min(prevTailCount - 1, prevTailCount + k))
+                            sample = prevTail[tailIdx]
+                        } else {
+                            sample = monoScratch[0]
+                        }
+                    } else {
+                        sample = monoScratch[frameCount - 1]
+                    }
+
+                    let clean = sample.isFinite ? Double(sample) : 0.0
+                    acc += clean * weight
+                    weightSum += weight
+                }
+
+                let rawOut = (weightSum > 1e-12) ? Float(acc / weightSum) : 0.0
+                output.append(min(1.0, max(-1.0, rawOut)))
+                readPhase += ratio
+            }
+
+            readPhase = max(0.0, readPhase - Double(frameCount))
+            let keep = min(frameCount, min(prevTail.count, radius + 2))
+            if keep > 0 {
+                let startIdx = frameCount - keep
+                for i in 0..<keep {
+                    prevTail[i] = monoScratch[startIdx + i]
+                }
+            }
+            prevTailCount = keep
+        } else {
+            while readPhase < Double(frameCount) {
+                let i0 = Int(floor(readPhase))
+                let frac = Float(readPhase - Double(i0))
+                let s0: Float
+                if i0 < 0 {
+                    s0 = (prevTailCount > 0) ? prevTail[prevTailCount - 1] : monoScratch[0]
+                } else {
+                    s0 = monoScratch[min(i0, frameCount - 1)]
+                }
+                let i1 = min(max(0, i0 + 1), frameCount - 1)
+                let s1 = monoScratch[i1]
+                let c0 = s0.isFinite ? s0 : 0.0
+                let c1 = s1.isFinite ? s1 : 0.0
+                output.append(min(1.0, max(-1.0, c0 + (c1 - c0) * frac)))
+                readPhase += ratio
+            }
+
+            readPhase = max(0.0, readPhase - Double(frameCount))
+            prevTail[0] = monoScratch[frameCount - 1]
+            prevTailCount = 1
+        }
+
+        return output
+    }
+
+    private mutating func extractMonoFloat32(
+        from buffer: AVAudioPCMBuffer,
+        frameCount: Int,
+        channels: Int,
+        logger: Logger?
+    ) -> Bool {
+        let format = buffer.format
+        let isInterleaved = format.isInterleaved
+
+        switch format.commonFormat {
+        case .pcmFormatFloat32:
+            if !isInterleaved, let chData = buffer.floatChannelData {
+                return monoScratch.withUnsafeMutableBufferPointer { dstBuf -> Bool in
+                    guard let dst = dstBuf.baseAddress else { return false }
+                    if channels == 1 {
+                        memcpy(dst, chData[0], frameCount * MemoryLayout<Float>.size)
+                    } else if channels == 2 {
+                        var half: Float = 0.5
+                        vDSP_vasm(chData[0], 1, chData[1], 1, &half, dst, 1, vDSP_Length(frameCount))
+                    } else {
+                        memcpy(dst, chData[0], frameCount * MemoryLayout<Float>.size)
+                        for c in 1..<channels {
+                            vDSP_vadd(dst, 1, chData[c], 1, dst, 1, vDSP_Length(frameCount))
+                        }
+                        var inv = 1.0 / Float(channels)
+                        vDSP_vsmul(dst, 1, &inv, dst, 1, vDSP_Length(frameCount))
+                    }
+                    return true
+                }
+            }
+
+            let abl = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
+            guard !abl.isEmpty,
+                  let rawData = abl[0].mData,
+                  Int(abl[0].mDataByteSize) >= frameCount * channels * MemoryLayout<Float>.size
+            else {
+                return logUnexpectedOnce(format: format, logger: logger)
+            }
+            let src = rawData.assumingMemoryBound(to: Float.self)
+            return monoScratch.withUnsafeMutableBufferPointer { dstBuf -> Bool in
+                guard let dst = dstBuf.baseAddress else { return false }
+                if channels == 1 {
+                    memcpy(dst, src, frameCount * MemoryLayout<Float>.size)
+                } else if channels == 2 {
+                    var half: Float = 0.5
+                    vDSP_vasm(src, 2, src.advanced(by: 1), 2, &half, dst, 1, vDSP_Length(frameCount))
+                } else {
+                    let stride = vDSP_Stride(channels)
+                    var one: Float = 1.0
+                    vDSP_vsmul(src, stride, &one, dst, 1, vDSP_Length(frameCount))
+                    for c in 1..<channels {
+                        vDSP_vadd(dst, 1, src.advanced(by: c), stride, dst, 1, vDSP_Length(frameCount))
+                    }
+                    var inv = 1.0 / Float(channels)
+                    vDSP_vsmul(dst, 1, &inv, dst, 1, vDSP_Length(frameCount))
+                }
+                return true
+            }
+
+        case .pcmFormatInt16:
+            if channelScratch.count < frameCount {
+                channelScratch = [Float](repeating: 0.0, count: max(frameCount, 1_024))
+            }
+            if !isInterleaved, let chData = buffer.int16ChannelData {
+                return monoScratch.withUnsafeMutableBufferPointer { dstBuf -> Bool in
+                    guard let dst = dstBuf.baseAddress else { return false }
+                    vDSP_vflt16(chData[0], 1, dst, 1, vDSP_Length(frameCount))
+                    if channels > 1 {
+                        channelScratch.withUnsafeMutableBufferPointer { tmpBuf in
+                            guard let tmp = tmpBuf.baseAddress else { return }
+                            for c in 1..<channels {
+                                vDSP_vflt16(chData[c], 1, tmp, 1, vDSP_Length(frameCount))
+                                vDSP_vadd(dst, 1, tmp, 1, dst, 1, vDSP_Length(frameCount))
+                            }
+                        }
+                    }
+                    var scale = 1.0 / (32_768.0 * Float(channels))
+                    vDSP_vsmul(dst, 1, &scale, dst, 1, vDSP_Length(frameCount))
+                    return true
+                }
+            }
+
+            let abl = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
+            guard !abl.isEmpty,
+                  let rawData = abl[0].mData,
+                  Int(abl[0].mDataByteSize) >= frameCount * channels * MemoryLayout<Int16>.size
+            else {
+                return logUnexpectedOnce(format: format, logger: logger)
+            }
+            let src = rawData.assumingMemoryBound(to: Int16.self)
+            let stride = vDSP_Stride(channels)
+            return monoScratch.withUnsafeMutableBufferPointer { dstBuf -> Bool in
+                guard let dst = dstBuf.baseAddress else { return false }
+                vDSP_vflt16(src, stride, dst, 1, vDSP_Length(frameCount))
+                if channels > 1 {
+                    channelScratch.withUnsafeMutableBufferPointer { tmpBuf in
+                        guard let tmp = tmpBuf.baseAddress else { return }
+                        for c in 1..<channels {
+                            vDSP_vflt16(src.advanced(by: c), stride, tmp, 1, vDSP_Length(frameCount))
+                            vDSP_vadd(dst, 1, tmp, 1, dst, 1, vDSP_Length(frameCount))
+                        }
+                    }
+                }
+                var scale = 1.0 / (32_768.0 * Float(channels))
+                vDSP_vsmul(dst, 1, &scale, dst, 1, vDSP_Length(frameCount))
+                return true
+            }
+
+        case .pcmFormatInt32:
+            if channelScratch.count < frameCount {
+                channelScratch = [Float](repeating: 0.0, count: max(frameCount, 1_024))
+            }
+            if !isInterleaved, let chData = buffer.int32ChannelData {
+                return monoScratch.withUnsafeMutableBufferPointer { dstBuf -> Bool in
+                    guard let dst = dstBuf.baseAddress else { return false }
+                    vDSP_vflt32(chData[0], 1, dst, 1, vDSP_Length(frameCount))
+                    if channels > 1 {
+                        channelScratch.withUnsafeMutableBufferPointer { tmpBuf in
+                            guard let tmp = tmpBuf.baseAddress else { return }
+                            for c in 1..<channels {
+                                vDSP_vflt32(chData[c], 1, tmp, 1, vDSP_Length(frameCount))
+                                vDSP_vadd(dst, 1, tmp, 1, dst, 1, vDSP_Length(frameCount))
+                            }
+                        }
+                    }
+                    var scale = 1.0 / (2_147_483_648.0 * Float(channels))
+                    vDSP_vsmul(dst, 1, &scale, dst, 1, vDSP_Length(frameCount))
+                    return true
+                }
+            }
+
+            let abl = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
+            guard !abl.isEmpty,
+                  let rawData = abl[0].mData,
+                  Int(abl[0].mDataByteSize) >= frameCount * channels * MemoryLayout<Int32>.size
+            else {
+                return logUnexpectedOnce(format: format, logger: logger)
+            }
+            let src = rawData.assumingMemoryBound(to: Int32.self)
+            let stride = vDSP_Stride(channels)
+            return monoScratch.withUnsafeMutableBufferPointer { dstBuf -> Bool in
+                guard let dst = dstBuf.baseAddress else { return false }
+                vDSP_vflt32(src, stride, dst, 1, vDSP_Length(frameCount))
+                if channels > 1 {
+                    channelScratch.withUnsafeMutableBufferPointer { tmpBuf in
+                        guard let tmp = tmpBuf.baseAddress else { return }
+                        for c in 1..<channels {
+                            vDSP_vflt32(src.advanced(by: c), stride, tmp, 1, vDSP_Length(frameCount))
+                            vDSP_vadd(dst, 1, tmp, 1, dst, 1, vDSP_Length(frameCount))
+                        }
+                    }
+                }
+                var scale = 1.0 / (2_147_483_648.0 * Float(channels))
+                vDSP_vsmul(dst, 1, &scale, dst, 1, vDSP_Length(frameCount))
+                return true
+            }
+
+        case .otherFormat, .pcmFormatFloat64:
+            return logUnexpectedOnce(format: format, logger: logger)
+        @unknown default:
+            return logUnexpectedOnce(format: format, logger: logger)
+        }
+    }
+
+    private mutating func logUnexpectedOnce(format: AVAudioFormat, logger: Logger?) -> Bool {
+        if !loggedUnexpectedFormat {
+            loggedUnexpectedFormat = true
+            logger?.error(
+                "Unsupported audio input PCM format: commonFormat=\(format.commonFormat.rawValue, privacy: .public) sampleRate=\(format.sampleRate, privacy: .public) channels=\(format.channelCount, privacy: .public) interleaved=\(format.isInterleaved, privacy: .public)"
+            )
+        }
+        return false
+    }
+}
+
 private final class AudioCleanupBox: @unchecked Sendable {
     private let lock = NSLock()
     private var configObserver: NSObjectProtocol?
     private var watchdogTimer: DispatchSourceTimer?
+    private var ciPlaybackTimer: DispatchSourceTimer?
     private var bluetoothHoldTimer: DispatchSourceTimer?
     private var bluetoothHoldDeviceID: AudioDeviceID = kAudioObjectUnknown
     private var bluetoothHoldIOProcID: AudioDeviceIOProcID?
@@ -108,6 +451,14 @@ private final class AudioCleanupBox: @unchecked Sendable {
         lock.lock()
         let old = watchdogTimer
         watchdogTimer = timer
+        lock.unlock()
+        old?.cancel()
+    }
+
+    func setCIPlaybackTimer(_ timer: DispatchSourceTimer?) {
+        lock.lock()
+        let old = ciPlaybackTimer
+        ciPlaybackTimer = timer
         lock.unlock()
         old?.cancel()
     }
@@ -153,42 +504,41 @@ private final class AudioCleanupBox: @unchecked Sendable {
     func releaseAll() {
         setConfigObserver(nil)
         setWatchdogTimer(nil)
+        setCIPlaybackTimer(nil)
         releaseBluetoothHold()
     }
 }
 
 private final class RealtimeTapContext: @unchecked Sendable {
-    let converter: AVAudioConverter?
-    let targetFormat: AVAudioFormat
-    let hwSampleRate: Double
     let frameTracker: AtomicTimestampBox
     let pcmCallback: (@Sendable (_ samples: [Float], _ sampleRateHz: UInt32) -> Void)?
+    let logger: Logger
+    var resampler: PCM16kHzMonoResampler
     var highPass: Butterworth80HzHighPassFilter
 
     init(
-        converter: AVAudioConverter?,
-        targetFormat: AVAudioFormat,
-        hwSampleRate: Double,
         frameTracker: AtomicTimestampBox,
-        pcmCallback: (@Sendable (_ samples: [Float], _ sampleRateHz: UInt32) -> Void)?
+        pcmCallback: (@Sendable (_ samples: [Float], _ sampleRateHz: UInt32) -> Void)?,
+        logger: Logger
     ) {
-        self.converter = converter
-        self.targetFormat = targetFormat
-        self.hwSampleRate = hwSampleRate
         self.frameTracker = frameTracker
         self.pcmCallback = pcmCallback
+        self.logger = logger
+        self.resampler = PCM16kHzMonoResampler()
         self.highPass = Butterworth80HzHighPassFilter(sampleRate: 16_000.0)
     }
 }
 
-/// Low-latency 16 kHz `AVAudioEngine` capture with Voxt's 20-second silent Bluetooth `IOProc` hold and `MicDisconnected` rescue.
+/// Low-latency 16 kHz `AVAudioEngine` capture with direct multi-channel downmixing, Voxt's 20-second silent Bluetooth `IOProc` hold, and `MicDisconnected` rescue.
 @MainActor
 public final class AudioCaptureEngine {
     public static let bluetoothHoldDurationSeconds: TimeInterval = 20.0
     public static let callbackWatchdogSeconds: TimeInterval = 1.2
+    public static let ciAudioWAVEnvKey = "VOXFLOW_CI_AUDIO_WAV_PATH"
 
     public let isHardwareCaptureEnabled: Bool
 
+    private let environmentOverrides: [String: String]?
     private let logger = Logger(subsystem: "com.voxflow.inputmethod.macos", category: "AudioCapture")
     private let audioEngine = AVAudioEngine()
     private let processingQueue = DispatchQueue(label: "com.voxflow.audio.capture", qos: .userInteractive)
@@ -196,6 +546,7 @@ public final class AudioCaptureEngine {
 
     private var activeInputDeviceID: AudioDeviceID = kAudioObjectUnknown
     private var isStreamCapturing: Bool = false
+    private var isHardwareTapRunning: Bool = false
     private var isAwaitingMicrophoneAuthorization: Bool = false
     private var isWantingCaptureAfterAuthorization: Bool = false
     private var lastFrameUptimeNanos: UInt64 = 0
@@ -206,10 +557,15 @@ public final class AudioCaptureEngine {
 
     public var onPCMFrames: (@Sendable (_ samples: [Float], _ sampleRateHz: UInt32) -> Void)?
     public var onMicDisconnected: (@MainActor () -> Void)?
+    public var onMicrophonePermissionDenied: (@MainActor () -> Void)?
     public var onPermissionStateChanged: (@MainActor () -> Void)?
 
-    public init(enableHardwareCapture: Bool = true) {
+    public init(
+        enableHardwareCapture: Bool = true,
+        environment: [String: String]? = nil
+    ) {
         self.isHardwareCaptureEnabled = enableHardwareCapture
+        self.environmentOverrides = environment
         if enableHardwareCapture {
             installConfigurationChangeObserver()
         }
@@ -219,9 +575,50 @@ public final class AudioCaptureEngine {
         cleanup.releaseAll()
     }
 
-    /// Returns `true` when macOS microphone capture authorization is granted.
+    /// Machine-parseable system TCC microphone authorization token (`authorized`, `denied`, `restricted`, `not_determined`).
+    nonisolated public static var systemMicrophoneAuthorizationLabel: String {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            return "authorized"
+        case .denied:
+            return "denied"
+        case .restricted:
+            return "restricted"
+        case .notDetermined:
+            return "not_determined"
+        @unknown default:
+            return "unknown"
+        }
+    }
+
+    /// Builds a `48,000 Hz` 2-channel discrete-layout `AVAudioFormat` (`kAudioChannelLayoutTag_DiscreteInOrder | 2`, matching `BlackHole 2ch` and USB interfaces).
+    nonisolated public static func make48kHzDiscrete2ChFormat(
+        commonFormat: AVAudioCommonFormat = .pcmFormatFloat32,
+        interleaved: Bool = false
+    ) -> AVAudioFormat? {
+        let discrete2ChTag: AudioChannelLayoutTag = kAudioChannelLayoutTag_DiscreteInOrder | 2
+        if let discreteLayout = AVAudioChannelLayout(layoutTag: discrete2ChTag) {
+            return AVAudioFormat(
+                commonFormat: commonFormat,
+                sampleRate: 48_000.0,
+                interleaved: interleaved,
+                channelLayout: discreteLayout
+            )
+        }
+        return AVAudioFormat(
+            commonFormat: commonFormat,
+            sampleRate: 48_000.0,
+            channels: 2,
+            interleaved: interleaved
+        )
+    }
+
+    /// Returns `true` when macOS microphone capture authorization is granted (or an explicit CI WAV loopback hook is configured).
     public var isMicrophoneAuthorized: Bool {
-        AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        if resolvedCIAudioWAVURL() != nil {
+            return true
+        }
+        return AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     }
 
     /// Requests macOS microphone permission if undetermined.
@@ -263,11 +660,20 @@ public final class AudioCaptureEngine {
         }
     }
 
-    /// Starts 16 kHz mono Float32 microphone capture immediately (`0 ms` trigger path), requesting undetermined TCC access asynchronously or throwing on denied access.
+    /// Starts 16 kHz mono Float32 microphone capture immediately (`0 ms` trigger path), streaming `VOXFLOW_CI_AUDIO_WAV_PATH` when explicitly configured for headless CI or requesting/checking TCC access on hardware devices.
     public func startCapture() throws {
         guard !isStreamCapturing else { return }
         if !isHardwareCaptureEnabled {
+            if let ciWAV = resolvedCIAudioWAVURL() {
+                try startCIWAVLoopbackCapture(wavURL: ciWAV)
+                return
+            }
             isStreamCapturing = true
+            return
+        }
+
+        if let ciWAV = resolvedCIAudioWAVURL() {
+            try startCIWAVLoopbackCapture(wavURL: ciWAV)
             return
         }
 
@@ -290,23 +696,21 @@ public final class AudioCaptureEngine {
                             if shouldStart && !self.isStreamCapturing {
                                 do {
                                     try self.startCapture()
+                                } catch AudioCaptureStartError.microphonePermissionDenied {
+                                    self.onMicrophonePermissionDenied?()
                                 } catch {
                                     self.onMicDisconnected?()
                                 }
                             }
                         } else if shouldStart {
-                            self.onMicDisconnected?()
+                            self.onMicrophonePermissionDenied?()
                         }
                     }
                 }
             }
             return
         case .denied, .restricted:
-            throw NSError(
-                domain: "com.voxflow.audio",
-                code: -6,
-                userInfo: [NSLocalizedDescriptionKey: "Microphone permission denied in System Settings -> Privacy & Security -> Microphone"]
-            )
+            throw AudioCaptureStartError.microphonePermissionDenied
         @unknown default:
             break
         }
@@ -317,38 +721,18 @@ public final class AudioCaptureEngine {
         let inputNode = audioEngine.inputNode
         let hwFormat = inputNode.outputFormat(forBus: 0)
         guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
-            throw NSError(
-                domain: "com.voxflow.audio",
-                code: -5,
-                userInfo: [NSLocalizedDescriptionKey: "No active audio input device format"]
-            )
+            throw AudioCaptureStartError.noActiveInputFormat
         }
 
-        guard let targetFormat = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: 16_000.0,
-            channels: 1,
-            interleaved: false
-        ) else {
-            throw NSError(
-                domain: "com.voxflow.audio",
-                code: -5,
-                userInfo: [NSLocalizedDescriptionKey: "Failed creating 16 kHz PCM format"]
-            )
-        }
-
-        let converter = AVAudioConverter(from: hwFormat, to: targetFormat)
         let frameTracker = AtomicTimestampBox()
         frameTracker.touch()
         self.lastFrameUptimeNanos = frameTracker.read()
         self.activeInputDeviceID = Self.defaultInputAudioDeviceID()
 
         let tapContext = RealtimeTapContext(
-            converter: converter,
-            targetFormat: targetFormat,
-            hwSampleRate: hwFormat.sampleRate,
             frameTracker: frameTracker,
-            pcmCallback: self.onPCMFrames
+            pcmCallback: self.onPCMFrames,
+            logger: self.logger
         )
 
         inputNode.removeTap(onBus: 0)
@@ -356,6 +740,7 @@ public final class AudioCaptureEngine {
 
         audioEngine.prepare()
         try audioEngine.start()
+        isHardwareTapRunning = true
         isStreamCapturing = true
         armCaptureWatchdog(frameTracker: frameTracker)
     }
@@ -367,60 +752,210 @@ public final class AudioCaptureEngine {
         context: RealtimeTapContext
     ) {
         inputNode.installTap(onBus: 0, bufferSize: 512, format: hwFormat) { buffer, _ in
-            context.frameTracker.touch()
-            var samples16k: [Float] = []
-
-            if let converter = context.converter {
-                let ratio = 16_000.0 / context.hwSampleRate
-                let outCapacity = AVAudioFrameCount(max(64, Int(Double(buffer.frameLength) * ratio) + 32))
-                if let convertedBuf = AVAudioPCMBuffer(pcmFormat: context.targetFormat, frameCapacity: outCapacity) {
-                    final class InputConsumedBox: @unchecked Sendable {
-                        var consumed = false
-                    }
-                    let stateBox = InputConsumedBox()
-                    var convError: NSError?
-                    converter.convert(to: convertedBuf, error: &convError) { _, outStatus in
-                        if stateBox.consumed {
-                            outStatus.pointee = .noDataNow
-                            return nil
-                        }
-                        stateBox.consumed = true
-                        outStatus.pointee = .haveData
-                        return buffer
-                    }
-                    if convError == nil,
-                       let chData = convertedBuf.floatChannelData?[0],
-                       convertedBuf.frameLength > 0
-                    {
-                        samples16k = Array(UnsafeBufferPointer(start: chData, count: Int(convertedBuf.frameLength)))
-                    }
-                }
-            } else if let chData = buffer.floatChannelData?[0], buffer.frameLength > 0 {
-                samples16k = Array(UnsafeBufferPointer(start: chData, count: Int(buffer.frameLength)))
-            }
-
-            guard !samples16k.isEmpty else { return }
-            context.highPass.processInPlace(&samples16k)
-            context.pcmCallback?(samples16k, 16_000)
+            processTapBuffer(buffer, context: context)
         }
+    }
+
+    nonisolated private static func processTapBuffer(
+        _ buffer: AVAudioPCMBuffer,
+        context: RealtimeTapContext
+    ) {
+        context.frameTracker.touch()
+        var samples16k = context.resampler.process(buffer, logger: context.logger)
+        guard !samples16k.isEmpty else { return }
+        context.highPass.processInPlace(&samples16k)
+        context.pcmCallback?(samples16k, 16_000)
     }
 
     /// Stops hardware microphone capture so the macOS orange mic privacy dot extinguishes immediately (`MicClosedWhenIdle`).
     public func stopCapture() {
         isWantingCaptureAfterAuthorization = false
+        cleanup.setCIPlaybackTimer(nil)
         guard isStreamCapturing else { return }
         isStreamCapturing = false
         cleanup.setWatchdogTimer(nil)
-        guard isHardwareCaptureEnabled else { return }
+        guard isHardwareCaptureEnabled, isHardwareTapRunning else {
+            isHardwareTapRunning = false
+            return
+        }
+        isHardwareTapRunning = false
 
         audioEngine.inputNode.removeTap(onBus: 0)
         audioEngine.stop()
-        audioEngine.prepare()
 
         let lastDevice = activeInputDeviceID
         if Self.isBluetoothAudioDevice(lastDevice) {
             beginBluetoothSilentHold(deviceID: lastDevice)
         }
+    }
+
+    private func resolvedCIAudioWAVURL() -> URL? {
+        let raw = (environmentOverrides?[Self.ciAudioWAVEnvKey]
+            ?? ProcessInfo.processInfo.environment[Self.ciAudioWAVEnvKey])?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !raw.isEmpty else { return nil }
+        return URL(fileURLWithPath: raw, isDirectory: false)
+    }
+
+    private func startCIWAVLoopbackCapture(wavURL: URL) throws {
+        cleanup.setCIPlaybackTimer(nil)
+        cleanup.setWatchdogTimer(nil)
+
+        let stereo48k = try Self.loadWAVAs48kHzStereoColumns(from: wavURL)
+        guard let discrete48kFormat = Self.make48kHzDiscrete2ChFormat(commonFormat: .pcmFormatFloat32, interleaved: false) else {
+            throw AudioCaptureStartError.ciAudioFileUnreadable(wavURL.path)
+        }
+
+        let frameTracker = AtomicTimestampBox()
+        frameTracker.touch()
+        self.lastFrameUptimeNanos = frameTracker.read()
+
+        let tapContext = RealtimeTapContext(
+            frameTracker: frameTracker,
+            pcmCallback: self.onPCMFrames,
+            logger: self.logger
+        )
+
+        let timer = Self.makeCIWAVPlaybackTimer(
+            queue: processingQueue,
+            left48k: stereo48k.left,
+            right48k: stereo48k.right,
+            format48k2Ch: discrete48kFormat,
+            context: tapContext
+        )
+        isHardwareTapRunning = false
+        isStreamCapturing = true
+        cleanup.setCIPlaybackTimer(timer)
+    }
+
+    nonisolated private static func loadWAVAs48kHzStereoColumns(
+        from wavURL: URL
+    ) throws -> (left: [Float], right: [Float]) {
+        let audioFile: AVAudioFile
+        do {
+            audioFile = try AVAudioFile(forReading: wavURL)
+        } catch {
+            throw AudioCaptureStartError.ciAudioFileUnreadable(wavURL.path)
+        }
+
+        let procFormat = audioFile.processingFormat
+        let totalFrames = AVAudioFrameCount(max(0, audioFile.length))
+        guard totalFrames > 0,
+              procFormat.sampleRate > 0,
+              procFormat.channelCount > 0,
+              let fileBuf = AVAudioPCMBuffer(pcmFormat: procFormat, frameCapacity: totalFrames)
+        else {
+            throw AudioCaptureStartError.ciAudioFileUnreadable(wavURL.path)
+        }
+        do {
+            try audioFile.read(into: fileBuf)
+        } catch {
+            throw AudioCaptureStartError.ciAudioFileUnreadable(wavURL.path)
+        }
+
+        let readCount = Int(fileBuf.frameLength)
+        guard readCount > 0, let chData = fileBuf.floatChannelData else {
+            throw AudioCaptureStartError.ciAudioFileUnreadable(wavURL.path)
+        }
+
+        let chCount = Int(procFormat.channelCount)
+        let srcLeft = Array(UnsafeBufferPointer(start: chData[0], count: readCount))
+        let srcRight: [Float]
+        if chCount >= 2 {
+            srcRight = Array(UnsafeBufferPointer(start: chData[1], count: readCount))
+        } else {
+            srcRight = srcLeft
+        }
+
+        let srcRate = procFormat.sampleRate
+        if abs(srcRate - 48_000.0) < 0.5 {
+            return (srcLeft, srcRight)
+        }
+        return (
+            linearResampleColumn(srcLeft, fromRate: srcRate, toRate: 48_000.0),
+            linearResampleColumn(srcRight, fromRate: srcRate, toRate: 48_000.0)
+        )
+    }
+
+    nonisolated private static func linearResampleColumn(
+        _ input: [Float],
+        fromRate: Double,
+        toRate: Double
+    ) -> [Float] {
+        guard !input.isEmpty, fromRate > 0, toRate > 0 else { return [] }
+        let ratio = fromRate / toRate
+        let outCount = max(1, Int((Double(input.count) / ratio).rounded()))
+        var out = [Float]()
+        out.reserveCapacity(outCount)
+        let lastIdx = input.count - 1
+        for i in 0..<outCount {
+            let srcPos = Double(i) * ratio
+            let i0 = min(lastIdx, max(0, Int(floor(srcPos))))
+            let i1 = min(lastIdx, i0 + 1)
+            let frac = Float(srcPos - Double(i0))
+            out.append(input[i0] + (input[i1] - input[i0]) * frac)
+        }
+        return out
+    }
+
+    // Build DispatchSourceHandler from a nonisolated static context so Swift 6 SE-0423 never injects a MainActor runtime trap onto processingQueue.
+    nonisolated private static func makeCIWAVPlaybackTimer(
+        queue: DispatchQueue,
+        left48k: [Float],
+        right48k: [Float],
+        format48k2Ch: AVAudioFormat,
+        context: RealtimeTapContext
+    ) -> DispatchSourceTimer {
+        final class CIPlaybackStateBox: @unchecked Sendable {
+            let format: AVAudioFormat
+            var offset: Int = 0
+
+            init(format: AVAudioFormat) {
+                self.format = format
+            }
+        }
+        let stateBox = CIPlaybackStateBox(format: format48k2Ch)
+        let chunkFrames = 960
+        let totalFrames = min(left48k.count, right48k.count)
+
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now(), repeating: .milliseconds(20))
+        timer.setEventHandler {
+            guard let pcmBuf = AVAudioPCMBuffer(
+                pcmFormat: stateBox.format,
+                frameCapacity: AVAudioFrameCount(chunkFrames)
+            ),
+            let chData = pcmBuf.floatChannelData
+            else {
+                return
+            }
+            pcmBuf.frameLength = AVAudioFrameCount(chunkFrames)
+            let dstL = chData[0]
+            let dstR = chData[1]
+            let start = stateBox.offset
+
+            if start < totalFrames {
+                let copyCount = min(chunkFrames, totalFrames - start)
+                for i in 0..<copyCount {
+                    dstL[i] = left48k[start + i]
+                    dstR[i] = right48k[start + i]
+                }
+                if copyCount < chunkFrames {
+                    for i in copyCount..<chunkFrames {
+                        dstL[i] = 0.0
+                        dstR[i] = 0.0
+                    }
+                }
+                stateBox.offset = start + copyCount
+            } else {
+                memset(dstL, 0, chunkFrames * MemoryLayout<Float>.size)
+                memset(dstR, 0, chunkFrames * MemoryLayout<Float>.size)
+            }
+
+            processTapBuffer(pcmBuf, context: context)
+        }
+        timer.resume()
+        return timer
     }
 
     private func installConfigurationChangeObserver() {
@@ -430,7 +965,7 @@ public final class AudioCaptureEngine {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.isStreamCapturing else { return }
+                guard let self, self.isStreamCapturing, self.isHardwareTapRunning else { return }
                 let currentDefault = Self.defaultInputAudioDeviceID()
                 let deviceAlive = Self.isAudioDeviceAlive(self.activeInputDeviceID)
                 if !deviceAlive || currentDefault == kAudioObjectUnknown || currentDefault != self.activeInputDeviceID {
@@ -471,7 +1006,7 @@ public final class AudioCaptureEngine {
             guard elapsedSeconds > watchdogSeconds else { return }
             DispatchQueue.main.async { [weak engine] in
                 MainActor.assumeIsolated {
-                    guard let engine, engine.isStreamCapturing else { return }
+                    guard let engine, engine.isStreamCapturing, engine.isHardwareTapRunning else { return }
                     if !isAudioDeviceAlive(engine.activeInputDeviceID) {
                         engine.stopCapture()
                         engine.onMicDisconnected?()

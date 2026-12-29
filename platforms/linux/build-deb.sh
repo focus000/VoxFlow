@@ -48,6 +48,7 @@ trap 'rm -rf "${WORK_DIR}"' EXIT
 PKG_ROOT="${WORK_DIR}/voxflow_${CLEAN_VERSION}_amd64"
 mkdir -p \
     "${PKG_ROOT}/DEBIAN" \
+    "${PKG_ROOT}/etc/xdg/autostart" \
     "${PKG_ROOT}/usr/bin" \
     "${PKG_ROOT}/usr/libexec" \
     "${PKG_ROOT}/usr/lib/x86_64-linux-gnu/fcitx5" \
@@ -61,6 +62,7 @@ mkdir -p \
 cp -f "${DAEMON_BIN}" "${PKG_ROOT}/usr/bin/voxflow-linux-daemon"
 strip --strip-unneeded "${PKG_ROOT}/usr/bin/voxflow-linux-daemon"
 chmod 0755 "${PKG_ROOT}/usr/bin/voxflow-linux-daemon"
+ln -sf voxflow-linux-daemon "${PKG_ROOT}/usr/bin/voxflow"
 
 cp -f "${FCITX5_SO}" "${PKG_ROOT}/usr/lib/x86_64-linux-gnu/fcitx5/libvoxflow-fcitx5.so"
 strip --strip-unneeded "${PKG_ROOT}/usr/lib/x86_64-linux-gnu/fcitx5/libvoxflow-fcitx5.so"
@@ -77,6 +79,25 @@ chmod 0755 "${PKG_ROOT}/usr/libexec/ibus-engine-voxflow"
 sed "s|@IBUS_LIBEXECDIR@|/usr/libexec|g; s|@PROJECT_VERSION@|${CLEAN_VERSION}|g" \
     "${SCRIPT_DIR}/ibus-voxflow/voxflow.xml.in" > "${PKG_ROOT}/usr/share/ibus/component/voxflow.xml"
 chmod 0644 "${PKG_ROOT}/usr/share/ibus/component/voxflow.xml"
+
+cat > "${PKG_ROOT}/etc/xdg/autostart/voxflow.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=VoxFlow Voice Input
+Comment=Local zero-configuration voice input daemon
+Exec=/usr/bin/voxflow-linux-daemon --daemon
+Icon=audio-input-microphone
+Terminal=false
+Categories=Utility;Accessibility;
+StartupNotify=false
+X-GNOME-Autostart-enabled=true
+EOF
+chmod 0644 "${PKG_ROOT}/etc/xdg/autostart/voxflow.desktop"
+
+cat > "${PKG_ROOT}/DEBIAN/conffiles" <<'EOF'
+/etc/xdg/autostart/voxflow.desktop
+EOF
+chmod 0644 "${PKG_ROOT}/DEBIAN/conffiles"
 
 cat > "${PKG_ROOT}/usr/lib/systemd/user/voxflow.service" <<'EOF'
 [Unit]
@@ -113,7 +134,7 @@ License: MIT or Apache-2.0
 EOF
 chmod 0644 "${PKG_ROOT}/usr/share/doc/voxflow/copyright"
 
-INSTALLED_KB="$(du -sk "${PKG_ROOT}/usr" | awk '{print $1}')"
+INSTALLED_KB="$(du -sk "${PKG_ROOT}/usr" "${PKG_ROOT}/etc" | awk '{sum += $1} END {print sum}')"
 
 cat > "${PKG_ROOT}/DEBIAN/control" <<EOF
 Package: voxflow
@@ -124,7 +145,7 @@ Architecture: amd64
 Maintainer: VoxFlow Contributors <noreply@github.com>
 Installed-Size: ${INSTALLED_KB}
 Depends: libc6 (>= 2.38), libstdc++6 (>= 13), libgomp1, libasound2t64 | libasound2, libgtk-3-0t64 | libgtk-3-0, libx11-6, libxtst6, libxfixes3, libxext6
-Recommends: fcitx5 | ibus, libvulkan1, libgtk-layer-shell0
+Recommends: fcitx5 | ibus, libvulkan1, libgtk-layer-shell0, libasound2-plugins, xclip, wl-clipboard
 Homepage: https://github.com/focus000/VoxFlow
 Description: Local zero-configuration voice input method for Fcitx5 and IBus
  VoxFlow streams inline speech preedit and commits context-formatted text
