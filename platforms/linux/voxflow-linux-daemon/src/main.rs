@@ -3,13 +3,20 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use voxflow_linux_daemon::platform_bridge::run_hud_self_test;
-use voxflow_linux_daemon::runtime::{query_local_status, run_daemon, transcribe_wav_file};
+use voxflow_linux_daemon::runtime::{
+    query_local_status, run_daemon, send_cli_session_action, transcribe_wav_file, CliSessionAction,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 enum CliCommand {
     Daemon {
         socket: Option<PathBuf>,
         no_hud: bool,
+    },
+    SessionControl {
+        action: CliSessionAction,
+        socket: Option<PathBuf>,
+        json: bool,
     },
     Status {
         socket: Option<PathBuf>,
@@ -23,6 +30,7 @@ enum CliCommand {
     SelfTestHud {
         json: bool,
     },
+    Version,
     Help,
 }
 
@@ -35,6 +43,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
     }
 
     let mut mode: Option<&str> = None;
+    let mut control_action: Option<CliSessionAction> = None;
     let mut socket: Option<PathBuf> = None;
     let mut wav_path: Option<PathBuf> = None;
     let mut app_id: Option<String> = None;
@@ -44,9 +53,26 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
     let mut idx = 0;
     while idx < args.len() {
         match args[idx].as_str() {
-            "--help" | "-h" => return Ok(CliCommand::Help),
-            "--daemon" => mode = Some("daemon"),
-            "--status" => mode = Some("status"),
+            "--help" | "-h" | "help" => return Ok(CliCommand::Help),
+            "--version" | "-V" | "version" => return Ok(CliCommand::Version),
+            "--daemon" | "daemon" => mode = Some("daemon"),
+            "--status" | "status" => mode = Some("status"),
+            "--start" | "--trigger-down" | "start" => {
+                mode = Some("control");
+                control_action = Some(CliSessionAction::Start);
+            }
+            "--stop" | "--trigger-up" | "stop" => {
+                mode = Some("control");
+                control_action = Some(CliSessionAction::Stop);
+            }
+            "--toggle" | "toggle" => {
+                mode = Some("control");
+                control_action = Some(CliSessionAction::Toggle);
+            }
+            "--cancel" | "cancel" => {
+                mode = Some("control");
+                control_action = Some(CliSessionAction::Cancel);
+            }
             "--self-test-hud" => mode = Some("self-test-hud"),
             "--transcribe-wav" => {
                 mode = Some("transcribe-wav");
@@ -81,6 +107,11 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
 
     match mode.unwrap_or("daemon") {
         "daemon" => Ok(CliCommand::Daemon { socket, no_hud }),
+        "control" => Ok(CliCommand::SessionControl {
+            action: control_action.unwrap_or(CliSessionAction::Toggle),
+            socket,
+            json,
+        }),
         "status" => Ok(CliCommand::Status { socket, json }),
         "transcribe-wav" => {
             let Some(path) = wav_path else {
@@ -99,11 +130,16 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
 
 fn print_usage() {
     println!(
-        "Usage: voxflow-linux-daemon [COMMAND] [OPTIONS]\n\
+        "VoxFlow Linux Daemon v{}\n\
+         Usage: voxflow-linux-daemon [COMMAND] [OPTIONS]\n\
          \n\
          Commands:\n\
          \x20 --daemon                              Run resident Unix socket IME daemon + HUD + tray (default)\n\
-         \x20 --status                              Print zero-config HardwareCapabilities and RuntimeProfile\n\
+         \x20 start | --start                       Begin Push-to-Talk capture (autostarts daemon if needed)\n\
+         \x20 stop | --stop                         Stop active capture, polish, and paste into focused window\n\
+         \x20 toggle | --toggle                     Toggle hands-on capture or finish and paste active speech\n\
+         \x20 cancel | --cancel                     Abort active session (<5ms) without committing text\n\
+         \x20 status | --status                     Print zero-config HardwareCapabilities and RuntimeProfile\n\
          \x20 --transcribe-wav <path> [--app-id ID] Run full DSP + ncnn VAD/ASR + FastPolish pipeline on WAV\n\
          \x20 --self-test-hud                       Verify GTK/X11 non-activating capsule HUD & Mutter guard\n\
          \x20 --help                                Show usage\n\
@@ -111,7 +147,8 @@ fn print_usage() {
          Options:\n\
          \x20 --socket <path>                       Override Unix domain socket path\n\
          \x20 --no-hud                              Run daemon without mapping GTK floating HUD\n\
-         \x20 --json                                Emit pure JSON output"
+         \x20 --json                                Emit pure JSON output",
+        env!("CARGO_PKG_VERSION")
     );
 }
 
@@ -150,6 +187,10 @@ fn main() -> ExitCode {
             print_usage();
             ExitCode::SUCCESS
         }
+        CliCommand::Version => {
+            println!("voxflow-linux-daemon {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
         CliCommand::Daemon { socket, no_hud } => {
             match run_daemon(socket.as_deref(), no_hud) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -159,6 +200,25 @@ fn main() -> ExitCode {
                 }
             }
         }
+        CliCommand::SessionControl {
+            action,
+            socket,
+            json,
+        } => match send_cli_session_action(action, socket.as_deref()) {
+            Ok(report) => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).expect("serialize CLI action JSON")
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("voxflow-linux-daemon {} error: {err}", action.as_str());
+                ExitCode::from(1)
+            }
+        },
         CliCommand::Status { socket, json } => match query_local_status(socket.as_deref()) {
             Ok(summary) => {
                 if json {

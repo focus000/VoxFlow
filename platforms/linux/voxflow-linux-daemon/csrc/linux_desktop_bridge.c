@@ -1,19 +1,24 @@
+#define _GNU_SOURCE
 #include "linux_desktop_bridge.h"
+#include "wlr_layer_shell_protocol.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <math.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <cairo/cairo.h>
 #include <gdk/gdk.h>
-#include <gdk/gdkwayland.h>
 #include <gdk/gdkx.h>
 #include <gio/gio.h>
-#include <gtk-layer-shell.h>
 #include <gtk/gtk.h>
 #include <pango/pangocairo.h>
 
@@ -74,11 +79,31 @@ static const char *VF_SNI_INTROSPECTION_XML =
     "  </interface>"
     "</node>";
 
+typedef struct VfWaylandShmSlot {
+    struct wl_buffer *buffer;
+    void *data;
+    size_t byte_len;
+    uint16_t width;
+    uint16_t height;
+    bool busy;
+} VfWaylandShmSlot;
+
 typedef struct VfDesktopState {
     bool initialized;
     uint32_t backend_tag;
     GtkWidget *window;
     GtkWidget *canvas;
+    struct wl_display *wl_dpy;
+    struct wl_registry *wl_reg;
+    struct wl_compositor *wl_comp;
+    struct wl_shm *wl_shm;
+    struct zwlr_layer_shell_v1 *wl_layer_shell;
+    struct wl_surface *wl_surf;
+    struct zwlr_layer_surface_v1 *wl_layer_surf;
+    bool wl_configured;
+    bool wl_closed;
+    uint32_t wl_last_serial;
+    VfWaylandShmSlot wl_slots[2];
     VfHudSnapshot snapshot;
     uint16_t applied_w;
     uint16_t applied_h;
@@ -299,12 +324,9 @@ static void draw_pango_text(
     g_object_unref(layout);
 }
 
-static gboolean on_capsule_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data) {
-    (void)user_data;
-    int alloc_w = gtk_widget_get_allocated_width(widget);
-    int alloc_h = gtk_widget_get_allocated_height(widget);
+static void render_capsule_cairo(cairo_t *cr, int alloc_w, int alloc_h) {
     if (alloc_w <= 0 || alloc_h <= 0) {
-        return FALSE;
+        return;
     }
 
     double w = (double)alloc_w;
@@ -450,7 +472,16 @@ static gboolean on_capsule_draw(GtkWidget *widget, cairo_t *cr, gpointer user_da
             );
         }
     }
+}
 
+static gboolean on_capsule_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data) {
+    (void)user_data;
+    int alloc_w = gtk_widget_get_allocated_width(widget);
+    int alloc_h = gtk_widget_get_allocated_height(widget);
+    if (alloc_w <= 0 || alloc_h <= 0) {
+        return FALSE;
+    }
+    render_capsule_cairo(cr, alloc_w, alloc_h);
     return TRUE;
 }
 
@@ -783,6 +814,332 @@ static void detect_accessibility_and_theme(void) {
     }
 }
 
+static void wl_shm_slot_destroy(VfWaylandShmSlot *slot) {
+    if (!slot) {
+        return;
+    }
+    if (slot->buffer) {
+        wl_buffer_destroy(slot->buffer);
+        slot->buffer = NULL;
+    }
+    if (slot->data && slot->byte_len > 0) {
+        munmap(slot->data, slot->byte_len);
+    }
+    memset(slot, 0, sizeof(*slot));
+}
+
+static void on_wl_buffer_release(void *data, struct wl_buffer *wl_buffer) {
+    (void)wl_buffer;
+    VfWaylandShmSlot *slot = (VfWaylandShmSlot *)data;
+    if (slot) {
+        slot->busy = false;
+    }
+}
+
+static const struct wl_buffer_listener g_wl_buffer_listener = {
+    .release = on_wl_buffer_release,
+};
+
+static bool wl_shm_slot_ensure(VfWaylandShmSlot *slot, uint16_t w, uint16_t h) {
+    if (slot->buffer && slot->width == w && slot->height == h && slot->data) {
+        return true;
+    }
+    wl_shm_slot_destroy(slot);
+    if (!g_desktop.wl_shm || w == 0 || h == 0) {
+        return false;
+    }
+
+    size_t stride = (size_t)w * 4u;
+    size_t size = stride * (size_t)h;
+    int fd = memfd_create("voxflow-hud-shm", MFD_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    if (ftruncate(fd, (off_t)size) < 0) {
+        close(fd);
+        return false;
+    }
+    void *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) {
+        close(fd);
+        return false;
+    }
+
+    struct wl_shm_pool *pool = wl_shm_create_pool(g_desktop.wl_shm, fd, (int32_t)size);
+    close(fd);
+    if (!pool) {
+        munmap(map, size);
+        return false;
+    }
+
+    struct wl_buffer *buf = wl_shm_pool_create_buffer(
+        pool,
+        0,
+        (int32_t)w,
+        (int32_t)h,
+        (int32_t)stride,
+        WL_SHM_FORMAT_ARGB8888
+    );
+    wl_shm_pool_destroy(pool);
+    if (!buf) {
+        munmap(map, size);
+        return false;
+    }
+
+    slot->buffer = buf;
+    slot->data = map;
+    slot->byte_len = size;
+    slot->width = w;
+    slot->height = h;
+    slot->busy = false;
+    wl_buffer_add_listener(buf, &g_wl_buffer_listener, slot);
+    return true;
+}
+
+static void on_wl_layer_surface_configure(
+    void *data,
+    struct zwlr_layer_surface_v1 *surface,
+    uint32_t serial,
+    uint32_t width,
+    uint32_t height
+) {
+    (void)data;
+    (void)width;
+    (void)height;
+    zwlr_layer_surface_v1_ack_configure(surface, serial);
+    g_desktop.wl_last_serial = serial;
+    g_desktop.wl_configured = true;
+}
+
+static void on_wl_layer_surface_closed(void *data, struct zwlr_layer_surface_v1 *surface) {
+    (void)data;
+    (void)surface;
+    g_desktop.wl_closed = true;
+}
+
+static const struct zwlr_layer_surface_v1_listener g_wl_layer_surface_listener = {
+    .configure = on_wl_layer_surface_configure,
+    .closed = on_wl_layer_surface_closed,
+};
+
+static void wl_unmap_layer_surface(void) {
+    for (int i = 0; i < 2; ++i) {
+        wl_shm_slot_destroy(&g_desktop.wl_slots[i]);
+    }
+    if (g_desktop.wl_layer_surf) {
+        zwlr_layer_surface_v1_destroy(g_desktop.wl_layer_surf);
+        g_desktop.wl_layer_surf = NULL;
+    }
+    if (g_desktop.wl_surf) {
+        wl_surface_destroy(g_desktop.wl_surf);
+        g_desktop.wl_surf = NULL;
+    }
+    g_desktop.wl_configured = false;
+    g_desktop.wl_closed = false;
+    g_desktop.applied_w = 0;
+    g_desktop.applied_h = 0;
+    if (g_desktop.wl_dpy) {
+        wl_display_flush(g_desktop.wl_dpy);
+    }
+}
+
+static void wl_teardown_connection(void) {
+    wl_unmap_layer_surface();
+    if (g_desktop.wl_layer_shell) {
+        zwlr_layer_shell_v1_destroy_safe(g_desktop.wl_layer_shell);
+        g_desktop.wl_layer_shell = NULL;
+    }
+    if (g_desktop.wl_shm) {
+        wl_shm_destroy(g_desktop.wl_shm);
+        g_desktop.wl_shm = NULL;
+    }
+    if (g_desktop.wl_comp) {
+        wl_compositor_destroy(g_desktop.wl_comp);
+        g_desktop.wl_comp = NULL;
+    }
+    if (g_desktop.wl_reg) {
+        wl_registry_destroy(g_desktop.wl_reg);
+        g_desktop.wl_reg = NULL;
+    }
+    if (g_desktop.wl_dpy) {
+        wl_display_disconnect(g_desktop.wl_dpy);
+        g_desktop.wl_dpy = NULL;
+    }
+}
+
+static void on_wl_registry_global(
+    void *data,
+    struct wl_registry *registry,
+    uint32_t name,
+    const char *interface,
+    uint32_t version
+) {
+    (void)data;
+    if (strcmp(interface, wl_compositor_interface.name) == 0) {
+        uint32_t v = version < 4u ? version : 4u;
+        g_desktop.wl_comp = (struct wl_compositor *)wl_registry_bind(
+            registry, name, &wl_compositor_interface, v
+        );
+    } else if (strcmp(interface, wl_shm_interface.name) == 0) {
+        g_desktop.wl_shm = (struct wl_shm *)wl_registry_bind(
+            registry, name, &wl_shm_interface, 1u
+        );
+    } else if (strcmp(interface, zwlr_layer_shell_v1_interface.name) == 0) {
+        uint32_t v = version < 4u ? version : 4u;
+        g_desktop.wl_layer_shell = (struct zwlr_layer_shell_v1 *)wl_registry_bind(
+            registry, name, &zwlr_layer_shell_v1_interface, v
+        );
+    }
+}
+
+static void on_wl_registry_global_remove(void *data, struct wl_registry *registry, uint32_t name) {
+    (void)data;
+    (void)registry;
+    (void)name;
+}
+
+static const struct wl_registry_listener g_wl_registry_listener = {
+    .global = on_wl_registry_global,
+    .global_remove = on_wl_registry_global_remove,
+};
+
+static void wl_pump_nonblocking(void) {
+    if (!g_desktop.wl_dpy) {
+        return;
+    }
+    while (wl_display_prepare_read(g_desktop.wl_dpy) != 0) {
+        if (wl_display_dispatch_pending(g_desktop.wl_dpy) < 0) {
+            return;
+        }
+    }
+    wl_display_flush(g_desktop.wl_dpy);
+
+    struct pollfd pfd;
+    pfd.fd = wl_display_get_fd(g_desktop.wl_dpy);
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN) != 0) {
+        wl_display_read_events(g_desktop.wl_dpy);
+        wl_display_dispatch_pending(g_desktop.wl_dpy);
+    } else {
+        wl_display_cancel_read(g_desktop.wl_dpy);
+    }
+}
+
+static bool wl_apply_layer_hud(uint16_t target_w, uint16_t target_h) {
+    if (!g_desktop.wl_dpy || !g_desktop.wl_comp || !g_desktop.wl_shm || !g_desktop.wl_layer_shell) {
+        return false;
+    }
+    if (g_desktop.wl_closed) {
+        wl_unmap_layer_surface();
+    }
+
+    if (!g_desktop.wl_surf) {
+        g_desktop.wl_surf = wl_compositor_create_surface(g_desktop.wl_comp);
+        if (!g_desktop.wl_surf) {
+            return false;
+        }
+        /* Empty wl_region input mask passes 100% of pointer clicks through on Wayland. */
+        struct wl_region *empty_input = wl_compositor_create_region(g_desktop.wl_comp);
+        if (empty_input) {
+            wl_surface_set_input_region(g_desktop.wl_surf, empty_input);
+            wl_region_destroy(empty_input);
+        }
+
+        /* zwlr_layer_shell_v1 KEYBOARD_INTERACTIVITY_NONE guarantees non-focusable Wayland overlay capsule. */
+        g_desktop.wl_layer_surf = zwlr_layer_shell_v1_get_layer_surface(
+            g_desktop.wl_layer_shell,
+            g_desktop.wl_surf,
+            NULL,
+            ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY,
+            "voxflow-hud"
+        );
+        if (!g_desktop.wl_layer_surf) {
+            wl_surface_destroy(g_desktop.wl_surf);
+            g_desktop.wl_surf = NULL;
+            return false;
+        }
+        zwlr_layer_surface_v1_set_size(g_desktop.wl_layer_surf, target_w, target_h);
+        zwlr_layer_surface_v1_set_anchor(g_desktop.wl_layer_surf, ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM);
+        zwlr_layer_surface_v1_set_margin(g_desktop.wl_layer_surf, 0, 0, 36, 0);
+        zwlr_layer_surface_v1_set_exclusive_zone(g_desktop.wl_layer_surf, 0);
+        zwlr_layer_surface_v1_set_keyboard_interactivity(
+            g_desktop.wl_layer_surf,
+            ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE
+        );
+        zwlr_layer_surface_v1_add_listener(
+            g_desktop.wl_layer_surf,
+            &g_wl_layer_surface_listener,
+            NULL
+        );
+        g_desktop.wl_configured = false;
+        g_desktop.applied_w = target_w;
+        g_desktop.applied_h = target_h;
+        wl_surface_commit(g_desktop.wl_surf);
+        wl_display_roundtrip(g_desktop.wl_dpy);
+    } else if (target_w != g_desktop.applied_w || target_h != g_desktop.applied_h) {
+        g_desktop.applied_w = target_w;
+        g_desktop.applied_h = target_h;
+        zwlr_layer_surface_v1_set_size(g_desktop.wl_layer_surf, target_w, target_h);
+        wl_surface_commit(g_desktop.wl_surf);
+        wl_display_roundtrip(g_desktop.wl_dpy);
+    }
+
+    if (!g_desktop.wl_configured) {
+        wl_display_roundtrip(g_desktop.wl_dpy);
+    }
+    if (!g_desktop.wl_configured) {
+        return false;
+    }
+
+    VfWaylandShmSlot *slot = &g_desktop.wl_slots[0];
+    if (slot->busy && !g_desktop.wl_slots[1].busy) {
+        slot = &g_desktop.wl_slots[1];
+    }
+    if (!wl_shm_slot_ensure(slot, target_w, target_h)) {
+        return false;
+    }
+
+    memset(slot->data, 0, slot->byte_len);
+    cairo_surface_t *surf = cairo_image_surface_create_for_data(
+        (unsigned char *)slot->data,
+        CAIRO_FORMAT_ARGB32,
+        (int)target_w,
+        (int)target_h,
+        (int)target_w * 4
+    );
+    cairo_t *cr = cairo_create(surf);
+    render_capsule_cairo(cr, (int)target_w, (int)target_h);
+    cairo_surface_flush(surf);
+    cairo_destroy(cr);
+    cairo_surface_destroy(surf);
+
+    slot->busy = true;
+    wl_surface_attach(g_desktop.wl_surf, slot->buffer, 0, 0);
+    wl_surface_damage(g_desktop.wl_surf, 0, 0, INT_MAX, INT_MAX);
+    wl_surface_commit(g_desktop.wl_surf);
+    wl_display_flush(g_desktop.wl_dpy);
+    return true;
+}
+
+static const char *probe_runtime_wayland_socket(char *out_buf, size_t cap) {
+    const char *xdg_rt = getenv("XDG_RUNTIME_DIR");
+    if (!xdg_rt || xdg_rt[0] == '\0') {
+        return NULL;
+    }
+    const char *candidates[] = { "wayland-1", "wayland-0" };
+    for (size_t i = 0; i < 2; ++i) {
+        char full[512];
+        snprintf(full, sizeof(full), "%s/%s", xdg_rt, candidates[i]);
+        struct stat st;
+        if (stat(full, &st) == 0 && S_ISSOCK(st.st_mode)) {
+            snprintf(out_buf, cap, "%s", candidates[i]);
+            return out_buf;
+        }
+    }
+    return NULL;
+}
+
 int32_t vf_linux_desktop_init(uint32_t *out_backend_tag) {
     if (g_desktop.initialized) {
         if (out_backend_tag) {
@@ -794,9 +1151,17 @@ int32_t vf_linux_desktop_init(uint32_t *out_backend_tag) {
     memset(&g_desktop, 0, sizeof(g_desktop));
     init_status_notifier_tray();
 
+    char probed_wl[64] = {0};
     const char *wl_env = getenv("WAYLAND_DISPLAY");
     const char *x11_env = getenv("DISPLAY");
     const char *desktop_env = getenv("XDG_CURRENT_DESKTOP");
+
+    if ((!wl_env || wl_env[0] == '\0') && (!x11_env || x11_env[0] == '\0')) {
+        wl_env = probe_runtime_wayland_socket(probed_wl, sizeof(probed_wl));
+        if (wl_env) {
+            setenv("WAYLAND_DISPLAY", wl_env, 0);
+        }
+    }
 
     if ((!wl_env || wl_env[0] == '\0') && (!x11_env || x11_env[0] == '\0')) {
         g_desktop.initialized = true;
@@ -805,6 +1170,35 @@ int32_t vf_linux_desktop_init(uint32_t *out_backend_tag) {
             *out_backend_tag = g_desktop.backend_tag;
         }
         return VF_OK;
+    }
+
+    if (wl_env && wl_env[0] != '\0') {
+        detect_accessibility_and_theme();
+        g_desktop.wl_dpy = wl_display_connect(wl_env);
+        if (g_desktop.wl_dpy) {
+            g_desktop.wl_reg = wl_display_get_registry(g_desktop.wl_dpy);
+            if (g_desktop.wl_reg) {
+                wl_registry_add_listener(g_desktop.wl_reg, &g_wl_registry_listener, NULL);
+                wl_display_roundtrip(g_desktop.wl_dpy);
+            }
+            bool layer_ok = (g_desktop.wl_comp != NULL) &&
+                            (g_desktop.wl_shm != NULL) &&
+                            (g_desktop.wl_layer_shell != NULL);
+            g_desktop.backend_tag = vf_linux_classify_hud_backend(
+                wl_env,
+                x11_env,
+                desktop_env,
+                layer_ok
+            );
+            if (g_desktop.backend_tag != VF_LINUX_HUD_WAYLAND_LAYER_SHELL) {
+                wl_teardown_connection();
+            }
+            g_desktop.initialized = true;
+            if (out_backend_tag) {
+                *out_backend_tag = g_desktop.backend_tag;
+            }
+            return VF_OK;
+        }
     }
 
     int argc = 0;
@@ -821,7 +1215,7 @@ int32_t vf_linux_desktop_init(uint32_t *out_backend_tag) {
     detect_accessibility_and_theme();
 
     GdkDisplay *display = gdk_display_get_default();
-    if (!display) {
+    if (!display || !GDK_IS_X11_DISPLAY(display)) {
         g_desktop.initialized = true;
         g_desktop.backend_tag = VF_LINUX_HUD_NONE;
         if (out_backend_tag) {
@@ -830,33 +1224,9 @@ int32_t vf_linux_desktop_init(uint32_t *out_backend_tag) {
         return VF_OK;
     }
 
-    if (GDK_IS_WAYLAND_DISPLAY(display)) {
-        bool layer_ok = gtk_layer_is_supported() != FALSE;
-        g_desktop.backend_tag = vf_linux_classify_hud_backend(
-            wl_env ? wl_env : "wayland-0",
-            x11_env,
-            desktop_env,
-            layer_ok
-        );
-    } else if (GDK_IS_X11_DISPLAY(display)) {
-        g_desktop.backend_tag = VF_LINUX_HUD_X11_OVERRIDE_REDIRECT;
-    } else {
-        g_desktop.backend_tag = VF_LINUX_HUD_NONE;
-    }
+    g_desktop.backend_tag = VF_LINUX_HUD_X11_OVERRIDE_REDIRECT;
 
-    if (g_desktop.backend_tag == VF_LINUX_HUD_SUPPRESSED_MUTTER_WAYLAND ||
-        g_desktop.backend_tag == VF_LINUX_HUD_NONE) {
-        g_desktop.initialized = true;
-        if (out_backend_tag) {
-            *out_backend_tag = g_desktop.backend_tag;
-        }
-        return VF_OK;
-    }
-
-    GtkWindowType win_type = (g_desktop.backend_tag == VF_LINUX_HUD_X11_OVERRIDE_REDIRECT)
-        ? GTK_WINDOW_POPUP
-        : GTK_WINDOW_TOPLEVEL;
-    GtkWidget *win = gtk_window_new(win_type);
+    GtkWidget *win = gtk_window_new(GTK_WINDOW_POPUP);
     gtk_widget_set_app_paintable(win, TRUE);
     gtk_window_set_decorated(GTK_WINDOW(win), FALSE);
     gtk_window_set_resizable(GTK_WINDOW(win), FALSE);
@@ -875,17 +1245,6 @@ int32_t vf_linux_desktop_init(uint32_t *out_backend_tag) {
         }
     }
 
-    if (g_desktop.backend_tag == VF_LINUX_HUD_WAYLAND_LAYER_SHELL) {
-        /* zwlr_layer_shell_v1 KeyboardMode::None guarantees non-focusable Wayland overlay capsule. */
-        gtk_layer_init_for_window(GTK_WINDOW(win));
-        gtk_layer_set_namespace(GTK_WINDOW(win), "voxflow-hud");
-        gtk_layer_set_layer(GTK_WINDOW(win), GTK_LAYER_SHELL_LAYER_OVERLAY);
-        gtk_layer_set_keyboard_mode(GTK_WINDOW(win), GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
-        gtk_layer_set_anchor(GTK_WINDOW(win), GTK_LAYER_SHELL_EDGE_BOTTOM, TRUE);
-        gtk_layer_set_margin(GTK_WINDOW(win), GTK_LAYER_SHELL_EDGE_BOTTOM, 36);
-        gtk_layer_set_exclusive_zone(GTK_WINDOW(win), 0);
-    }
-
     GtkWidget *canvas = gtk_drawing_area_new();
     gtk_container_add(GTK_CONTAINER(win), canvas);
     g_signal_connect(canvas, "draw", G_CALLBACK(on_capsule_draw), NULL);
@@ -898,9 +1257,7 @@ int32_t vf_linux_desktop_init(uint32_t *out_backend_tag) {
     gtk_widget_set_size_request(win, 176, 40);
     gtk_widget_set_size_request(canvas, 176, 40);
     gtk_widget_realize(win);
-    if (g_desktop.backend_tag == VF_LINUX_HUD_X11_OVERRIDE_REDIRECT) {
-        apply_x11_non_activating_attributes(win);
-    }
+    apply_x11_non_activating_attributes(win);
 
     g_desktop.initialized = true;
     if (out_backend_tag) {
@@ -928,6 +1285,19 @@ int32_t vf_linux_desktop_apply_hud(const VfHudSnapshot *snapshot) {
 
     update_status_notifier_tray(&g_desktop.snapshot);
 
+    if (g_desktop.backend_tag == VF_LINUX_HUD_WAYLAND_LAYER_SHELL) {
+        if (!snapshot->visible) {
+            wl_unmap_layer_surface();
+            vf_linux_desktop_pump_events();
+            return VF_OK;
+        }
+        uint16_t wl_w = snapshot->width_pt > 0 ? snapshot->width_pt : 176;
+        uint16_t wl_h = snapshot->height_pt > 0 ? snapshot->height_pt : 40;
+        (void)wl_apply_layer_hud(wl_w, wl_h);
+        vf_linux_desktop_pump_events();
+        return VF_OK;
+    }
+
     if (!g_desktop.window) {
         return VF_OK;
     }
@@ -948,12 +1318,7 @@ int32_t vf_linux_desktop_apply_hud(const VfHudSnapshot *snapshot) {
         g_desktop.applied_h = target_h;
         gtk_widget_set_size_request(g_desktop.canvas, (gint)target_w, (gint)target_h);
         gtk_widget_set_size_request(g_desktop.window, (gint)target_w, (gint)target_h);
-        if (g_desktop.backend_tag == VF_LINUX_HUD_WAYLAND_LAYER_SHELL) {
-            /* gtk-layer-shell protocol rule requires resize(1, 1) after set_size_request to shrink/grow surface. */
-            gtk_window_resize(GTK_WINDOW(g_desktop.window), 1, 1);
-        } else {
-            gtk_window_resize(GTK_WINDOW(g_desktop.window), (gint)target_w, (gint)target_h);
-        }
+        gtk_window_resize(GTK_WINDOW(g_desktop.window), (gint)target_w, (gint)target_h);
     }
 
     if (!gtk_widget_get_visible(g_desktop.window)) {
@@ -971,6 +1336,7 @@ int32_t vf_linux_desktop_apply_hud(const VfHudSnapshot *snapshot) {
 }
 
 void vf_linux_desktop_pump_events(void) {
+    wl_pump_nonblocking();
     GMainContext *ctx = g_main_context_default();
     if (!ctx) {
         return;
@@ -986,6 +1352,7 @@ void vf_linux_desktop_shutdown(void) {
     if (!g_desktop.initialized) {
         return;
     }
+    wl_teardown_connection();
     if (g_desktop.window) {
         gtk_widget_destroy(g_desktop.window);
         g_desktop.window = NULL;

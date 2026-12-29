@@ -148,7 +148,7 @@ clone_shallow_idempotent \
   "CMakeLists.txt" \
   "20261020"
 
-if [[ "${HOST_OS}" != "Darwin" && -f "${THIRD_PARTY_DIR}/ncnn-src/.gitmodules" && ! -f "${THIRD_PARTY_DIR}/ncnn-src/glslang/CMakeLists.txt" ]]; then
+if [[ "${HOST_OS}" != "Darwin" && -d "${THIRD_PARTY_DIR}/ncnn-src/.git" && -f "${THIRD_PARTY_DIR}/ncnn-src/.gitmodules" && ! -f "${THIRD_PARTY_DIR}/ncnn-src/glslang/CMakeLists.txt" ]]; then
   echo "[submodule] initializing glslang in third_party/ncnn-src for Vulkan shader compilation"
   git -C "${THIRD_PARTY_DIR}/ncnn-src" submodule update --init --depth 1 glslang
 fi

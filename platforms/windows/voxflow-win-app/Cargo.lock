@@ -738,7 +738,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "voxflow-asr"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "voxflow-hw",
  "voxflow-ncnn-sys",
@@ -747,7 +747,7 @@ dependencies = [
 
 [[package]]
 name = "voxflow-audio"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "cpal",
  "voxflow-types",
@@ -755,7 +755,7 @@ dependencies = [
 
 [[package]]
 name = "voxflow-core"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "serde",
  "voxflow-types",
@@ -763,14 +763,14 @@ dependencies = [
 
 [[package]]
 name = "voxflow-ctx"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "voxflow-types",
 ]
 
 [[package]]
 name = "voxflow-dict"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -779,7 +779,7 @@ dependencies = [
 
 [[package]]
 name = "voxflow-hw"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "voxflow-ncnn-sys",
  "voxflow-types",
@@ -787,14 +787,14 @@ dependencies = [
 
 [[package]]
 name = "voxflow-ncnn-sys"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "voxflow-types",
 ]
 
 [[package]]
 name = "voxflow-polish"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -805,14 +805,14 @@ dependencies = [
 
 [[package]]
 name = "voxflow-types"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "voxflow-win-app"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "serde",
  "serde_json",

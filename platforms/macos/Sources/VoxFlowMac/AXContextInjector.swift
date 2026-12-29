@@ -1,6 +1,7 @@
 import AppKit
 @preconcurrency import ApplicationServices
 @preconcurrency import Carbon.HIToolbox
+import Darwin
 import Foundation
 import RustCoreBridge
 import os
@@ -19,6 +20,7 @@ public final class AXContextInjector {
 
     internal var simulateSelfPIDFrontmost: Bool = false
     internal var simulateAccessibilityUntrusted: Bool = false
+    internal var simulatedFrontApp: (localizedName: String, bundleIdentifier: String, processIdentifier: pid_t)?
 
     private let logger = Logger(subsystem: "com.voxflow.inputmethod.macos", category: "AXInjector")
     private var pasteMutexLockedUntil: MonotonicMillis = MonotonicMillis(0)
@@ -54,10 +56,14 @@ public final class AXContextInjector {
     /// Builds an in-process `EditorContextSnapshot` for `VoxFlow`'s own Welcome / Test Pad window in `0 ms` with zero `AXUIElement` IPC.
     nonisolated public static func makeInProcessSelfContextSnapshot(
         cursorBefore: String = "",
-        selectedText: String? = nil
+        selectedText: String? = nil,
+        isSecureField: Bool? = nil,
+        supportsInlinePreedit: Bool = false
     ) -> EditorContextSnapshot {
         let bundleID = Bundle.main.bundleIdentifier ?? "com.voxflow.inputmethod.macos"
-        let secureField = isSystemSecureInputActive()
+        let secureField = isSecureField ?? isSecureEventInputActive(
+            forTargetPID: ProcessInfo.processInfo.processIdentifier
+        )
         let cleanSelected = secureField ? nil : selectedText
         let (profile, _) = classifyProfile(
             bundleID: bundleID,
@@ -77,7 +83,7 @@ public final class AXContextInjector {
             selectedText: cleanSelected,
             screenContext: nil,
             isSecureField: secureField,
-            supportsInlinePreedit: false,
+            supportsInlinePreedit: !secureField && supportsInlinePreedit,
             caretScreenRect: nil
         )
     }
@@ -94,9 +100,86 @@ public final class AXContextInjector {
         }
     }
 
-    /// Checks Carbon `IsSecureEventInputEnabled()` (`break-ui` #11) to detect active password / `sudo` fields system-wide.
+    nonisolated private static let secureHolderMemoTTLNanoseconds: UInt64 = 5_000_000
+    nonisolated private static let secureHolderMemo = OSAllocatedUnfairLock<
+        (checkedAtNanos: UInt64, holderPID: pid_t?)
+    >(initialState: (0, nil))
+
+    /// Returns the process identifier holding WindowServer `kCGSSessionSecureInputPID` when Carbon Secure Event Input is active.
+    nonisolated public static func currentSecureEventInputHolderPID() -> pid_t? {
+        guard IsSecureEventInputEnabled() else {
+            secureHolderMemo.withLock { state in
+                state = (0, nil)
+            }
+            return nil
+        }
+        let nowNanos = DispatchTime.now().uptimeNanoseconds
+        if let cached = secureHolderMemo.withLock({ state -> pid_t?? in
+            if state.checkedAtNanos > 0,
+               nowNanos >= state.checkedAtNanos,
+               (nowNanos - state.checkedAtNanos) < secureHolderMemoTTLNanoseconds
+            {
+                return .some(state.holderPID)
+            }
+            return nil
+        }) {
+            return cached
+        }
+
+        let resolvedPID: pid_t? = {
+            if let sessionDict = CGSessionCopyCurrentDictionary() as? [String: Any],
+               let number = sessionDict["kCGSSessionSecureInputPID"] as? NSNumber
+            {
+                let pid = pid_t(number.int32Value)
+                return pid > 0 ? pid : nil
+            }
+            return nil
+        }()
+        let stampedNanos = DispatchTime.now().uptimeNanoseconds
+        secureHolderMemo.withLock { state in
+            state = (stampedNanos, resolvedPID)
+        }
+        return resolvedPID
+    }
+
+    nonisolated private static func isLoginWindowProcess(pid: pid_t) -> Bool {
+        guard pid > 0 else { return false }
+        var buffer = [UInt8](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let length = buffer.withUnsafeMutableBytes { rawBuffer -> Int32 in
+            guard let baseAddress = rawBuffer.baseAddress else { return 0 }
+            return proc_pidpath(pid, baseAddress, UInt32(rawBuffer.count))
+        }
+        if length > 0 {
+            let path = String(decoding: buffer.prefix(Int(length)), as: UTF8.self)
+            return path == "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow"
+        }
+        return NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.apple.loginwindow"
+    }
+
+    // macOS WindowServer quirk: com.apple.loginwindow can retain kCGSSessionSecureInputPID after screen unlock; treat loginwindow as active only when loginwindow itself is targeted, and fail closed for every other holder PID (SecurityAgent, browser helpers, password managers, terminals).
+    /// Checks whether Carbon Secure Event Input (`break-ui` #11) is active for `targetPID`.
+    nonisolated public static func isSecureEventInputActive(forTargetPID targetPID: pid_t?) -> Bool {
+        guard IsSecureEventInputEnabled() else {
+            return false
+        }
+        guard let holderPID = currentSecureEventInputHolderPID() else {
+            return true
+        }
+        if isLoginWindowProcess(pid: holderPID) {
+            if let targetPID, targetPID > 0 {
+                return holderPID == targetPID
+            }
+            let frontBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            return frontBundleID == "com.apple.loginwindow"
+        }
+        return true
+    }
+
+    /// Checks Carbon `IsSecureEventInputEnabled()` (`break-ui` #11) against the active frontmost application.
     nonisolated public static func isSystemSecureInputActive() -> Bool {
-        IsSecureEventInputEnabled()
+        isSecureEventInputActive(
+            forTargetPID: NSWorkspace.shared.frontmostApplication?.processIdentifier
+        )
     }
 
     /// Classifies an application bundle identifier, window title, and optional selected text into `VoxContextProfileTag`.
@@ -167,13 +250,14 @@ public final class AXContextInjector {
     /// Reads the focused element via `AXUIElementCreateSystemWide()` when triggered globally outside `IMKInputController`.
     public func snapshotFocusedAppContext() -> EditorContextSnapshot {
         let frontApp = NSWorkspace.shared.frontmostApplication
-        if simulateSelfPIDFrontmost || Self.isCurrentProcess(pid: frontApp?.processIdentifier) || isSelfProcessFocused {
+        let resolvedPID = simulatedFrontApp?.processIdentifier ?? frontApp?.processIdentifier
+        if simulateSelfPIDFrontmost || (simulatedFrontApp == nil && (Self.isCurrentProcess(pid: resolvedPID) || isSelfProcessFocused)) {
             return snapshotInProcessSelfEditorContext()
         }
 
-        let appName = frontApp?.localizedName ?? ""
-        let bundleID = frontApp?.bundleIdentifier ?? ""
-        var secureField = Self.isSystemSecureInputActive()
+        let appName = simulatedFrontApp?.localizedName ?? frontApp?.localizedName ?? ""
+        let bundleID = simulatedFrontApp?.bundleIdentifier ?? frontApp?.bundleIdentifier ?? ""
+        var secureField = Self.isSecureEventInputActive(forTargetPID: resolvedPID)
         var windowTitle = ""
         var selectedText: String?
         var cursorBefore = ""
@@ -394,7 +478,10 @@ public final class AXContextInjector {
     private func snapshotInProcessSelfEditorContext() -> EditorContextSnapshot {
         var cursorBefore = ""
         var selectedText: String?
-        if let textView = NSApp?.keyWindow?.firstResponder as? NSTextView {
+        let responder = NSApp?.keyWindow?.firstResponder
+        let responderIsSecure = (responder is NSSecureTextField)
+            || Self.isSecureEventInputActive(forTargetPID: ProcessInfo.processInfo.processIdentifier)
+        if !responderIsSecure, let textView = responder as? NSTextView {
             let nsValue = textView.string as NSString
             let selRange = textView.selectedRange()
             if selRange.location != NSNotFound && selRange.location >= 0 {
@@ -409,7 +496,8 @@ public final class AXContextInjector {
         }
         return Self.makeInProcessSelfContextSnapshot(
             cursorBefore: cursorBefore,
-            selectedText: selectedText
+            selectedText: selectedText,
+            isSecureField: responderIsSecure
         )
     }
 

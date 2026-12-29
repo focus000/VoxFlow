@@ -322,4 +322,51 @@ mod tests {
             let _ = std::fs::remove_file(&lex_path);
         }
     }
+
+    #[test]
+    fn cli_start_stop_toggle_cancel_control_resident_daemon_without_latching_short_stops() {
+        use crate::runtime::{send_cli_session_action, CliSessionAction};
+
+        let idle_sock = unique_temp_path("cli-idle", "sock");
+        let noop_stop = send_cli_session_action(CliSessionAction::Stop, Some(&idle_sock))
+            .expect("stop against absent daemon must succeed idempotently");
+        assert_eq!(noop_stop.acknowledged_op, "noop_idle");
+        assert!(!noop_stop.daemon_autostarted);
+
+        let sock_path = unique_temp_path("cli-live", "sock");
+        let daemon_sock = sock_path.clone();
+        let handle = thread::spawn(move || {
+            run_daemon(Some(&daemon_sock), true).expect("daemon exited cleanly");
+        });
+
+        for _ in 0..80 {
+            if UnixStream::connect(&sock_path).is_ok() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        let start_rep = send_cli_session_action(CliSessionAction::Start, Some(&sock_path))
+            .expect("cli start");
+        assert_eq!(start_rep.acknowledged_op, "cli_start");
+
+        let stop_rep = send_cli_session_action(CliSessionAction::Stop, Some(&sock_path))
+            .expect("cli stop immediately (<220ms) must stop rather than latch toggle");
+        assert_eq!(stop_rep.acknowledged_op, "cli_stop");
+
+        let toggle_on = send_cli_session_action(CliSessionAction::Toggle, Some(&sock_path))
+            .expect("cli toggle on");
+        assert_eq!(toggle_on.acknowledged_op, "cli_toggle");
+
+        let cancel_rep = send_cli_session_action(CliSessionAction::Cancel, Some(&sock_path))
+            .expect("cli cancel");
+        assert_eq!(cancel_rep.acknowledged_op, "cancel");
+
+        let mut shutdown_stream = UnixStream::connect(&sock_path).expect("connect for shutdown");
+        use std::io::Write;
+        let mut payload = serde_json::to_vec(&IpcRequest::Shutdown).unwrap();
+        payload.push(b'\n');
+        shutdown_stream.write_all(&payload).unwrap();
+        handle.join().expect("join daemon thread");
+    }
 }

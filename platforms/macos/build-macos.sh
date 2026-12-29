@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+export PATH="${HOME}/.cargo/bin:${HOME}/.local/share/mise/shims:${PATH}:/opt/homebrew/bin:/usr/local/bin"
+if command -v rustup >/dev/null 2>&1; then
+    export PATH="$(dirname "$(command -v rustup)"):${PATH}"
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 BUILD_DIR="${SCRIPT_DIR}/build"
@@ -52,11 +57,11 @@ lipo -create \
 mv -f "${TMP_LIB}" "${UNIVERSAL_LIB_DIR}/libvoxflow_ffi.a"
 lipo -info "${UNIVERSAL_LIB_DIR}/libvoxflow_ffi.a"
 
-swift build --package-path "${SCRIPT_DIR}" -c release --triple arm64-apple-macosx15.0
-swift build --package-path "${SCRIPT_DIR}" -c release --triple x86_64-apple-macosx15.0
+swift build --package-path "${SCRIPT_DIR}" --scratch-path "${BUILD_DIR}/spm-arm64" -c release --triple arm64-apple-macosx15.0
+ARM64_BIN_PATH="$(swift build --package-path "${SCRIPT_DIR}" --scratch-path "${BUILD_DIR}/spm-arm64" -c release --triple arm64-apple-macosx15.0 --show-bin-path)"
 
-ARM64_BIN_PATH="$(swift build --package-path "${SCRIPT_DIR}" -c release --triple arm64-apple-macosx15.0 --show-bin-path)"
-X86_64_BIN_PATH="$(swift build --package-path "${SCRIPT_DIR}" -c release --triple x86_64-apple-macosx15.0 --show-bin-path)"
+swift build --package-path "${SCRIPT_DIR}" --scratch-path "${BUILD_DIR}/spm-x86_64" -c release --triple x86_64-apple-macosx15.0
+X86_64_BIN_PATH="$(swift build --package-path "${SCRIPT_DIR}" --scratch-path "${BUILD_DIR}/spm-x86_64" -c release --triple x86_64-apple-macosx15.0 --show-bin-path)"
 mkdir -p "${STAGING_APP}/Contents/MacOS" "${STAGING_APP}/Contents/Resources"
 mkdir -p "${STAGING_LAUNCHER}/Contents/MacOS" "${STAGING_LAUNCHER}/Contents/Resources"
 
@@ -151,6 +156,24 @@ if [[ "${INSTALL_IMK}" -eq 1 ]]; then
     xattr -dr com.apple.quarantine "${TMP_LAUNCHER}" 2>/dev/null || true
     rm -rf "${USER_LAUNCHER_APP}"
     mv "${TMP_LAUNCHER}" "${USER_LAUNCHER_APP}"
+
+    USER_SUPPORT_DIR="${HOME}/Library/Application Support/VoxFlow"
+    if [[ "$(uname -m)" == "arm64" && -d "${REPO_ROOT}/models/coreml-ane/SenseVoiceSmall_int8.mlmodelc" && ! -d "${USER_SUPPORT_DIR}/CoreMLModels/SenseVoiceSmall_int8.mlmodelc" ]]; then
+        mkdir -p "${USER_SUPPORT_DIR}"
+        TMP_COREML="${USER_SUPPORT_DIR}/.CoreMLModels.install.$$"
+        rm -rf "${TMP_COREML}"
+        cp -R "${REPO_ROOT}/models/coreml-ane" "${TMP_COREML}"
+        rm -rf "${USER_SUPPORT_DIR}/CoreMLModels"
+        mv "${TMP_COREML}" "${USER_SUPPORT_DIR}/CoreMLModels"
+    elif [[ "$(uname -m)" == "x86_64" && -d "${REPO_ROOT}/models/sense-voice-int8" && ! -d "${USER_SUPPORT_DIR}/models/sense-voice-int8" ]]; then
+        mkdir -p "${USER_SUPPORT_DIR}"
+        TMP_NCNN="${USER_SUPPORT_DIR}/.models.install.$$"
+        rm -rf "${TMP_NCNN}"
+        mkdir -p "${TMP_NCNN}"
+        cp -R "${REPO_ROOT}/models/silero-vad" "${REPO_ROOT}/models/sense-voice-int8" "${REPO_ROOT}/models/streaming-zipformer-small" "${TMP_NCNN}/"
+        rm -rf "${USER_SUPPORT_DIR}/models"
+        mv "${TMP_NCNN}" "${USER_SUPPORT_DIR}/models"
+    fi
 
     "${DEST_APP}/Contents/MacOS/voxflow-register-ime" "${DEST_APP}" || true
     killall VoxFlowMac 2>/dev/null || true

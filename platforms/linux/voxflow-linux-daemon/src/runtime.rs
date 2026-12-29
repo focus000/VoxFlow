@@ -1,9 +1,11 @@
 use std::collections::HashMap;
+use std::env;
 use std::fs;
-use std::io::BufReader;
+use std::io::{BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -18,13 +20,16 @@ use voxflow_audio::{
 use voxflow_core::{
     AppContextProfile, CommitObservation, HardwareCapabilities, HudViewModel, InjectionOutcome,
     Millis, OrchestratorObserver, RuntimeProfile, SampleRateHz, SurroundingContext, TextInjector,
-    VoxError, VoxOrchestrator, VoxResult,
+    TriggerMode, VoxError, VoxOrchestrator, VoxResult, VoxSessionState,
 };
 use voxflow_dict::UserLexicon;
 use voxflow_hw::auto_profile;
 use voxflow_polish::FastPolishEngine;
 
-use crate::fallback::{copy_to_system_clipboard, inject_fallback_text};
+use crate::fallback::{
+    copy_to_system_clipboard, ensure_wayland_compositor_env, inject_fallback_text,
+    probe_active_desktop_context,
+};
 use crate::ipc::{
     read_ipc_frame, resolve_lexicon_path, resolve_socket_path, write_ipc_event, IpcContextPayload,
     IpcEvent, IpcRequest, WireFraming,
@@ -55,11 +60,43 @@ fn install_signal_handlers() {
     }
 }
 
+/// CLI control actions dispatched to a resident `voxflow-linux-daemon` over Unix domain socket IPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CliSessionAction {
+    Start,
+    Stop,
+    Toggle,
+    Cancel,
+}
+
+impl CliSessionAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Toggle => "toggle",
+            Self::Cancel => "cancel",
+        }
+    }
+}
+
+/// Structured response returned by `start`, `stop`, `toggle`, and `cancel` CLI invocations.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CliActionReport {
+    pub action: String,
+    pub socket_path: String,
+    pub daemon_autostarted: bool,
+    pub acknowledged_op: String,
+}
+
 /// Structured output returned by `--status`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonStatusSummary {
     pub version: String,
     pub socket_path: String,
+    #[serde(default)]
+    pub daemon_running: bool,
     pub lexicon_path: String,
     pub lexicon_entries: usize,
     pub capabilities: HardwareCapabilities,
@@ -86,6 +123,7 @@ pub struct WavTranscriptionReport {
 pub fn query_local_status(socket_override: Option<&Path>) -> VoxResult<DaemonStatusSummary> {
     let (capabilities, profile) = auto_profile()?;
     let socket_path = resolve_socket_path(socket_override);
+    let daemon_running = UnixStream::connect(&socket_path).is_ok();
     let lexicon_path = resolve_lexicon_path();
     let lexicon_entries = UserLexicon::load_from_path(&lexicon_path)
         .map(|l| l.entries().len())
@@ -94,11 +132,206 @@ pub fn query_local_status(socket_override: Option<&Path>) -> VoxResult<DaemonSta
     Ok(DaemonStatusSummary {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         socket_path: socket_path.display().to_string(),
+        daemon_running,
         lexicon_path: lexicon_path.display().to_string(),
         lexicon_entries,
         capabilities,
         profile,
     })
+}
+
+/// Sends a `start`, `stop`, `toggle`, or `cancel` control command to the resident Linux daemon,
+/// auto-starting `--daemon` in the background when `start` or `toggle` finds no listener.
+pub fn send_cli_session_action(
+    action: CliSessionAction,
+    socket_override: Option<&Path>,
+) -> VoxResult<CliActionReport> {
+    let socket_path = resolve_socket_path(socket_override);
+    let mut daemon_autostarted = false;
+
+    let stream_opt = match UnixStream::connect(&socket_path) {
+        Ok(s) => Some(s),
+        Err(_) => match action {
+            CliSessionAction::Stop | CliSessionAction::Cancel => None,
+            CliSessionAction::Start | CliSessionAction::Toggle => {
+                let exe = env::current_exe().map_err(|e| VoxError::ContextUnavailable {
+                    detail: format!("failed resolving current executable for autostart: {e}"),
+                })?;
+                let mut cmd = Command::new(exe);
+                cmd.arg("--daemon");
+                if let Some(sock) = socket_override {
+                    cmd.arg("--socket").arg(sock);
+                }
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|e| VoxError::ContextUnavailable {
+                        detail: format!("failed spawning background voxflow-linux-daemon: {e}"),
+                    })?;
+                daemon_autostarted = true;
+                let mut connected = None;
+                for _ in 0..80 {
+                    thread::sleep(Duration::from_millis(35));
+                    if let Ok(s) = UnixStream::connect(&socket_path) {
+                        connected = Some(s);
+                        break;
+                    }
+                }
+                if connected.is_none() {
+                    return Err(VoxError::ContextUnavailable {
+                        detail: format!(
+                            "timed out waiting for background daemon socket '{}'",
+                            socket_path.display()
+                        ),
+                    });
+                }
+                connected
+            }
+        },
+    };
+
+    let Some(mut stream) = stream_opt else {
+        return Ok(CliActionReport {
+            action: action.as_str().to_owned(),
+            socket_path: socket_path.display().to_string(),
+            daemon_autostarted: false,
+            acknowledged_op: "noop_idle".to_owned(),
+        });
+    };
+
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let request = match action {
+        CliSessionAction::Start => IpcRequest::CliStart {
+            timestamp_ms: None,
+            context: probe_active_desktop_context(),
+        },
+        CliSessionAction::Stop => IpcRequest::CliStop { timestamp_ms: None },
+        CliSessionAction::Toggle => IpcRequest::CliToggle {
+            timestamp_ms: None,
+            context: probe_active_desktop_context(),
+        },
+        CliSessionAction::Cancel => IpcRequest::Cancel { timestamp_ms: None },
+    };
+
+    let mut payload = serde_json::to_vec(&request).map_err(|e| VoxError::InvalidValue {
+        field: "cli_ipc_request",
+        reason: e.to_string(),
+    })?;
+    payload.push(b'\n');
+    stream
+        .write_all(&payload)
+        .and_then(|()| stream.flush())
+        .map_err(|e| VoxError::ContextUnavailable {
+            detail: format!("failed writing CLI command to '{}': {e}", socket_path.display()),
+        })?;
+
+    let mut reader = BufReader::new(stream);
+    let mut ack_op = action.as_str().to_owned();
+    for _ in 0..32 {
+        let mut line = String::new();
+        use std::io::BufRead;
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                if let Ok(ev) = serde_json::from_str::<IpcEvent>(line.trim()) {
+                    match ev {
+                        IpcEvent::Ack { op } => {
+                            ack_op = op;
+                            break;
+                        }
+                        IpcEvent::Error { message } => {
+                            return Err(VoxError::Inference {
+                                stage: "cli_ipc_command",
+                                detail: message,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(CliActionReport {
+        action: action.as_str().to_owned(),
+        socket_path: socket_path.display().to_string(),
+        daemon_autostarted,
+        acknowledged_op: ack_op,
+    })
+}
+
+fn ensure_pipewire_microphone_source() {
+    for var in ["VOXFLOW_AUDIO_DEVICE", "PIPEWIRE_NODE", "PULSE_SOURCE"] {
+        if env::var_os(var).is_some_and(|v| !v.is_empty()) {
+            return;
+        }
+    }
+    let Ok(info_out) = Command::new("pactl")
+        .arg("info")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return;
+    };
+    if !info_out.status.success() {
+        return;
+    }
+    let info_str = String::from_utf8_lossy(&info_out.stdout);
+    let default_src = info_str
+        .lines()
+        .find_map(|ln| ln.strip_prefix("Default Source:"))
+        .map(str::trim)
+        .unwrap_or("");
+    let default_lower = default_src.to_ascii_lowercase();
+    let needs_override = default_src.is_empty()
+        || default_lower.ends_with(".monitor")
+        || (default_lower.contains("line") && !default_lower.contains("mic"));
+    if !needs_override {
+        return;
+    }
+
+    let Ok(list_out) = Command::new("pactl")
+        .args(["list", "sources", "short"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return;
+    };
+    if !list_out.status.success() {
+        return;
+    }
+    let list_str = String::from_utf8_lossy(&list_out.stdout);
+    let mut fallback_input: Option<String> = None;
+    for line in list_str.lines() {
+        let mut cols = line.split_whitespace();
+        let _idx = cols.next();
+        let Some(name) = cols.next() else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".monitor") {
+            continue;
+        }
+        if lower.contains("mic") {
+            env::set_var("PIPEWIRE_NODE", name);
+            env::set_var("PULSE_SOURCE", name);
+            return;
+        }
+        if fallback_input.is_none() && !lower.contains("line") {
+            fallback_input = Some(name.to_owned());
+        }
+    }
+    if default_lower.ends_with(".monitor") {
+        if let Some(cand) = fallback_input {
+            env::set_var("PIPEWIRE_NODE", &cand);
+            env::set_var("PULSE_SOURCE", &cand);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -512,6 +745,9 @@ fn is_valid_observation(obs: &CommitObservation) -> bool {
 /// and the non-activating Wayland/X11 floating capsule HUD.
 pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResult<()> {
     install_signal_handlers();
+    ensure_wayland_compositor_env();
+    let local_shutdown = Arc::new(AtomicBool::new(false));
+    let accept_shutdown = Arc::clone(&local_shutdown);
 
     let (capabilities, profile) = auto_profile()?;
     let socket_path = resolve_socket_path(socket_override);
@@ -558,8 +794,14 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
     thread::spawn(move || {
         let mut next_id = 1_u64;
         for incoming in listener.incoming() {
+            if accept_shutdown.load(Ordering::Acquire) || SHUTDOWN_SIGNALED.load(Ordering::Acquire)
+            {
+                break;
+            }
             let Ok(stream) = incoming else {
-                if SHUTDOWN_SIGNALED.load(Ordering::Acquire) {
+                if accept_shutdown.load(Ordering::Acquire)
+                    || SHUTDOWN_SIGNALED.load(Ordering::Acquire)
+                {
                     break;
                 }
                 continue;
@@ -611,7 +853,7 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
     let mut pcm_drain_buf = vec![0.0_f32; 2_048];
     let mut external_wav_fed_in_session = false;
 
-    while !SHUTDOWN_SIGNALED.load(Ordering::Acquire) {
+    while !local_shutdown.load(Ordering::Acquire) && !SHUTDOWN_SIGNALED.load(Ordering::Acquire) {
         let msg_opt = rx.recv_timeout(Duration::from_millis(16)).ok();
         let mut queued = Vec::new();
         if let Some(first) = msg_opt {
@@ -652,11 +894,7 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                         guard.1 = framing;
                     }
                     match request {
-                        IpcRequest::Hello { client_kind, .. } => {
-                            if client_kind == "fcitx5" || client_kind == "ibus" {
-                                let mut guard = router.lock().expect("router mutex poisoned");
-                                guard.active_ime_client = Some(client_id);
-                            }
+                        IpcRequest::Hello { .. } => {
                             send_direct_reply(
                                 &writer,
                                 &IpcEvent::Welcome {
@@ -719,6 +957,149 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                                 );
                             }
                         }
+                        IpcRequest::CliStart {
+                            timestamp_ms,
+                            context,
+                        } => {
+                            let at = Millis::new(timestamp_ms.unwrap_or(now_ms));
+                            let resolved_ctx = if context.app_id.is_empty()
+                                && context.window_title.is_empty()
+                            {
+                                probe_active_desktop_context()
+                            } else {
+                                context
+                            };
+                            let (ctx_profile, surrounding) = resolved_ctx.into_domain_context();
+                            {
+                                let mut guard = router.lock().expect("router mutex poisoned");
+                                guard.active_profile = ctx_profile.clone();
+                                guard.active_is_secure = surrounding.is_secure_field;
+                            }
+                            external_wav_fed_in_session = false;
+                            let res = match orchestrator.state() {
+                                VoxSessionState::Idle
+                                | VoxSessionState::CommittedWatch { .. }
+                                | VoxSessionState::Notice { .. } => {
+                                    orchestrator.trigger_down(at, ctx_profile, surrounding)
+                                }
+                                _ => Ok(Vec::new()),
+                            };
+                            if let Some(sid) = orchestrator.state().active_session_id() {
+                                let mut guard = router.lock().expect("router mutex poisoned");
+                                guard.active_session_id = sid.as_u64();
+                            }
+                            match res {
+                                Ok(_) => send_direct_reply(
+                                    &writer,
+                                    &IpcEvent::Ack {
+                                        op: "cli_start".to_owned(),
+                                    },
+                                ),
+                                Err(err) => send_direct_reply(
+                                    &writer,
+                                    &IpcEvent::Error {
+                                        message: err.to_string(),
+                                    },
+                                ),
+                            }
+                        }
+                        IpcRequest::CliStop { timestamp_ms } => {
+                            let at = Millis::new(timestamp_ms.unwrap_or(now_ms));
+                            let res = match orchestrator.state() {
+                                VoxSessionState::Capturing {
+                                    mode, started_at, ..
+                                } => match mode {
+                                    TriggerMode::PushToTalk => {
+                                        let seal_at = Millis::new(
+                                            at.as_u64().max(started_at.as_u64().saturating_add(250)),
+                                        );
+                                        orchestrator.trigger_up(seal_at)
+                                    }
+                                    TriggerMode::ToggleToTalk | TriggerMode::HandsFreeLocked => {
+                                        orchestrator.enter_pressed(at)
+                                    }
+                                },
+                                _ => Ok(Vec::new()),
+                            };
+                            match res {
+                                Ok(_) => send_direct_reply(
+                                    &writer,
+                                    &IpcEvent::Ack {
+                                        op: "cli_stop".to_owned(),
+                                    },
+                                ),
+                                Err(err) => send_direct_reply(
+                                    &writer,
+                                    &IpcEvent::Error {
+                                        message: err.to_string(),
+                                    },
+                                ),
+                            }
+                        }
+                        IpcRequest::CliToggle {
+                            timestamp_ms,
+                            context,
+                        } => {
+                            let at = Millis::new(timestamp_ms.unwrap_or(now_ms));
+                            let res = match orchestrator.state() {
+                                VoxSessionState::Idle
+                                | VoxSessionState::CommittedWatch { .. }
+                                | VoxSessionState::Notice { .. } => {
+                                    let resolved_ctx = if context.app_id.is_empty()
+                                        && context.window_title.is_empty()
+                                    {
+                                        probe_active_desktop_context()
+                                    } else {
+                                        context
+                                    };
+                                    let (ctx_profile, surrounding) =
+                                        resolved_ctx.into_domain_context();
+                                    {
+                                        let mut guard =
+                                            router.lock().expect("router mutex poisoned");
+                                        guard.active_profile = ctx_profile.clone();
+                                        guard.active_is_secure = surrounding.is_secure_field;
+                                    }
+                                    external_wav_fed_in_session = false;
+                                    orchestrator
+                                        .trigger_down(at, ctx_profile, surrounding)
+                                        .and_then(|_| orchestrator.trigger_up(at))
+                                }
+                                VoxSessionState::Capturing {
+                                    mode, started_at, ..
+                                } => match mode {
+                                    TriggerMode::PushToTalk => {
+                                        let seal_at = Millis::new(
+                                            at.as_u64().max(started_at.as_u64().saturating_add(250)),
+                                        );
+                                        orchestrator.trigger_up(seal_at)
+                                    }
+                                    TriggerMode::ToggleToTalk | TriggerMode::HandsFreeLocked => {
+                                        orchestrator.enter_pressed(at)
+                                    }
+                                },
+                                VoxSessionState::Polishing { .. }
+                                | VoxSessionState::Injecting { .. } => orchestrator.cancel(at),
+                            };
+                            if let Some(sid) = orchestrator.state().active_session_id() {
+                                let mut guard = router.lock().expect("router mutex poisoned");
+                                guard.active_session_id = sid.as_u64();
+                            }
+                            match res {
+                                Ok(_) => send_direct_reply(
+                                    &writer,
+                                    &IpcEvent::Ack {
+                                        op: "cli_toggle".to_owned(),
+                                    },
+                                ),
+                                Err(err) => send_direct_reply(
+                                    &writer,
+                                    &IpcEvent::Error {
+                                        message: err.to_string(),
+                                    },
+                                ),
+                            }
+                        }
                         IpcRequest::DoubleTap { timestamp_ms } => {
                             let at = Millis::new(timestamp_ms.unwrap_or(now_ms));
                             let _ = orchestrator.trigger_double_tap(at);
@@ -730,6 +1111,12 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                         IpcRequest::Cancel { timestamp_ms } => {
                             let at = Millis::new(timestamp_ms.unwrap_or(now_ms));
                             let _ = orchestrator.cancel(at);
+                            send_direct_reply(
+                                &writer,
+                                &IpcEvent::Ack {
+                                    op: "cancel".to_owned(),
+                                },
+                            );
                         }
                         IpcRequest::Undo { timestamp_ms } => {
                             let at = Millis::new(timestamp_ms.unwrap_or(now_ms));
@@ -807,7 +1194,7 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                                     op: "shutdown".to_owned(),
                                 },
                             );
-                            SHUTDOWN_SIGNALED.store(true, Ordering::Release);
+                            local_shutdown.store(true, Ordering::Release);
                         }
                     }
                 }
@@ -818,6 +1205,7 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
 
         if orchestrator.is_mic_active() {
             if live_audio.is_none() && !external_wav_fed_in_session {
+                ensure_pipewire_microphone_source();
                 if let Ok(engine) = AudioCaptureEngine::open_default_or_mock(Millis::new(600)) {
                     last_audio_backend = match engine.backend_kind() {
                         CaptureBackendKind::HardwareCpal { device_name } => {

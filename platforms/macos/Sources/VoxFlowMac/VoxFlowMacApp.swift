@@ -193,6 +193,7 @@ public struct ZeroConfigWelcomeCardView: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     @State private var permissionsGranted: Bool = false
+    @FocusState private var sandboxFieldFocused: Bool
 
     public init(coordinator: VoxFlowCoordinator) {
         self.coordinator = coordinator
@@ -358,6 +359,7 @@ public struct ZeroConfigWelcomeCardView: View {
                     .foregroundStyle(p.inkSecondary.swiftUIColor)
 
                 TextField(coordinator.triggerShortcut.welcomePlaceholderCopy, text: $bindableCoordinator.welcomeSandboxText)
+                    .focused($sandboxFieldFocused)
                     .textFieldStyle(.plain)
                     .font(.system(size: AppleDesignTokens.bodyFontSizePt))
                     .padding(10)
@@ -396,6 +398,7 @@ public struct ZeroConfigWelcomeCardView: View {
         .onAppear {
             coordinator.refreshPermissionStatus()
             permissionsGranted = coordinator.audioEngine.isMicrophoneAuthorized
+            sandboxFieldFocused = true
         }
     }
 }

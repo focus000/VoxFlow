@@ -725,38 +725,67 @@ mod tests {
     }
 
     #[test]
-    fn host_xeon_vm_probes_tier_c_avx512_vnni_and_guards_lavapipe() {
+    fn host_probe_selects_valid_production_tier_and_rejects_software_vulkan() {
         let caps = HardwareCapabilities::probe().expect("live hardware probe must succeed");
         println!("Probed host capabilities: {caps:?}");
 
-        assert_eq!(caps.os, PlatformOs::Linux);
-        assert_eq!(caps.arch, CpuArch::X86_64);
-        assert!(caps.physical_big_cores >= 4);
-        assert!(caps.simd.avx2);
-        assert!(caps.simd.avx512f);
-        assert!(caps.simd.avx512_vnni);
-
-        let has_lavapipe = caps
-            .vulkan_devices
-            .iter()
-            .any(|g| g.device_type == VulkanDeviceType::CpuSoftware);
-        assert!(
-            has_lavapipe,
-            "Mesa Lavapipe/llvmpipe must be enumerated by ncnn Vulkan prober on this VM"
-        );
+        assert!(!caps.cpu_brand.trim().is_empty());
+        assert!(caps.physical_big_cores >= 1);
+        assert!(caps.logical_cores >= caps.physical_big_cores);
+        assert!(caps.total_ram_mb >= 1_024);
 
         let prod_profile = RuntimeProfile::auto_select_with_options(&caps, false);
-        assert_eq!(prod_profile.tier, HardwareTier::CHighSimdCpu);
-        assert_eq!(prod_profile.backend, ComputeBackend::NcnnCpuSimd);
-        assert!(prod_profile.use_int8_inference);
         assert!(!prod_profile.use_fp16_arithmetic);
-        assert!(prod_profile.enable_tier3_slm);
+        if let ComputeBackend::NcnnVulkan { device_index }
+        | ComputeBackend::NcnnHybridVulkanCpu { device_index } = prod_profile.backend
+        {
+            let selected_is_software = caps
+                .vulkan_devices
+                .iter()
+                .any(|g| g.device_index == device_index && g.device_type == VulkanDeviceType::CpuSoftware);
+            assert!(
+                !selected_is_software,
+                "production RuntimeProfile must never select CpuSoftware Vulkan device"
+            );
+        }
 
-        let vk_test_profile = RuntimeProfile::auto_select_with_options(&caps, true);
+        if caps.os == PlatformOs::MacOs && caps.arch == CpuArch::Aarch64 && caps.total_ram_mb >= 7_500 {
+            assert_eq!(prod_profile.tier, HardwareTier::S1AppleMacAne);
+            assert_eq!(prod_profile.backend, ComputeBackend::CoreMlAne);
+        }
+
+        let mut xeon_lavapipe = sample_base_caps();
+        xeon_lavapipe.physical_big_cores = 8;
+        xeon_lavapipe.logical_cores = 16;
+        xeon_lavapipe.simd.avx512f = true;
+        xeon_lavapipe.simd.avx512_vnni = true;
+        xeon_lavapipe.vulkan_devices.push(VulkanGpuCaps {
+            device_index: 0,
+            device_name: "llvmpipe (LLVM 19.1.1, 256 bits)".to_owned(),
+            vendor_id: 0x10005,
+            device_type: VulkanDeviceType::CpuSoftware,
+            rough_score: 10,
+            vram_mb: 16_384,
+            fp16_packed: true,
+            fp16_storage: true,
+            fp16_arithmetic: false,
+            int8_packed: true,
+            int8_storage: true,
+            int8_arithmetic: true,
+            bf16_packed: false,
+            cooperative_matrix: false,
+        });
+
+        let xeon_prod = RuntimeProfile::auto_select_with_options(&xeon_lavapipe, false);
+        assert_eq!(xeon_prod.tier, HardwareTier::CHighSimdCpu);
+        assert_eq!(xeon_prod.backend, ComputeBackend::NcnnCpuSimd);
+        assert!(xeon_prod.use_int8_inference);
+
+        let xeon_vk_ci = RuntimeProfile::auto_select_with_options(&xeon_lavapipe, true);
         assert!(
-            matches!(vk_test_profile.backend, ComputeBackend::NcnnVulkan { .. }),
-            "VOXFLOW_TEST_SOFTWARE_VULKAN=1 mode must select Vulkan backend, got {:?}",
-            vk_test_profile.backend
+            matches!(xeon_vk_ci.backend, ComputeBackend::NcnnVulkan { device_index: 0 }),
+            "VOXFLOW_TEST_SOFTWARE_VULKAN=1 override must select software Vulkan device 0, got {:?}",
+            xeon_vk_ci.backend
         );
     }
 

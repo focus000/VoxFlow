@@ -313,8 +313,40 @@ public final class AudioCaptureEngine {
 
         releaseBluetoothSilentHold()
 
-        // Leave DefaultInput unbound on AVAudioEngine so macOS CoreAudio avoids the 3.1s USB mic config-change silence bug.
+        let defaultDev = Self.defaultInputAudioDeviceID()
+        guard defaultDev != kAudioObjectUnknown else {
+            throw NSError(
+                domain: "com.voxflow.audio",
+                code: -5,
+                userInfo: [NSLocalizedDescriptionKey: "No active audio input device detected"]
+            )
+        }
+
+        var selectedDeviceID = defaultDev
+        var overrideLocalDeviceID: AudioDeviceID?
+        // CoreAudio Continuity Capture HAL (kAudioDeviceTransportTypeContinuityCaptureWired 'ccwd'
+        // and kAudioDeviceTransportTypeContinuityCaptureWireless 'ccwl') blocks AudioUnitSetProperty
+        // and AVAudioEngine.inputNode synchronously for 60+ seconds on MainActor when asleep.
+        if Self.isDormantWirelessContinuityInputDevice(defaultDev),
+           ProcessInfo.processInfo.environment["VOXFLOW_ALLOW_CONTINUITY_MIC"] != "1"
+        {
+            guard let localDev = Self.firstLocalHardwareInputDeviceID() else {
+                throw NSError(
+                    domain: "com.voxflow.audio",
+                    code: -7,
+                    userInfo: [NSLocalizedDescriptionKey: "No local microphone connected (Continuity iPhone Microphone is asleep)"]
+                )
+            }
+            selectedDeviceID = localDev
+            overrideLocalDeviceID = localDev
+        }
+
+        // Leave DefaultInput unbound on AVAudioEngine unless rerouting away from dormant Continuity
+        // so macOS CoreAudio avoids the 3.1s USB mic config-change silence bug.
         let inputNode = audioEngine.inputNode
+        if let localDev = overrideLocalDeviceID {
+            try inputNode.auAudioUnit.setDeviceID(localDev)
+        }
         let hwFormat = inputNode.outputFormat(forBus: 0)
         guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
             throw NSError(
@@ -341,7 +373,7 @@ public final class AudioCaptureEngine {
         let frameTracker = AtomicTimestampBox()
         frameTracker.touch()
         self.lastFrameUptimeNanos = frameTracker.read()
-        self.activeInputDeviceID = Self.defaultInputAudioDeviceID()
+        self.activeInputDeviceID = selectedDeviceID
 
         let tapContext = RealtimeTapContext(
             converter: converter,
@@ -579,8 +611,16 @@ public final class AudioCaptureEngine {
         return status == noErr && alive != 0
     }
 
-    nonisolated private static func isBluetoothAudioDevice(_ deviceID: AudioDeviceID) -> Bool {
-        guard deviceID != kAudioObjectUnknown else { return false }
+    nonisolated private static let continuityWiredTransportFourCC: UInt32 = 0x6363_7764
+    nonisolated private static let continuityWirelessTransportFourCC: UInt32 = 0x6363_776c
+
+    nonisolated private static func isContinuityTransportType(_ transportType: UInt32) -> Bool {
+        transportType == continuityWiredTransportFourCC
+            || transportType == continuityWirelessTransportFourCC
+    }
+
+    nonisolated private static func audioDeviceTransportType(_ deviceID: AudioDeviceID) -> UInt32 {
+        guard deviceID != kAudioObjectUnknown else { return 0 }
         var transportType: UInt32 = 0
         var size = UInt32(MemoryLayout<UInt32>.size)
         var address = AudioObjectPropertyAddress(
@@ -589,8 +629,72 @@ public final class AudioCaptureEngine {
             mElement: kAudioObjectPropertyElementMain
         )
         guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &transportType) == noErr else {
-            return false
+            return 0
         }
+        return transportType
+    }
+
+    nonisolated private static func isAudioDeviceRunningSomewhere(_ deviceID: AudioDeviceID) -> Bool {
+        guard deviceID != kAudioObjectUnknown else { return false }
+        var running: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        return AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &running) == noErr && running != 0
+    }
+
+    nonisolated internal static func isDormantWirelessContinuityInputDevice(_ deviceID: AudioDeviceID) -> Bool {
+        guard deviceID != kAudioObjectUnknown else { return false }
+        return isContinuityTransportType(audioDeviceTransportType(deviceID))
+            && !isAudioDeviceRunningSomewhere(deviceID)
+    }
+
+    nonisolated private static func firstLocalHardwareInputDeviceID() -> AudioDeviceID? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            0,
+            nil,
+            &size
+        ) == noErr, size > 0 else {
+            return nil
+        }
+        let count = Int(size) / MemoryLayout<AudioDeviceID>.size
+        var devices = [AudioDeviceID](repeating: kAudioObjectUnknown, count: count)
+        guard AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            0,
+            nil,
+            &size,
+            &devices
+        ) == noErr else {
+            return nil
+        }
+        for dev in devices {
+            guard dev != kAudioObjectUnknown,
+                  inputStreamCount(for: dev) > 0,
+                  isAudioDeviceAlive(dev),
+                  !isDormantWirelessContinuityInputDevice(dev)
+            else {
+                continue
+            }
+            return dev
+        }
+        return nil
+    }
+
+    nonisolated private static func isBluetoothAudioDevice(_ deviceID: AudioDeviceID) -> Bool {
+        let transportType = audioDeviceTransportType(deviceID)
         return transportType == kAudioDeviceTransportTypeBluetooth
             || transportType == kAudioDeviceTransportTypeBluetoothLE
     }

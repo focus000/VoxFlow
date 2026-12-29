@@ -81,7 +81,7 @@ public final class VoxCapsuleWindowController {
             caretScreenRect: caretScreenRect
         )
         if panel.frame != targetFrame {
-            panel.setFrame(targetFrame, display: true)
+            panel.setFrame(targetFrame, display: false)
         }
         if !panel.isVisible {
             panel.orderFrontRegardless()

@@ -61,6 +61,7 @@ mkdir -p \
 cp -f "${DAEMON_BIN}" "${PKG_ROOT}/usr/bin/voxflow-linux-daemon"
 strip --strip-unneeded "${PKG_ROOT}/usr/bin/voxflow-linux-daemon"
 chmod 0755 "${PKG_ROOT}/usr/bin/voxflow-linux-daemon"
+ln -s "voxflow-linux-daemon" "${PKG_ROOT}/usr/bin/voxflow"
 
 cp -f "${FCITX5_SO}" "${PKG_ROOT}/usr/lib/x86_64-linux-gnu/fcitx5/libvoxflow-fcitx5.so"
 strip --strip-unneeded "${PKG_ROOT}/usr/lib/x86_64-linux-gnu/fcitx5/libvoxflow-fcitx5.so"
@@ -123,8 +124,8 @@ Priority: optional
 Architecture: amd64
 Maintainer: VoxFlow Contributors <noreply@github.com>
 Installed-Size: ${INSTALLED_KB}
-Depends: libc6 (>= 2.38), libstdc++6 (>= 13), libgomp1, libasound2t64 | libasound2, libgtk-3-0t64 | libgtk-3-0, libx11-6, libxtst6, libxfixes3, libxext6
-Recommends: fcitx5 | ibus, libvulkan1, libgtk-layer-shell0
+Depends: libc6 (>= 2.38), libstdc++6 (>= 13), libgomp1, libasound2t64 | libasound2, libwayland-client0, libgtk-3-0t64 | libgtk-3-0, libx11-6, libxtst6, libxfixes3, libxext6
+Recommends: fcitx5 | ibus, libvulkan1, wl-clipboard, wtype
 Homepage: https://github.com/focus000/VoxFlow
 Description: Local zero-configuration voice input method for Fcitx5 and IBus
  VoxFlow streams inline speech preedit and commits context-formatted text

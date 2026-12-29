@@ -46,7 +46,9 @@ private:
     void onSocketReadable(fcitx::IOEventFlags flags);
     void handleDaemonEventLine(std::string_view line);
     void onSurroundingTextUpdated(fcitx::InputContext *ic);
-    bool isTriggerKey(const fcitx::KeyEvent &keyEvent) const;
+    void onGlobalKeyEvent(fcitx::KeyEvent &keyEvent);
+    bool handleSessionKeyEvent(fcitx::InputContext *ic, fcitx::KeyEvent &keyEvent, bool allow_ralt_default);
+    bool isTriggerKey(const fcitx::KeyEvent &keyEvent, bool allow_ralt_default) const;
     void clearClientPreedit(fcitx::InputContext *ic);
     static uint64_t monotonicMillis();
     static std::string resolveSocketPath();
@@ -56,8 +58,12 @@ private:
     std::string read_buffer_;
     std::unique_ptr<fcitx::EventSourceIO> io_watch_;
     std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>> surrounding_watch_;
+    std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>> focus_in_watch_;
+    std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>> focus_out_watch_;
+    std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>> global_key_watch_;
     fcitx::TrackableObjectReference<fcitx::InputContext> active_ic_;
     fcitx::Key custom_trigger_key_;
+    bool global_ralt_enabled_ = false;
     bool trigger_held_ = false;
     bool active_is_secure_ = false;
     UiPhase ui_phase_ = UiPhase::Idle;

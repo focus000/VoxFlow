@@ -13,11 +13,11 @@ public enum MacTriggerShortcut: Codable, Equatable, Hashable, Sendable {
     public static let relevantModifierMask: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
 
     public static let presets: [MacTriggerShortcut] = [
+        .optionSpace,
         .f5,
         .fnHold,
         .rightOption,
-        .rightCommand,
-        .optionSpace
+        .rightCommand
     ]
 
     case fnHold
@@ -160,7 +160,7 @@ public enum MacTriggerShortcut: Codable, Equatable, Hashable, Sendable {
         }
     }
 
-    /// Loads the active trigger shortcut from `VOXFLOW_TRIGGER_KEY` or `UserDefaults`, defaulting to `.fnHold`.
+    /// Loads the active trigger shortcut from `VOXFLOW_TRIGGER_KEY` or `UserDefaults`, defaulting to `.optionSpace`.
     public static func load(
         from defaults: UserDefaults = .standard,
         environment: [String: String] = ProcessInfo.processInfo.environment
@@ -175,7 +175,7 @@ public enum MacTriggerShortcut: Codable, Equatable, Hashable, Sendable {
         {
             return decoded
         }
-        return .fnHold
+        return .optionSpace
     }
 
     /// Persists the trigger shortcut to `UserDefaults`.
@@ -579,6 +579,7 @@ public final class GlobalFnTrigger {
     public var onEnterPressed: (@MainActor (_ now: MonotonicMillis) -> Bool)?
     public var onUndoShortcutPressed: (@MainActor (_ now: MonotonicMillis) -> Bool)?
     public var onCustomShortcutRecorded: (@MainActor (_ recorded: MacTriggerShortcut?) -> Void)?
+    public var onDefaultShortcutConflictFallback: (@MainActor (_ fallback: MacTriggerShortcut) -> Void)?
 
     public init(shortcut: MacTriggerShortcut = .load()) {
         self.shortcut = shortcut
@@ -1149,6 +1150,20 @@ public final class GlobalFnTrigger {
         )
         if status == noErr, let hotKeyRef {
             cleanup.setCarbonTriggerHotKey(hotKeyRef)
+        } else if status == OSStatus(eventHotKeyExistsErr), shortcut == .optionSpace {
+            var f5Ref: EventHotKeyRef?
+            let f5Status = RegisterEventHotKey(
+                UInt32(kVK_F5),
+                0,
+                hotKeyID,
+                appTarget,
+                0,
+                &f5Ref
+            )
+            if f5Status == noErr, let f5Ref {
+                cleanup.setCarbonTriggerHotKey(f5Ref)
+                onDefaultShortcutConflictFallback?(.f5)
+            }
         }
     }
 

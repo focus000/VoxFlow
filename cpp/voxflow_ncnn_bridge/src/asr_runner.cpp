@@ -1227,8 +1227,9 @@ int32_t vf_sensevoice_create(
         }
 
         voxflow_bridge::apply_exec_options(handle->net.opt, config->opt, true);
-        // SenseVoice in1 passes 32-bit integer prompt IDs to Embed; enabling 16-bit storage
-        // (fp16 or bf16) truncates low-integer bit patterns (e.g. 14 = 0x0000000E) to 0.
+        // sherpa-ncnn SenseVoice exports expect unpacked 2D activation rows for dynamic INT8
+        // Gemm (param 18=2) and 32-bit integer prompt IDs on Embed (in1).
+        handle->net.opt.use_packing_layout = false;
         handle->net.opt.use_fp16_packed = false;
         handle->net.opt.use_fp16_storage = false;
         handle->net.opt.use_bf16_storage = false;
@@ -1446,9 +1447,6 @@ int32_t vf_sensevoice_decode(
                     emits[i].token_id <= 24983) {
                     handle->arena.lang = sym->substr(2, sym->size() - 4);
                 }
-                continue;
-            }
-            if (i < 4) {
                 continue;
             }
             content_indices.push_back(i);

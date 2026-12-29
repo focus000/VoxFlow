@@ -115,7 +115,8 @@ public final class VoxFlowIMKController: IMKInputController, @unchecked Sendable
     @MainActor
     public func commitInlineText(_ committedText: String, replaceSelection: Bool) -> Bool {
         guard let textClient = activeTextClient() else { return false }
-        let isSecure = AXContextInjector.isSystemSecureInputActive()
+        let clientPID = resolveClientPID(for: textClient)
+        let isSecure = AXContextInjector.isSecureEventInputActive(forTargetPID: clientPID)
         let currentSelection = textClient.selectedRange()
         let commitOrigin = (currentSelection.location != NSNotFound && currentSelection.location >= 0)
             ? currentSelection.location
@@ -192,16 +193,17 @@ public final class VoxFlowIMKController: IMKInputController, @unchecked Sendable
     /// Builds a complete `EditorContextSnapshot` from `IMKTextInput` (`bundleIdentifier`, `selectedRange`, `attributedSubstring`, `firstRect`, and `IsSecureEventInputEnabled`).
     @MainActor
     public func captureEditorContext() -> EditorContextSnapshot {
-        let secureField = AXContextInjector.isSystemSecureInputActive()
         guard let textClient = activeTextClient() else {
             return EditorContextSnapshot(
-                isSecureField: secureField,
+                isSecureField: AXContextInjector.isSystemSecureInputActive(),
                 supportsInlinePreedit: false
             )
         }
 
         let bundleID = textClient.bundleIdentifier() ?? ""
-        let appName = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first?.localizedName ?? ""
+        let matchingApp = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
+        let secureField = AXContextInjector.isSecureEventInputActive(forTargetPID: matchingApp?.processIdentifier)
+        let appName = matchingApp?.localizedName ?? ""
         let selRange = textClient.selectedRange()
 
         var selectedText: String?
@@ -293,7 +295,8 @@ public final class VoxFlowIMKController: IMKInputController, @unchecked Sendable
     ) {
         let now = MonotonicMillis.now()
         let elapsedMs = now.rawValue >= startedAt.rawValue ? (now.rawValue - startedAt.rawValue) : 16_000
-        if elapsedMs > 15_500 || commitWasSecureField || AXContextInjector.isSystemSecureInputActive() {
+        let clientPID = activeTextClient().flatMap { resolveClientPID(for: $0) }
+        if elapsedMs > 15_500 || commitWasSecureField || AXContextInjector.isSecureEventInputActive(forTargetPID: clientPID) {
             stopPostCommitWatcher()
             return
         }
@@ -332,5 +335,13 @@ public final class VoxFlowIMKController: IMKInputController, @unchecked Sendable
     @MainActor
     private func activeTextClient() -> (any IMKTextInput)? {
         client()
+    }
+
+    @MainActor
+    private func resolveClientPID(for textClient: any IMKTextInput) -> pid_t? {
+        guard let bundleID = textClient.bundleIdentifier(), !bundleID.isEmpty else {
+            return NSWorkspace.shared.frontmostApplication?.processIdentifier
+        }
+        return NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first?.processIdentifier
     }
 }

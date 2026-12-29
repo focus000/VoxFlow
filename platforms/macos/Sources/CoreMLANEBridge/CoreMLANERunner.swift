@@ -302,6 +302,8 @@ public final class CoreMLANERunner: @unchecked Sendable {
     private var accumulatedSegmentPCM: [Float] = []
     private var pendingStreamingPCM: [Float] = []
     private var samplesAtLastPartialPass: Int = 0
+    private var lastSpeechSampleCount: Int = 0
+    private var segmentHasSpeechEnergy: Bool = false
     private var latestPartialText: String = ""
     private var adaptiveNoiseFloorDB: Float = -52.0
     private var evictedCountUnderPressure: UInt64 = 0
@@ -690,6 +692,8 @@ public final class CoreMLANERunner: @unchecked Sendable {
             accumulatedSegmentPCM.removeAll(keepingCapacity: true)
             pendingStreamingPCM.removeAll(keepingCapacity: true)
             samplesAtLastPartialPass = 0
+            lastSpeechSampleCount = 0
+            segmentHasSpeechEnergy = false
             latestPartialText = ""
             resetStatefulVADLocked()
             speechOverride?.onReset()
@@ -728,9 +732,26 @@ public final class CoreMLANERunner: @unchecked Sendable {
             }
 
             if let pipeline = senseVoicePipeline {
+                let chunkHasSpeech = Self.samplesHaveSpeechEnergy(normalized)
+                if !segmentHasSpeechEnergy && !chunkHasSpeech {
+                    accumulatedSegmentPCM.append(contentsOf: normalized)
+                    if accumulatedSegmentPCM.count > Self.senseVoiceStreamingMinStepSamples {
+                        let dropCount = accumulatedSegmentPCM.count - Self.senseVoiceStreamingMinStepSamples
+                        accumulatedSegmentPCM.removeFirst(dropCount)
+                    }
+                    samplesAtLastPartialPass = 0
+                    lastSpeechSampleCount = 0
+                    return ""
+                }
+
                 accumulatedSegmentPCM.append(contentsOf: normalized)
+                if chunkHasSpeech {
+                    segmentHasSpeechEnergy = true
+                    lastSpeechSampleCount = accumulatedSegmentPCM.count
+                }
                 guard accumulatedSegmentPCM.count >= Self.senseVoiceStreamingMinStepSamples,
-                      (accumulatedSegmentPCM.count - samplesAtLastPartialPass) >= Self.senseVoiceStreamingMinStepSamples
+                      (accumulatedSegmentPCM.count - samplesAtLastPartialPass) >= Self.senseVoiceStreamingMinStepSamples,
+                      (chunkHasSpeech || lastSpeechSampleCount > samplesAtLastPartialPass)
                 else {
                     return latestPartialText
                 }
@@ -813,6 +834,9 @@ public final class CoreMLANERunner: @unchecked Sendable {
             defer {
                 pendingStreamingPCM.removeAll(keepingCapacity: true)
                 samplesAtLastPartialPass = 0
+                lastSpeechSampleCount = 0
+                segmentHasSpeechEnergy = false
+                latestPartialText = ""
             }
             if let override = speechOverride {
                 accumulatedSegmentPCM.removeAll(keepingCapacity: true)
@@ -1822,11 +1846,34 @@ public final class CoreMLANERunner: @unchecked Sendable {
         return .decoded(Self.joinTranscriptChunks(chunks))
     }
 
+    private static func samplesHaveSpeechEnergy<S: RandomAccessCollection>(
+        _ samples: S
+    ) -> Bool where S.Element == Float, S.Index == Int {
+        guard !samples.isEmpty else { return false }
+        let thresholdSq = sileroVADSilenceRMSGate * sileroVADSilenceRMSGate
+        let frameSize = sileroVADWindowSamples
+        let contiguous = Array(samples)
+        return contiguous.withUnsafeBufferPointer { buf -> Bool in
+            guard let base = buf.baseAddress else { return false }
+            var offset = 0
+            while offset < buf.count {
+                let len = min(frameSize, buf.count - offset)
+                var meanSq: Float = 0.0
+                vDSP_measqv(base.advanced(by: offset), 1, &meanSq, vDSP_Length(len))
+                if meanSq.isFinite && meanSq >= thresholdSq {
+                    return true
+                }
+                offset += len
+            }
+            return false
+        }
+    }
+
     private func runSenseVoiceCoreMLWindowLocked<S: RandomAccessCollection>(
         pipeline: SenseVoiceCoreMLPipeline,
         samples: S
     ) -> SenseVoiceCoreMLInferenceOutcome where S.Element == Float, S.Index == Int {
-        guard !samples.isEmpty else {
+        guard !samples.isEmpty, Self.samplesHaveSpeechEnergy(samples) else {
             return .decoded("")
         }
         let waveform: MLMultiArray

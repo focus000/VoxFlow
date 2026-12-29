@@ -2,7 +2,7 @@
 set -eu
 
 REPO="${VOXFLOW_REPO:-focus000/VoxFlow}"
-GITHUB_URL="https://github.com/${REPO}"
+GITHUB_URL="${VOXFLOW_GITHUB_URL:-https://github.com/${REPO}}"
 PS1_URL="https://raw.githubusercontent.com/${REPO}/main/install.ps1"
 MODEL_FILES="silero-vad/silero.ncnn.param
 silero-vad/silero.ncnn.bin
@@ -43,15 +43,16 @@ need() {
 
 usage() {
     cat <<EOF
-Usage: install.sh [--print-tag] [--help]
+Usage: install.sh [--user | --system] [--print-tag] [--help]
 
 Installs the latest VoxFlow GitHub release for this machine.
-  macOS 15+ (arm64, x86_64)   VoxFlow-<tag>-macos-universal.pkg via installer(8)
-  Linux x86_64 with apt       voxflow_<ver>_amd64.deb via apt-get
+  macOS 15+ (arm64, x86_64)   VoxFlow-<tag>-macos-universal.pkg (system or --user)
+  Linux x86_64 with apt       voxflow_<ver>_amd64.deb via apt-get (or --user tarball)
   Linux x86_64 without apt    voxflow-<tag>-linux-x86_64.tar.gz into ~/.local
 
 Environment:
-  VOXFLOW_VERSION         install this tag instead of the latest release (v0.1.7 or 0.1.7)
+  VOXFLOW_VERSION         install this tag instead of the latest release (v0.1.8 or 0.1.8)
+  VOXFLOW_INSTALL_MODE    system or user (default: auto)
   VOXFLOW_INSTALL_METHOD  Linux only: deb or tarball (default: deb when dpkg and apt-get exist)
 EOF
 }
@@ -101,7 +102,7 @@ fetch() {
     else
         progress="-sS"
     fi
-    curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 "${progress}" -o "$2" "$1" \
+    curl -fL --retry 5 --retry-delay 2 --retry-connrefused --connect-timeout 20 "${progress}" -o "$2" "$1" \
         || die "download failed: $1"
 }
 
@@ -233,13 +234,81 @@ enable_user_service() {
     systemctl --user restart voxflow.service >/dev/null 2>&1 || true
 }
 
+can_noninteractive_root() {
+    [ "$(id -u)" -eq 0 ] || (command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1)
+}
+
+has_interactive_tty() {
+    [ -t 0 ]
+}
+
+install_macos_user_pkg() {
+    pkg_file="$1"
+    expand_dir="${WORK}/expanded"
+    rm -rf "${expand_dir}"
+    pkgutil --expand-full "${pkg_file}" "${expand_dir}"
+    payload_ime="${expand_dir}/VoxFlowComponent.pkg/Payload/Library/Input Methods/VoxFlow.app"
+    payload_launcher="${expand_dir}/VoxFlowComponent.pkg/Payload/Applications/VoxFlow.app"
+    [ -d "${payload_ime}" ] || die "expanded package missing Input Methods payload"
+
+    dest_dir="${HOME}/Library/Input Methods"
+    target_app="${dest_dir}/VoxFlow.app"
+    tmp_app="${dest_dir}/.VoxFlow.app.tmp.$$"
+    mkdir -p "${dest_dir}"
+    rm -rf "${tmp_app}"
+    ditto "${payload_ime}" "${tmp_app}"
+    xattr -dr com.apple.quarantine "${tmp_app}" 2>/dev/null || true
+    rm -rf "${target_app}"
+    mv "${tmp_app}" "${target_app}"
+
+    if [ -d "${payload_launcher}" ]; then
+        user_apps="${HOME}/Applications"
+        user_launcher="${user_apps}/VoxFlow.app"
+        tmp_launcher="${user_apps}/.VoxFlow.app.tmp.$$"
+        mkdir -p "${user_apps}"
+        rm -rf "${tmp_launcher}"
+        ditto "${payload_launcher}" "${tmp_launcher}"
+        xattr -dr com.apple.quarantine "${tmp_launcher}" 2>/dev/null || true
+        rm -rf "${user_launcher}"
+        mv "${tmp_launcher}" "${user_launcher}"
+    fi
+
+    if [ -x "${target_app}/Contents/MacOS/voxflow-register-ime" ]; then
+        "${target_app}/Contents/MacOS/voxflow-register-ime" "${target_app}" || true
+    fi
+    killall VoxFlowMac 2>/dev/null || true
+    sleep 0.2
+    if /usr/bin/codesign -dv "${target_app}" 2>&1 | /usr/bin/grep -q "TeamIdentifier=not set"; then
+        /usr/bin/tccutil reset Accessibility com.voxflow.inputmethod.macos 2>/dev/null || true
+    fi
+    /usr/bin/open -a "${target_app}" --args --open-welcome 2>/dev/null || true
+    say "VoxFlow ${TAG} installed in ${target_app} and ${HOME}/Applications/VoxFlow.app"
+}
+
 install_macos() {
     pkg="VoxFlow-${TAG}-macos-universal.pkg"
     fetch_release_asset "${pkg}"
     install_macos_models
+    if [ "${INSTALL_MODE}" = "user" ]; then
+        install_macos_user_pkg "${WORK}/${pkg}"
+        return 0
+    fi
+    if [ "${INSTALL_MODE}" = "auto" ] && ! can_noninteractive_root && ! has_interactive_tty; then
+        say "no interactive sudo terminal available, installing into ~/Library/Input Methods and ~/Applications"
+        install_macos_user_pkg "${WORK}/${pkg}"
+        return 0
+    fi
     say "running installer(8), sudo may ask for your password"
-    as_root /usr/sbin/installer -pkg "${WORK}/${pkg}" -target /
-    say "VoxFlow ${TAG} installed in /Applications/VoxFlow.app and /Library/Input Methods/VoxFlow.app"
+    if as_root /usr/sbin/installer -pkg "${WORK}/${pkg}" -target /; then
+        say "VoxFlow ${TAG} installed in /Applications/VoxFlow.app and /Library/Input Methods/VoxFlow.app"
+        return 0
+    fi
+    if [ "${INSTALL_MODE}" = "auto" ]; then
+        say "system installer unavailable without root, falling back to ~/Library/Input Methods and ~/Applications"
+        install_macos_user_pkg "${WORK}/${pkg}"
+        return 0
+    fi
+    die "system-wide package installation failed"
 }
 
 install_linux_deb() {
@@ -280,13 +349,20 @@ install_linux() {
 }
 
 PRINT_TAG=0
+INSTALL_MODE="${VOXFLOW_INSTALL_MODE:-auto}"
 for arg in "$@"; do
     case "${arg}" in
+        --user) INSTALL_MODE="user" ;;
+        --system) INSTALL_MODE="system" ;;
         --print-tag) PRINT_TAG=1 ;;
         -h | --help) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
     esac
 done
+case "${INSTALL_MODE}" in
+    auto | user | system) ;;
+    *) die "VOXFLOW_INSTALL_MODE must be auto, user, or system (got ${INSTALL_MODE})" ;;
+esac
 
 OS="$(uname -s)"
 ARCH="${VOXFLOW_HOST_ARCH:-$(uname -m)}"
@@ -317,7 +393,9 @@ case "${OS}" in
         esac
         LINUX_METHOD="${VOXFLOW_INSTALL_METHOD:-}"
         if [ -z "${LINUX_METHOD}" ]; then
-            if command -v dpkg >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1 && can_root; then
+            if [ "${INSTALL_MODE}" = "user" ]; then
+                LINUX_METHOD="tarball"
+            elif command -v dpkg >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1 && can_root && (can_noninteractive_root || has_interactive_tty); then
                 LINUX_METHOD="deb"
             else
                 LINUX_METHOD="tarball"

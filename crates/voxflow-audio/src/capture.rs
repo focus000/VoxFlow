@@ -162,18 +162,194 @@ impl AudioCaptureEngine {
 
     fn try_open_cpal(front_end: Arc<SharedAudioFrontEnd>) -> Result<(String, cpal::Stream), String> {
         let host = cpal::default_host();
-        let device = host
-            .default_input_device()
-            .ok_or_else(|| "no default audio input device detected".to_owned())?;
-        let device_name = device
-            .name()
-            .unwrap_or_else(|_| "Default Input".to_owned());
-        let supported_cfg = device
+        let candidates = Self::candidate_input_devices(&host)?;
+        let mut last_err = String::from("no usable audio input device detected");
+
+        for (device_name, device) in candidates {
+            match Self::try_open_device(&device, &device_name, Arc::clone(&front_end)) {
+                Ok(stream) => return Ok((device_name, stream)),
+                Err(err) => {
+                    last_err = format!("{device_name}: {err}");
+                }
+            }
+        }
+
+        Err(last_err)
+    }
+
+    fn candidate_input_devices(host: &cpal::Host) -> Result<Vec<(String, cpal::Device)>, String> {
+        let requested = std::env::var("VOXFLOW_AUDIO_DEVICE")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+
+        let is_skipped_macos_continuity = |name: &str| -> bool {
+            cfg!(target_os = "macos") && name.to_ascii_lowercase().contains("iphone")
+        };
+
+        // cpal::Host::input_devices() calls AudioUnitSetProperty across every AudioDeviceID on macOS,
+        // stalling 60+ seconds whenever any dormant Continuity Capture iPhone ('ccwd'/'ccwl') exists.
+        let mut enumerated: Vec<(String, cpal::Device)> = Vec::new();
+        if !cfg!(target_os = "macos") || requested.is_some() {
+            if let Ok(devices) = host.input_devices() {
+                for dev in devices {
+                    let name = dev.name().unwrap_or_else(|_| "Input Device".to_owned());
+                    if name.eq_ignore_ascii_case("null") {
+                        continue;
+                    }
+                    if requested.is_none() && is_skipped_macos_continuity(&name) {
+                        continue;
+                    }
+                    enumerated.push((name, dev));
+                }
+            }
+        }
+
+        if let Some(filter) = requested {
+            let filter_lower = filter.to_ascii_lowercase();
+            let matched: Vec<(String, cpal::Device)> = enumerated
+                .into_iter()
+                .filter(|(name, _)| name.to_ascii_lowercase().contains(&filter_lower))
+                .collect();
+            if matched.is_empty() {
+                return Err(format!(
+                    "no input device matching VOXFLOW_AUDIO_DEVICE='{filter}'"
+                ));
+            }
+            return Ok(matched);
+        }
+
+        let mut ordered: Vec<(String, cpal::Device)> = Vec::new();
+        let mut push_unique = |name: String, dev: cpal::Device| {
+            if !name.eq_ignore_ascii_case("null")
+                && !ordered.iter().any(|(existing, _)| existing == &name)
+            {
+                ordered.push((name, dev));
+            }
+        };
+
+        if cfg!(target_os = "linux") {
+            for preferred in ["pipewire", "pulse", "default"] {
+                if let Some(pos) = enumerated
+                    .iter()
+                    .position(|(n, _)| n.eq_ignore_ascii_case(preferred))
+                {
+                    let (name, dev) = enumerated.remove(pos);
+                    push_unique(name, dev);
+                }
+            }
+        }
+
+        if let Some(def_dev) = host.default_input_device() {
+            let name = def_dev
+                .name()
+                .unwrap_or_else(|_| "Default Input".to_owned());
+            if !is_skipped_macos_continuity(&name) {
+                push_unique(name, def_dev);
+            }
+        }
+
+        enumerated.sort_by_key(|(name, _)| {
+            let lower = name.to_ascii_lowercase();
+            if lower.contains("mic") {
+                0_u8
+            } else if lower.contains("default") {
+                1_u8
+            } else {
+                2_u8
+            }
+        });
+        for (name, dev) in enumerated {
+            push_unique(name, dev);
+        }
+
+        if ordered.is_empty() {
+            return Err("no default audio input device detected".to_owned());
+        }
+        Ok(ordered)
+    }
+
+    fn select_input_config(
+        device: &cpal::Device,
+    ) -> Result<(cpal::SampleFormat, cpal::StreamConfig), String> {
+        if cfg!(target_os = "macos") {
+            let cfg = device
+                .default_input_config()
+                .map_err(|e| format!("failed querying default input config: {e}"))?;
+            let fmt = cfg.sample_format();
+            return Ok((fmt, cfg.into()));
+        }
+
+        if let Ok(configs) = device.supported_input_configs() {
+            let mut best: Option<((u8, u16, u32), cpal::SampleFormat, cpal::StreamConfig)> = None;
+            for range in configs {
+                let channels = range.channels();
+                if channels == 0 {
+                    continue;
+                }
+                let fmt = range.sample_format();
+                let fmt_rank = match fmt {
+                    cpal::SampleFormat::F32 => 0_u8,
+                    cpal::SampleFormat::I16 => 1_u8,
+                    cpal::SampleFormat::I32 => 2_u8,
+                    cpal::SampleFormat::U16 => 3_u8,
+                    cpal::SampleFormat::F64 => 4_u8,
+                    cpal::SampleFormat::U32 => 5_u8,
+                    cpal::SampleFormat::I64 => 6_u8,
+                    cpal::SampleFormat::U64 => 7_u8,
+                    cpal::SampleFormat::I8 => 8_u8,
+                    cpal::SampleFormat::U8 => 9_u8,
+                    _ => continue,
+                };
+                let min_hz = range.min_sample_rate().0;
+                let max_hz = range.max_sample_rate().0;
+                let chosen_hz = if (min_hz..=max_hz).contains(&16_000) {
+                    16_000
+                } else if (min_hz..=max_hz).contains(&48_000) {
+                    48_000
+                } else if (min_hz..=max_hz).contains(&44_100) {
+                    44_100
+                } else {
+                    16_000_u32.clamp(min_hz, max_hz)
+                };
+                if SampleRateHz::try_new(chosen_hz).is_err() {
+                    continue;
+                }
+                let rate_rank = match chosen_hz {
+                    16_000 => 0_u32,
+                    48_000 => 1_u32,
+                    44_100 => 2_u32,
+                    other => 10_u32.saturating_add(other.abs_diff(16_000)),
+                };
+                let ch_rank = match channels {
+                    1 => 0_u16,
+                    2 => 1_u16,
+                    other => other,
+                };
+                let key = (fmt_rank, ch_rank, rate_rank);
+                if best.as_ref().is_none_or(|(best_key, _, _)| key < *best_key) {
+                    let applied = range.with_sample_rate(cpal::SampleRate(chosen_hz));
+                    best = Some((key, fmt, applied.into()));
+                }
+            }
+            if let Some((_, fmt, cfg)) = best {
+                return Ok((fmt, cfg));
+            }
+        }
+
+        let fallback = device
             .default_input_config()
             .map_err(|e| format!("failed querying default input config: {e}"))?;
+        let fmt = fallback.sample_format();
+        Ok((fmt, fallback.into()))
+    }
 
-        let sample_format = supported_cfg.sample_format();
-        let config: cpal::StreamConfig = supported_cfg.into();
+    fn try_open_device(
+        device: &cpal::Device,
+        _device_name: &str,
+        front_end: Arc<SharedAudioFrontEnd>,
+    ) -> Result<cpal::Stream, String> {
+        let (sample_format, config) = Self::select_input_config(device)?;
         let input_rate = SampleRateHz::try_new(config.sample_rate.0)
             .map_err(|e| format!("invalid device sample rate: {e}"))?;
         let channels = config.channels;
@@ -189,29 +365,43 @@ impl AudioCaptureEngine {
             err_front.device_lost.store(true, Ordering::Release);
         };
 
+        let mut ingest_f32 = move |interleaved_f32: &[f32]| {
+            mono_16k_buf.clear();
+            resampler.process_interleaved(interleaved_f32, &mut mono_16k_buf);
+            let rms_db = conditioning.process_in_place(&mut mono_16k_buf);
+            front_end.record_conditioned_16k(&mono_16k_buf, rms_db);
+        };
+
         let stream = match sample_format {
             cpal::SampleFormat::F32 => device.build_input_stream(
                 &config,
                 move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                    mono_16k_buf.clear();
-                    resampler.process_interleaved(data, &mut mono_16k_buf);
-                    let rms_db = conditioning.process_in_place(&mut mono_16k_buf);
-                    front_end.record_conditioned_16k(&mono_16k_buf, rms_db);
+                    ingest_f32(data);
                 },
                 err_fn,
                 None,
             ),
+            cpal::SampleFormat::F64 => {
+                let mut f32_in = Vec::with_capacity(4096);
+                device.build_input_stream(
+                    &config,
+                    move |data: &[f64], _: &cpal::InputCallbackInfo| {
+                        f32_in.clear();
+                        f32_in.extend(data.iter().map(|&s| s as f32));
+                        ingest_f32(&f32_in);
+                    },
+                    err_fn,
+                    None,
+                )
+            }
             cpal::SampleFormat::I16 => {
                 let mut f32_in = Vec::with_capacity(4096);
                 device.build_input_stream(
                     &config,
                     move |data: &[i16], _: &cpal::InputCallbackInfo| {
                         f32_in.clear();
-                        f32_in.extend(data.iter().map(|&s| (s as f32) / 32768.0));
-                        mono_16k_buf.clear();
-                        resampler.process_interleaved(&f32_in, &mut mono_16k_buf);
-                        let rms_db = conditioning.process_in_place(&mut mono_16k_buf);
-                        front_end.record_conditioned_16k(&mono_16k_buf, rms_db);
+                        f32_in.extend(data.iter().map(|&s| (s as f32) / 32_768.0));
+                        ingest_f32(&f32_in);
                     },
                     err_fn,
                     None,
@@ -223,11 +413,90 @@ impl AudioCaptureEngine {
                     &config,
                     move |data: &[u16], _: &cpal::InputCallbackInfo| {
                         f32_in.clear();
-                        f32_in.extend(data.iter().map(|&s| ((s as f32) - 32768.0) / 32768.0));
-                        mono_16k_buf.clear();
-                        resampler.process_interleaved(&f32_in, &mut mono_16k_buf);
-                        let rms_db = conditioning.process_in_place(&mut mono_16k_buf);
-                        front_end.record_conditioned_16k(&mono_16k_buf, rms_db);
+                        f32_in.extend(data.iter().map(|&s| ((s as f32) - 32_768.0) / 32_768.0));
+                        ingest_f32(&f32_in);
+                    },
+                    err_fn,
+                    None,
+                )
+            }
+            cpal::SampleFormat::I64 => {
+                let mut f32_in = Vec::with_capacity(4096);
+                device.build_input_stream(
+                    &config,
+                    move |data: &[i64], _: &cpal::InputCallbackInfo| {
+                        f32_in.clear();
+                        f32_in.extend(data.iter().map(|&s| ((s as f64) / (i64::MAX as f64)) as f32));
+                        ingest_f32(&f32_in);
+                    },
+                    err_fn,
+                    None,
+                )
+            }
+            cpal::SampleFormat::U64 => {
+                let mut f32_in = Vec::with_capacity(4096);
+                device.build_input_stream(
+                    &config,
+                    move |data: &[u64], _: &cpal::InputCallbackInfo| {
+                        f32_in.clear();
+                        let mid = (u64::MAX as f64) * 0.5;
+                        f32_in.extend(data.iter().map(|&s| (((s as f64) - mid) / mid) as f32));
+                        ingest_f32(&f32_in);
+                    },
+                    err_fn,
+                    None,
+                )
+            }
+            cpal::SampleFormat::I32 => {
+                let mut f32_in = Vec::with_capacity(4096);
+                device.build_input_stream(
+                    &config,
+                    move |data: &[i32], _: &cpal::InputCallbackInfo| {
+                        f32_in.clear();
+                        f32_in.extend(data.iter().map(|&s| (s as f64 / 2_147_483_648.0) as f32));
+                        ingest_f32(&f32_in);
+                    },
+                    err_fn,
+                    None,
+                )
+            }
+            cpal::SampleFormat::U32 => {
+                let mut f32_in = Vec::with_capacity(4096);
+                device.build_input_stream(
+                    &config,
+                    move |data: &[u32], _: &cpal::InputCallbackInfo| {
+                        f32_in.clear();
+                        f32_in.extend(
+                            data.iter()
+                                .map(|&s| (((s as f64) - 2_147_483_648.0) / 2_147_483_648.0) as f32),
+                        );
+                        ingest_f32(&f32_in);
+                    },
+                    err_fn,
+                    None,
+                )
+            }
+            cpal::SampleFormat::I8 => {
+                let mut f32_in = Vec::with_capacity(4096);
+                device.build_input_stream(
+                    &config,
+                    move |data: &[i8], _: &cpal::InputCallbackInfo| {
+                        f32_in.clear();
+                        f32_in.extend(data.iter().map(|&s| (s as f32) / 128.0));
+                        ingest_f32(&f32_in);
+                    },
+                    err_fn,
+                    None,
+                )
+            }
+            cpal::SampleFormat::U8 => {
+                let mut f32_in = Vec::with_capacity(4096);
+                device.build_input_stream(
+                    &config,
+                    move |data: &[u8], _: &cpal::InputCallbackInfo| {
+                        f32_in.clear();
+                        f32_in.extend(data.iter().map(|&s| ((s as f32) - 128.0) / 128.0));
+                        ingest_f32(&f32_in);
                     },
                     err_fn,
                     None,
@@ -243,6 +512,6 @@ impl AudioCaptureEngine {
             .play()
             .map_err(|e| format!("failed starting cpal input stream: {e}"))?;
 
-        Ok((device_name, stream))
+        Ok(stream)
     }
 }

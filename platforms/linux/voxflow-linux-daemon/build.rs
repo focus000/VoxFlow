@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-changed=csrc/linux_desktop_bridge.h");
+    println!("cargo:rerun-if-changed=csrc/wlr_layer_shell_protocol.h");
     println!("cargo:rerun-if-changed=csrc/linux_desktop_bridge.c");
     println!("cargo:rerun-if-changed=../../../include/voxflow.h");
 
@@ -15,10 +16,9 @@ fn main() {
     let repo_include = manifest_dir.join("../../../include");
 
     let pkgs = [
+        "wayland-client",
         "gtk+-3.0",
         "gdk-x11-3.0",
-        "gdk-wayland-3.0",
-        "gtk-layer-shell-0",
         "pangocairo",
         "cairo",
         "gio-2.0",

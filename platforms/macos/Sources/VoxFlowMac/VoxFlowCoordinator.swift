@@ -93,6 +93,9 @@ public final class UserLexiconStore {
 private final class MainActorCallbackBridge: VoxClientCallbackSink, @unchecked Sendable {
     private let lock = NSLock()
     private weak var coordinator: VoxFlowCoordinator?
+    private let pendingHudSnapshot = OSAllocatedUnfairLock<
+        (scheduled: Bool, latest: HudCapsuleSnapshot?)
+    >(initialState: (false, nil))
 
     init(coordinator: VoxFlowCoordinator) {
         self.coordinator = coordinator
@@ -119,35 +122,80 @@ private final class MainActorCallbackBridge: VoxClientCallbackSink, @unchecked S
     }
 
     func onCommitText(_ committedText: String, replaceSelection: Bool) -> Bool {
-        dispatchToMainActor { coord in
-            _ = coord.applyClientCommitText(committedText, replaceSelection: replaceSelection)
+        evaluateOnMainActorSync(defaultFallback: false) { coord in
+            coord.applyClientCommitText(committedText, replaceSelection: replaceSelection)
         }
-        return true
     }
 
     func onReplaceLastCommit(oldText: String, newText: String) -> Bool {
-        dispatchToMainActor { coord in
-            _ = coord.applyClientReplaceLastCommit(oldText: oldText, newText: newText)
+        evaluateOnMainActorSync(defaultFallback: false) { coord in
+            coord.applyClientReplaceLastCommit(oldText: oldText, newText: newText)
         }
-        return true
     }
 
     func onHudUpdate(_ snapshot: HudCapsuleSnapshot) {
-        dispatchToMainActor { coord in
-            coord.applyClientHudUpdate(snapshot)
+        let shouldSchedule = pendingHudSnapshot.withLock { state -> Bool in
+            state.latest = snapshot
+            if state.scheduled {
+                return false
+            }
+            state.scheduled = true
+            return true
+        }
+        guard shouldSchedule else { return }
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.flushPendingHudOnMainActor()
+            }
         }
     }
 
     func onClipboardFallback(_ text: String) -> Bool {
-        dispatchToMainActor { coord in
-            _ = coord.applyClientClipboardFallback(text)
+        evaluateOnMainActorSync(defaultFallback: false) { coord in
+            coord.applyClientClipboardFallback(text)
         }
-        return true
     }
 
     func onRuntimeStatusChanged(_ status: ANERuntimeStatus) {
         dispatchToMainActor { coord in
             coord.applyEngineRuntimeStatus(status)
+        }
+    }
+
+    @MainActor
+    private func flushPendingHudOnMainActor() {
+        while true {
+            let next = pendingHudSnapshot.withLock { state -> HudCapsuleSnapshot? in
+                if let snap = state.latest {
+                    state.latest = nil
+                    return snap
+                }
+                state.scheduled = false
+                return nil
+            }
+            guard let snap = next else { break }
+            currentCoordinator()?.applyClientHudUpdate(snap)
+        }
+    }
+
+    private func evaluateOnMainActorSync(
+        defaultFallback: Bool,
+        _ block: @MainActor @Sendable (VoxFlowCoordinator) -> Bool
+    ) -> Bool {
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated {
+                flushPendingHudOnMainActor()
+                guard let coord = currentCoordinator() else { return defaultFallback }
+                return block(coord)
+            }
+        }
+        return DispatchQueue.main.sync {
+            MainActor.assumeIsolated {
+                flushPendingHudOnMainActor()
+                guard let coord = currentCoordinator() else { return defaultFallback }
+                return block(coord)
+            }
         }
     }
 
@@ -495,8 +543,12 @@ public final class VoxFlowCoordinator {
     }
 
     public func completeWelcomeOnboarding() {
-        showWelcomeCard = false
-        userDefaults.set(true, forKey: "com.voxflow.macos.welcomeCompleted")
+        if !userDefaults.bool(forKey: "com.voxflow.macos.welcomeCompleted") {
+            userDefaults.set(true, forKey: "com.voxflow.macos.welcomeCompleted")
+        }
+        if welcomeWindow == nil {
+            showWelcomeCard = false
+        }
     }
 
     public func registerActiveIMKController(_ controller: VoxFlowIMKController) {
@@ -834,6 +886,13 @@ public final class VoxFlowCoordinator {
             self.isRecordingShortcut = false
             if let recorded {
                 self.triggerShortcut = recorded
+            }
+        }
+
+        globalTrigger.onDefaultShortcutConflictFallback = { [weak self] fallbackShortcut in
+            guard let self else { return }
+            if self.userDefaults.data(forKey: MacTriggerShortcut.userDefaultsKey) == nil {
+                self.triggerShortcut = fallbackShortcut
             }
         }
     }

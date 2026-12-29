@@ -187,14 +187,17 @@ resolve_asset_path() {
 }
 
 PREBUILT_READY=0
-if [[ -f "${SCRIPT_DIR}/voxflow-linux-daemon" && -f "${SCRIPT_DIR}/libvoxflow-fcitx5.so" && -f "${SCRIPT_DIR}/ibus-engine-voxflow" ]]; then
+if [[ -f "${SCRIPT_DIR}/voxflow-linux-daemon" ]]; then
     PREBUILT_READY=1
 fi
 
+FCITX5_SO=""
+IBUS_BIN=""
+
 if [[ "${PREBUILT_READY}" -eq 1 && "${FORCE_BUILD}" -eq 0 ]]; then
     DAEMON_BIN="${SCRIPT_DIR}/voxflow-linux-daemon"
-    FCITX5_SO="${SCRIPT_DIR}/libvoxflow-fcitx5.so"
-    IBUS_BIN="${SCRIPT_DIR}/ibus-engine-voxflow"
+    [[ -f "${SCRIPT_DIR}/libvoxflow-fcitx5.so" ]] && FCITX5_SO="${SCRIPT_DIR}/libvoxflow-fcitx5.so"
+    [[ -f "${SCRIPT_DIR}/ibus-engine-voxflow" ]] && IBUS_BIN="${SCRIPT_DIR}/ibus-engine-voxflow"
 else
     if [[ "${IN_SOURCE_REPO}" -eq 0 ]]; then
         printf 'install-linux.sh: prebuilt binaries missing next to script and no Cargo workspace found\n' >&2
@@ -205,18 +208,24 @@ else
         CARGO_TARGET_DIR="${CARGO_TARGET_DIR}" RUSTFLAGS="-D warnings" \
             cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" -p voxflow-linux-daemon --release
 
-        cmake -S "${SCRIPT_DIR}/fcitx5-voxflow" -B "${SCRIPT_DIR}/fcitx5-voxflow/build" \
-            -DCMAKE_BUILD_TYPE=Release
-        cmake --build "${SCRIPT_DIR}/fcitx5-voxflow/build" --parallel
+        if pkg-config --exists Fcitx5Core 2>/dev/null \
+            || [[ -d /usr/lib/cmake/Fcitx5Core ]] \
+            || compgen -G "/usr/lib/*/cmake/Fcitx5Core" >/dev/null 2>&1; then
+            cmake -S "${SCRIPT_DIR}/fcitx5-voxflow" -B "${SCRIPT_DIR}/fcitx5-voxflow/build" \
+                -DCMAKE_BUILD_TYPE=Release
+            cmake --build "${SCRIPT_DIR}/fcitx5-voxflow/build" --parallel
+        fi
 
-        cmake -S "${SCRIPT_DIR}/ibus-voxflow" -B "${SCRIPT_DIR}/ibus-voxflow/build" \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DIBUS_LIBEXECDIR="${PREFIX}/libexec"
-        cmake --build "${SCRIPT_DIR}/ibus-voxflow/build" --parallel
+        if pkg-config --exists ibus-1.0 2>/dev/null; then
+            cmake -S "${SCRIPT_DIR}/ibus-voxflow" -B "${SCRIPT_DIR}/ibus-voxflow/build" \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DIBUS_LIBEXECDIR="${PREFIX}/libexec"
+            cmake --build "${SCRIPT_DIR}/ibus-voxflow/build" --parallel
+        fi
     fi
     DAEMON_BIN="${CARGO_TARGET_DIR}/release/voxflow-linux-daemon"
-    FCITX5_SO="${SCRIPT_DIR}/fcitx5-voxflow/build/libvoxflow-fcitx5.so"
-    IBUS_BIN="${SCRIPT_DIR}/ibus-voxflow/build/ibus-engine-voxflow"
+    [[ -f "${SCRIPT_DIR}/fcitx5-voxflow/build/libvoxflow-fcitx5.so" ]] && FCITX5_SO="${SCRIPT_DIR}/fcitx5-voxflow/build/libvoxflow-fcitx5.so"
+    [[ -f "${SCRIPT_DIR}/ibus-voxflow/build/ibus-engine-voxflow" ]] && IBUS_BIN="${SCRIPT_DIR}/ibus-voxflow/build/ibus-engine-voxflow"
 fi
 
 FCITX_ADDON_CONF="$(resolve_asset_path "${SCRIPT_DIR}/voxflow-addon.conf" "${SCRIPT_DIR}/fcitx5-voxflow/voxflow-addon.conf")"
@@ -225,28 +234,56 @@ IBUS_XML_IN="$(resolve_asset_path "${SCRIPT_DIR}/voxflow.xml.in" "${SCRIPT_DIR}/
 SYSTEMD_SERVICE_IN="$(resolve_asset_path "${SCRIPT_DIR}/voxflow.service" "${SCRIPT_DIR}/systemd/voxflow.service")"
 
 install_atomic "${DAEMON_BIN}" "${PREFIX}/bin/voxflow-linux-daemon" 0755
-install_atomic "${IBUS_BIN}" "${PREFIX}/libexec/ibus-engine-voxflow" 0755
+ln -sfn "voxflow-linux-daemon" "${PREFIX}/bin/voxflow.tmp.$$"
+mv -f "${PREFIX}/bin/voxflow.tmp.$$" "${PREFIX}/bin/voxflow"
 
-if [[ "${MODE}" == "system" ]]; then
-    MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || uname -m)"
-    if [[ -d "${PREFIX}/lib/${MULTIARCH}/fcitx5" ]]; then
-        FCITX_LIB_DIR="${PREFIX}/lib/${MULTIARCH}/fcitx5"
-    else
-        FCITX_LIB_DIR="${PREFIX}/lib/fcitx5"
-    fi
-else
-    FCITX_LIB_DIR="${PREFIX}/lib/fcitx5"
+TMP_OMARCHY_ADAPTER="$(mktemp)"
+cat > "${TMP_OMARCHY_ADAPTER}" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+case "\${1:-}" in
+    start|stop|toggle)
+        exec "${PREFIX}/bin/voxflow-linux-daemon" "\$1"
+        ;;
+    *)
+        printf 'Usage: omarchy-dictation-voxflow <start|stop|toggle>\n' >&2
+        exit 1
+        ;;
+esac
+EOF
+install_atomic "${TMP_OMARCHY_ADAPTER}" "${PREFIX}/bin/omarchy-dictation-voxflow" 0755
+rm -f "${TMP_OMARCHY_ADAPTER}"
+
+if [[ -n "${IBUS_BIN}" && -f "${IBUS_BIN}" ]]; then
+    install_atomic "${IBUS_BIN}" "${PREFIX}/libexec/ibus-engine-voxflow" 0755
+    TMP_XML="$(mktemp)"
+    sed "s|@IBUS_LIBEXECDIR@|${PREFIX}/libexec|g; s|@PROJECT_VERSION@|${VERSION#v}|g" \
+        "${IBUS_XML_IN}" > "${TMP_XML}"
+    install_atomic "${TMP_XML}" "${PREFIX}/share/ibus/component/voxflow.xml" 0644
+    rm -f "${TMP_XML}"
 fi
 
-install_atomic "${FCITX5_SO}" "${FCITX_LIB_DIR}/libvoxflow-fcitx5.so" 0755
-install_atomic "${FCITX_ADDON_CONF}" "${PREFIX}/share/fcitx5/addon/voxflow.conf" 0644
-install_atomic "${FCITX_IM_CONF}" "${PREFIX}/share/fcitx5/inputmethod/voxflow.conf" 0644
-
-TMP_XML="$(mktemp)"
-sed "s|@IBUS_LIBEXECDIR@|${PREFIX}/libexec|g; s|@PROJECT_VERSION@|${VERSION#v}|g" \
-    "${IBUS_XML_IN}" > "${TMP_XML}"
-install_atomic "${TMP_XML}" "${PREFIX}/share/ibus/component/voxflow.xml" 0644
-rm -f "${TMP_XML}"
+if [[ -n "${FCITX5_SO}" && -f "${FCITX5_SO}" ]]; then
+    if [[ "${MODE}" == "system" ]]; then
+        MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || uname -m)"
+        if [[ -d "${PREFIX}/lib/${MULTIARCH}/fcitx5" ]]; then
+            FCITX_LIB_DIR="${PREFIX}/lib/${MULTIARCH}/fcitx5"
+        else
+            FCITX_LIB_DIR="${PREFIX}/lib/fcitx5"
+        fi
+    else
+        FCITX_LIB_DIR="${PREFIX}/lib/fcitx5"
+        ENVD_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/environment.d"
+        mkdir -p "${ENVD_DIR}"
+        TMP_ENVD="$(mktemp)"
+        printf 'FCITX_ADDON_DIRS=%s:/usr/lib/fcitx5:/usr/lib/x86_64-linux-gnu/fcitx5\n' "${FCITX_LIB_DIR}" > "${TMP_ENVD}"
+        install_atomic "${TMP_ENVD}" "${ENVD_DIR}/50-voxflow-fcitx5.conf" 0644
+        rm -f "${TMP_ENVD}"
+    fi
+    install_atomic "${FCITX5_SO}" "${FCITX_LIB_DIR}/libvoxflow-fcitx5.so" 0755
+    install_atomic "${FCITX_ADDON_CONF}" "${PREFIX}/share/fcitx5/addon/voxflow.conf" 0644
+    install_atomic "${FCITX_IM_CONF}" "${PREFIX}/share/fcitx5/inputmethod/voxflow.conf" 0644
+fi
 
 if [[ "${MODE}" == "user" && "${CUSTOM_PREFIX}" -eq 0 && -n "${XDG_DATA_HOME:-}" ]]; then
     MODELS_DST="${XDG_DATA_HOME}/voxflow/models"
@@ -381,8 +418,29 @@ if [[ "${MODE}" == "user" ]]; then
     rm -f "${TMP_UNIT}"
 
     if [[ "${SKIP_SYSTEMD}" -eq 0 ]] && command -v systemctl >/dev/null 2>&1; then
+        systemctl --user import-environment \
+            WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK DBUS_SESSION_BUS_ADDRESS \
+            >/dev/null 2>&1 || true
         systemctl --user daemon-reload >/dev/null 2>&1 || true
-        systemctl --user enable --now voxflow.service >/dev/null 2>&1 || true
+        systemctl --user enable voxflow.service >/dev/null 2>&1 || true
+        systemctl --user restart voxflow.service >/dev/null 2>&1 || true
+    fi
+fi
+
+if [[ "${VOXFLOW_SKIP_OMARCHY_BIND:-0}" != "1" ]] && command -v omarchy-dictation >/dev/null 2>&1; then
+    export PATH="${PREFIX}/bin:${PATH}"
+    if command -v omarchy-dictation-use >/dev/null 2>&1; then
+        omarchy-dictation-use voxflow >/dev/null 2>&1 || true
+    else
+        OMARCHY_DICT_CFG="${XDG_CONFIG_HOME:-${HOME}/.config}/omarchy/defaults/dictation"
+        mkdir -p "$(dirname "${OMARCHY_DICT_CFG}")"
+        TMP_OM_CFG="$(mktemp)"
+        printf 'voxflow\n' > "${TMP_OM_CFG}"
+        install_atomic "${TMP_OM_CFG}" "${OMARCHY_DICT_CFG}" 0644
+        rm -f "${TMP_OM_CFG}"
+    fi
+    if command -v hyprctl >/dev/null 2>&1; then
+        hyprctl reload >/dev/null 2>&1 || true
     fi
 fi
 

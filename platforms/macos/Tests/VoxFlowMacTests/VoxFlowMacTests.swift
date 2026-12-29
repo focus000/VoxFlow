@@ -604,7 +604,8 @@ struct MacTriggerShortcutTests {
             defaults.removePersistentDomain(forName: suiteName)
         }
 
-        #expect(MacTriggerShortcut.load(from: defaults, environment: [:]) == .fnHold)
+        #expect(MacTriggerShortcut.load(from: defaults, environment: [:]) == .optionSpace)
+        #expect(MacTriggerShortcut.load(from: defaults, environment: ["VOXFLOW_TRIGGER_KEY": "fn_hold"]) == .fnHold)
         #expect(MacTriggerShortcut.load(from: defaults, environment: ["VOXFLOW_TRIGGER_KEY": "f5"]) == .f5)
         #expect(MacTriggerShortcut.load(from: defaults, environment: ["VOXFLOW_TRIGGER_KEY": "right_command"]) == .rightCommand)
         #expect(MacTriggerShortcut.load(from: defaults, environment: ["VOXFLOW_TRIGGER_KEY": "option_space"]) == .optionSpace)
@@ -1418,7 +1419,7 @@ struct MacCoreMLANESenseVoiceTests {
             let session = try VoxCoreSession(aneRunner: runner, clientSink: probe)
             probe.attach(session: session)
             let ctx = await MainActor.run {
-                AXContextInjector.makeInProcessSelfContextSnapshot()
+                AXContextInjector.makeInProcessSelfContextSnapshot(supportsInlinePreedit: true)
             }
 
             var clock: UInt64 = 1_000
@@ -2035,5 +2036,64 @@ struct MacV017LiveRegressionTests {
 
         #expect(injector.commitViaGuardedPasteboard(probe.fallbackTexts[0], synthesizeCommandV: false))
         #expect(pasteboard.string(forType: .string) == "Send it tomorrow at 4:00 PM.")
+    }
+
+    @Test("VoxFlowCoordinator live callback bridge: untrusted Accessibility propagates false synchronously, copies polished speech to NSPasteboard, and surfaces HUD notice")
+    @MainActor
+    func coordinatorPropagatesUntrustedCommitRejectionToClipboardAndHudNotice() async throws {
+        let pasteboard = NSPasteboard.general
+        let savedString = pasteboard.string(forType: .string)
+        let suiteName = "com.voxflow.tests.coord-fallback.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        let tempLexiconURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vf-lexicon-\(UUID().uuidString).json")
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: tempLexiconURL)
+            pasteboard.clearContents()
+            if let savedString {
+                _ = pasteboard.setString(savedString, forType: .string)
+            }
+        }
+
+        defaults.set(true, forKey: "com.voxflow.macos.welcomeCompleted")
+        let override = SpeechTranscriberOverride(
+            onPushPCM: { _ in "um ship local macos and linux builds" },
+            onFinalizeUtterance: { "um ship local macos and linux builds" }
+        )
+        let runner = CoreMLANERunner(speechOverride: override)
+        let coordinator = VoxFlowCoordinator(
+            aneRunner: runner,
+            enableHardwareAudioCapture: false,
+            customLexiconURL: tempLexiconURL,
+            userDefaults: defaults,
+            environment: ["VOXFLOW_DISABLE_AUTO_MODEL_FETCH": "1"]
+        )
+        coordinator.showWelcomeCard = false
+        coordinator.axInjector.simulateSelfPIDFrontmost = false
+        coordinator.axInjector.simulateAccessibilityUntrusted = true
+        coordinator.axInjector.simulatedFrontApp = (
+            localizedName: "TextEdit",
+            bundleIdentifier: "com.apple.TextEdit",
+            processIdentifier: 99_999
+        )
+
+        let baseClock = MonotonicMillis.now().rawValue + 1_000
+        coordinator.globalTrigger.handlePhysicalTriggerEdge(pressed: true, at: MonotonicMillis(baseClock))
+        await coordinator.drainPendingEvents()
+        #expect(coordinator.sessionStateTag == .capturing)
+
+        let speechPCM: [Float] = (0..<1_600).map { 0.28 * sinf(Float($0) * 0.17) }
+        coordinator.audioEngine.onPCMFrames?(speechPCM, 16_000)
+        await coordinator.drainPendingEvents()
+
+        coordinator.globalTrigger.handlePhysicalTriggerEdge(pressed: false, at: MonotonicMillis(baseClock + 450))
+        try await Task.sleep(for: .milliseconds(300))
+        await coordinator.drainPendingEvents()
+
+        #expect(coordinator.sessionStateTag == .notice)
+        #expect(coordinator.hudSnapshot.state == .notice)
+        #expect(coordinator.hudSnapshot.visible)
+        #expect(pasteboard.string(forType: .string) == "Ship local macOS and Linux builds.")
     }
 }

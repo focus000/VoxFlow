@@ -161,16 +161,29 @@ impl HostMicroarchAudit {
             .unwrap_or_else(|| "unknown".to_owned());
         let l3_cache_kib = parse_cache_kib(&l3_cache);
 
-        let cpu_mhz = fs::read_to_string("/proc/cpuinfo")
+        let max_freq_mhz = read_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")
+            .and_then(|s| s.parse::<f64>().ok())
+            .map(|khz| khz / 1_000.0)
+            .filter(|&mhz| mhz >= 500.0);
+
+        let proc_cpu_mhz = fs::read_to_string("/proc/cpuinfo")
             .ok()
             .and_then(|info| {
-                info.lines().find_map(|line| {
-                    let rest = line.strip_prefix("cpu MHz")?;
-                    let after_colon = rest.split(':').nth(1)?;
-                    after_colon.trim().parse::<f64>().ok()
-                })
-            })
-            .unwrap_or(2_100.0);
+                info.lines()
+                    .filter_map(|line| {
+                        let rest = line.strip_prefix("cpu MHz")?;
+                        let after_colon = rest.split(':').nth(1)?;
+                        after_colon.trim().parse::<f64>().ok()
+                    })
+                    .reduce(f64::max)
+            });
+
+        let cpu_mhz = match (max_freq_mhz, proc_cpu_mhz) {
+            (Some(max_m), Some(cur_m)) => max_m.max(cur_m),
+            (Some(max_m), None) => max_m,
+            (None, Some(cur_m)) => cur_m,
+            (None, None) => 2_100.0,
+        };
 
         let perf_event_paranoid = read_trimmed("/proc/sys/kernel/perf_event_paranoid")
             .and_then(|s| s.parse::<i32>().ok());
@@ -222,11 +235,11 @@ impl PhysicalLimitAudit {
         measured_ms: f64,
         physical_cores: u32,
         cpu_mhz: f64,
-        has_avx512_vnni: bool,
+        has_wide_vnni: bool,
     ) -> Self {
         let cores = f64::from(physical_cores.max(1));
         let ghz = (cpu_mhz / 1_000.0).max(0.5);
-        let ops_per_cycle_per_core = if has_avx512_vnni { 256.0 } else { 64.0 };
+        let ops_per_cycle_per_core = if has_wide_vnni { 256.0 } else { 128.0 };
         let theoretical_vnni_tops = (cores * ghz * ops_per_cycle_per_core) / 1_000.0;
         let theoretical_l3_bw_gbps = cores * 45.0;
 

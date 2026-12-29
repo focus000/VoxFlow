@@ -34,6 +34,9 @@ VoxFlowEngine::VoxFlowEngine(fcitx::Instance *instance) : instance_(instance) {
             custom_trigger_key_ = fcitx::Key(trig_env);
         }
     }
+    if (const char *ralt_env = std::getenv("VOXFLOW_FCITX5_GLOBAL_RALT")) {
+        global_ralt_enabled_ = (std::strcmp(ralt_env, "1") == 0 || std::strcmp(ralt_env, "true") == 0);
+    }
 
     if (instance_) {
         surrounding_watch_ = instance_->watchEvent(
@@ -42,6 +45,38 @@ VoxFlowEngine::VoxFlowEngine(fcitx::Instance *instance) : instance_(instance) {
             [this](fcitx::Event &event) {
                 auto &ic_event = static_cast<fcitx::InputContextEvent &>(event);
                 onSurroundingTextUpdated(ic_event.inputContext());
+            }
+        );
+        focus_in_watch_ = instance_->watchEvent(
+            fcitx::EventType::InputContextFocusIn,
+            fcitx::EventWatcherPhase::PostInputMethod,
+            [this](fcitx::Event &event) {
+                auto &ic_event = static_cast<fcitx::InputContextEvent &>(event);
+                if (auto *ic = ic_event.inputContext()) {
+                    active_ic_ = ic->watch();
+                    (void)sendJsonLine("{\"op\":\"focus_in\"}");
+                }
+            }
+        );
+        focus_out_watch_ = instance_->watchEvent(
+            fcitx::EventType::InputContextFocusOut,
+            fcitx::EventWatcherPhase::PostInputMethod,
+            [this](fcitx::Event &event) {
+                auto &ic_event = static_cast<fcitx::InputContextEvent &>(event);
+                auto *ic = ic_event.inputContext();
+                if (ic && active_ic_.get() == ic) {
+                    clearClientPreedit(ic);
+                    active_ic_.unwatch();
+                    (void)sendJsonLine("{\"op\":\"focus_out\"}");
+                }
+            }
+        );
+        global_key_watch_ = instance_->watchEvent(
+            fcitx::EventType::InputContextKeyEvent,
+            fcitx::EventWatcherPhase::PreInputMethod,
+            [this](fcitx::Event &event) {
+                auto &key_event = static_cast<fcitx::KeyEvent &>(event);
+                onGlobalKeyEvent(key_event);
             }
         );
     }
@@ -315,7 +350,7 @@ void VoxFlowEngine::handleDaemonEventLine(std::string_view line) {
     }
 }
 
-bool VoxFlowEngine::isTriggerKey(const fcitx::KeyEvent &keyEvent) const {
+bool VoxFlowEngine::isTriggerKey(const fcitx::KeyEvent &keyEvent, bool allow_ralt_default) const {
     const fcitx::KeySym orig_sym = keyEvent.origKey().sym();
     const fcitx::KeySym norm_sym = keyEvent.key().sym();
 
@@ -327,14 +362,32 @@ bool VoxFlowEngine::isTriggerKey(const fcitx::KeyEvent &keyEvent) const {
         }
     }
 
+    if (orig_sym == FcitxKey_F14 || norm_sym == FcitxKey_F14) {
+        return true;
+    }
+
     /* Physical Right Alt maps to Alt_R on US layouts and ISO_Level3_Shift (AltGr) on international XKB layouts. */
-    if (orig_sym == FcitxKey_Alt_R || orig_sym == FcitxKey_ISO_Level3_Shift ||
-        orig_sym == FcitxKey_F14 || norm_sym == FcitxKey_Alt_R ||
-        norm_sym == FcitxKey_ISO_Level3_Shift || norm_sym == FcitxKey_F14) {
+    if (allow_ralt_default &&
+        (orig_sym == FcitxKey_Alt_R || orig_sym == FcitxKey_ISO_Level3_Shift ||
+         norm_sym == FcitxKey_Alt_R || norm_sym == FcitxKey_ISO_Level3_Shift)) {
         return true;
     }
 
     return false;
+}
+
+void VoxFlowEngine::onGlobalKeyEvent(fcitx::KeyEvent &keyEvent) {
+    fcitx::InputContext *ic = keyEvent.inputContext();
+    if (!ic || keyEvent.filtered()) {
+        return;
+    }
+    if (instance_) {
+        const std::string current_im = instance_->inputMethod(ic);
+        if (current_im == "voxflow") {
+            return;
+        }
+    }
+    (void)handleSessionKeyEvent(ic, keyEvent, global_ralt_enabled_);
 }
 
 void VoxFlowEngine::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent &keyEvent) {
@@ -343,14 +396,21 @@ void VoxFlowEngine::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEve
     if (!ic) {
         return;
     }
+    (void)handleSessionKeyEvent(ic, keyEvent, true);
+}
 
+bool VoxFlowEngine::handleSessionKeyEvent(
+    fcitx::InputContext *ic,
+    fcitx::KeyEvent &keyEvent,
+    bool allow_ralt_default
+) {
     const uint64_t now_ms = monotonicMillis();
 
-    if (isTriggerKey(keyEvent)) {
+    if (isTriggerKey(keyEvent, allow_ralt_default)) {
         if (!keyEvent.isRelease()) {
             if (trigger_held_) {
                 keyEvent.filterAndAccept();
-                return;
+                return true;
             }
             trigger_held_ = true;
             active_ic_ = ic->watch();
@@ -403,10 +463,10 @@ void VoxFlowEngine::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEve
             if (sendJsonLine(payload)) {
                 ui_phase_ = UiPhase::Capturing;
                 keyEvent.filterAndAccept();
-            } else {
-                trigger_held_ = false;
+                return true;
             }
-            return;
+            trigger_held_ = false;
+            return false;
         }
 
         trigger_held_ = false;
@@ -414,12 +474,13 @@ void VoxFlowEngine::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEve
             "{\"op\":\"trigger_up\",\"timestamp_ms\":" + std::to_string(now_ms) + "}";
         if (sendJsonLine(payload)) {
             keyEvent.filterAndAccept();
+            return true;
         }
-        return;
+        return false;
     }
 
     if (keyEvent.isRelease()) {
-        return;
+        return false;
     }
 
     if (keyEvent.key().check(FcitxKey_Escape) &&
@@ -431,7 +492,7 @@ void VoxFlowEngine::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEve
             "{\"op\":\"cancel\",\"timestamp_ms\":" + std::to_string(now_ms) + "}";
         (void)sendJsonLine(payload);
         keyEvent.filterAndAccept();
-        return;
+        return true;
     }
 
     if ((keyEvent.key().check(FcitxKey_Return) || keyEvent.key().check(FcitxKey_KP_Enter)) &&
@@ -440,8 +501,9 @@ void VoxFlowEngine::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEve
             "{\"op\":\"enter\",\"timestamp_ms\":" + std::to_string(now_ms) + "}";
         if (sendJsonLine(payload)) {
             keyEvent.filterAndAccept();
+            return true;
         }
-        return;
+        return false;
     }
 
     if (keyEvent.key().check(FcitxKey_z, fcitx::KeyState::Ctrl) &&
@@ -454,9 +516,12 @@ void VoxFlowEngine::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEve
             "{\"op\":\"undo\",\"timestamp_ms\":" + std::to_string(now_ms) + "}";
         if (sendJsonLine(payload)) {
             keyEvent.filterAndAccept();
+            return true;
         }
-        return;
+        return false;
     }
+
+    return false;
 }
 
 void VoxFlowEngine::activate(

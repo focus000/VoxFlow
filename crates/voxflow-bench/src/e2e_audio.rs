@@ -1042,7 +1042,7 @@ pub fn run_e2e_audio(
             stop_stats.median_ms.max(0.01),
             caps.physical_big_cores,
             microarch.cpu_mhz,
-            caps.simd.avx512_vnni,
+            caps.simd.avx512_vnni || caps.simd.neon_i8mm,
         );
 
         let cpu_core_utilization_x = if wall_ms_by_clip[idx] > 0.0 {

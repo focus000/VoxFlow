@@ -244,6 +244,22 @@ pub enum IpcRequest {
         #[serde(default)]
         timestamp_ms: Option<u64>,
     },
+    CliStart {
+        #[serde(default)]
+        timestamp_ms: Option<u64>,
+        #[serde(default)]
+        context: IpcContextPayload,
+    },
+    CliStop {
+        #[serde(default)]
+        timestamp_ms: Option<u64>,
+    },
+    CliToggle {
+        #[serde(default)]
+        timestamp_ms: Option<u64>,
+        #[serde(default)]
+        context: IpcContextPayload,
+    },
     DoubleTap {
         #[serde(default)]
         timestamp_ms: Option<u64>,
