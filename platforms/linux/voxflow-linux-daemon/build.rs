@@ -5,6 +5,8 @@ fn main() {
     println!("cargo:rerun-if-changed=csrc/linux_desktop_bridge.h");
     println!("cargo:rerun-if-changed=csrc/wlr_layer_shell_protocol.h");
     println!("cargo:rerun-if-changed=csrc/linux_desktop_bridge.c");
+    println!("cargo:rerun-if-changed=csrc/linux_bluez_bean.h");
+    println!("cargo:rerun-if-changed=csrc/linux_bluez_bean.c");
     println!("cargo:rerun-if-changed=../../../include/voxflow.h");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -28,7 +30,7 @@ fn main() {
         "xtst",
     ];
 
-    let mut probed_libs = Vec::with_capacity(pkgs.len());
+    let mut probed_libs = Vec::with_capacity(pkgs.len() + 1);
     for pkg in pkgs {
         let lib = pkg_config::Config::new()
             .cargo_metadata(false)
@@ -37,9 +39,21 @@ fn main() {
         probed_libs.push(lib);
     }
 
+    let has_gio_unix = match pkg_config::Config::new()
+        .cargo_metadata(false)
+        .probe("gio-unix-2.0")
+    {
+        Ok(lib) => {
+            probed_libs.push(lib);
+            true
+        }
+        Err(_) => false,
+    };
+
     let mut build = cc::Build::new();
     build
         .file("csrc/linux_desktop_bridge.c")
+        .file("csrc/linux_bluez_bean.c")
         .include("csrc")
         .include(&repo_include)
         .std("gnu11")
@@ -47,6 +61,10 @@ fn main() {
         .flag("-Wextra")
         .flag("-Werror")
         .flag("-Wno-deprecated-declarations");
+
+    if has_gio_unix {
+        build.define("VF_HAVE_GIO_UNIX", "1");
+    }
 
     for lib in &probed_libs {
         for inc in &lib.include_paths {

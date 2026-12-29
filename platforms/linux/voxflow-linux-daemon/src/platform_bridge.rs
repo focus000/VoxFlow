@@ -5,19 +5,49 @@ use voxflow_core::{
     truncate_utf8_grapheme_safe, HudContextBadge, HudViewModel, TriggerMode, VoxError, VoxResult,
     VoxSessionState,
 };
+use voxflow_types::BeanPhaseTag;
 use voxflow_ffi::{
     VfHudSnapshot, VF_CONTEXT_CHAT_MESSAGING, VF_CONTEXT_CODE_IDE, VF_CONTEXT_EMAIL,
     VF_CONTEXT_PROSE_DOCUMENT, VF_CONTEXT_SELECTED_TEXT_COMMAND, VF_CONTEXT_TERMINAL_CLI,
-    VF_HUD_GHOST_BUF_CAP, VF_HUD_LABEL_BUF_CAP, VF_OK, VF_STATE_CAPTURING,
-    VF_STATE_COMMITTED_WATCH, VF_STATE_IDLE, VF_STATE_INJECTING, VF_STATE_NOTICE,
-    VF_STATE_POLISHING, VF_TRIGGER_HANDS_FREE_LOCKED, VF_TRIGGER_PUSH_TO_TALK,
-    VF_TRIGGER_TOGGLE_TO_TALK,
+    VF_HUD_GHOST_BUF_CAP, VF_HUD_LABEL_BUF_CAP, VF_STATE_CAPTURING, VF_STATE_COMMITTED_WATCH,
+    VF_STATE_IDLE, VF_STATE_INJECTING, VF_STATE_NOTICE, VF_STATE_POLISHING,
+    VF_TRIGGER_HANDS_FREE_LOCKED, VF_TRIGGER_PUSH_TO_TALK, VF_TRIGGER_TOGGLE_TO_TALK,
 };
+#[cfg(target_os = "linux")]
+use voxflow_ffi::VF_OK;
 
 pub const VF_LINUX_HUD_NONE: u32 = 0;
 pub const VF_LINUX_HUD_WAYLAND_LAYER_SHELL: u32 = 1;
 pub const VF_LINUX_HUD_SUPPRESSED_MUTTER_WAYLAND: u32 = 2;
 pub const VF_LINUX_HUD_X11_OVERRIDE_REDIRECT: u32 = 3;
+
+pub const VF_LINUX_TRAY_ACTION_NONE: u32 = 0;
+pub const VF_LINUX_TRAY_ACTION_PAIR_BEAN: u32 = 1;
+pub const VF_LINUX_TRAY_ACTION_TOGGLE_BEAN_HOT_MIC: u32 = 2;
+pub const VF_LINUX_TRAY_ACTION_UNPAIR_BEAN: u32 = 3;
+pub const VF_LINUX_TRAY_ACTION_TOGGLE_DICTATION: u32 = 4;
+
+/// User action clicked inside the `StatusNotifierItem` GTK system-tray popup menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinuxTrayAction {
+    PairBean,
+    ToggleBeanHotMic,
+    UnpairBean,
+    ToggleDictation,
+}
+
+impl LinuxTrayAction {
+    pub const fn from_tag(tag: u32) -> Option<Self> {
+        match tag {
+            VF_LINUX_TRAY_ACTION_PAIR_BEAN => Some(Self::PairBean),
+            VF_LINUX_TRAY_ACTION_TOGGLE_BEAN_HOT_MIC => Some(Self::ToggleBeanHotMic),
+            VF_LINUX_TRAY_ACTION_UNPAIR_BEAN => Some(Self::UnpairBean),
+            VF_LINUX_TRAY_ACTION_TOGGLE_DICTATION => Some(Self::ToggleDictation),
+            _ => None,
+        }
+    }
+}
 
 /// Display server backend selected for the Linux non-activating floating HUD.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +109,13 @@ extern "C" {
     fn vf_linux_desktop_init(out_backend_tag: *mut u32) -> i32;
     fn vf_linux_desktop_apply_hud(snapshot: *const VfHudSnapshot) -> i32;
     fn vf_linux_desktop_pump_events();
+    fn vf_linux_desktop_set_bean_tray_state(
+        bean_phase_tag: u32,
+        hot_mic_standby: bool,
+        bean_battery_pct: i32,
+        bean_status_utf8: *const c_char,
+    );
+    fn vf_linux_desktop_poll_tray_action() -> u32;
     fn vf_linux_desktop_shutdown();
     fn vf_linux_x11_send_paste_shortcut(terminal_shift: bool) -> i32;
     fn vf_linux_hud_self_test(out_report: *mut VfLinuxHudSelfTestReport) -> i32;
@@ -167,13 +204,36 @@ pub fn classify_hud_backend(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (
-            wayland_display,
-            x11_display,
-            xdg_current_desktop,
-            layer_shell_supported,
-        );
-        LinuxHudBackend::HeadlessNone
+        let has_wayland = wayland_display.is_some_and(|s| !s.is_empty());
+        let has_x11 = x11_display.is_some_and(|s| !s.is_empty());
+        let _is_gnome = xdg_current_desktop
+            .is_some_and(|s| s.to_ascii_lowercase().contains("gnome"));
+        if has_wayland {
+            if layer_shell_supported {
+                LinuxHudBackend::WaylandLayerShell
+            } else {
+                LinuxHudBackend::SuppressedMutterWayland
+            }
+        } else if has_x11 {
+            LinuxHudBackend::X11OverrideRedirect
+        } else {
+            LinuxHudBackend::HeadlessNone
+        }
+    }
+}
+
+const fn bean_phase_to_ffi_tag(phase: BeanPhaseTag) -> u32 {
+    match phase {
+        BeanPhaseTag::Unpaired => 0,
+        BeanPhaseTag::Scanning => 1,
+        BeanPhaseTag::Connecting => 2,
+        BeanPhaseTag::Handshaking => 3,
+        BeanPhaseTag::AwaitingCaseButton => 4,
+        BeanPhaseTag::AuthLocked => 5,
+        BeanPhaseTag::ReadyIdle => 6,
+        BeanPhaseTag::StartingStream => 7,
+        BeanPhaseTag::StreamingLive => 8,
+        BeanPhaseTag::DrainingTail => 9,
     }
 }
 
@@ -232,6 +292,41 @@ impl DesktopHudHandle {
         #[cfg(target_os = "linux")]
         unsafe {
             vf_linux_desktop_pump_events();
+        }
+    }
+
+    pub fn set_bean_tray_state(
+        &self,
+        phase: BeanPhaseTag,
+        hot_mic_standby: bool,
+        bean_battery_pct: Option<u8>,
+        status_text: &str,
+    ) {
+        let phase_tag = bean_phase_to_ffi_tag(phase);
+        #[cfg(target_os = "linux")]
+        {
+            let status_c = std::ffi::CString::new(status_text).ok();
+            let status_ptr = status_c.as_ref().map_or(core::ptr::null(), |c| c.as_ptr());
+            let pct = bean_battery_pct.map_or(-1_i32, i32::from);
+            unsafe {
+                vf_linux_desktop_set_bean_tray_state(phase_tag, hot_mic_standby, pct, status_ptr);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (phase_tag, hot_mic_standby, bean_battery_pct, status_text);
+        }
+    }
+
+    pub fn poll_tray_action(&self) -> Option<LinuxTrayAction> {
+        #[cfg(target_os = "linux")]
+        {
+            let tag = unsafe { vf_linux_desktop_poll_tray_action() };
+            LinuxTrayAction::from_tag(tag)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
         }
     }
 }

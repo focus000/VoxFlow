@@ -3,6 +3,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use voxflow_bean::{BeanDriveOutcome, BeanPairingStore};
 use voxflow_core::{
     AppContextProfile, HardwareCapabilities, HudViewModel, RuntimeProfile, SurroundingContext,
     VoxError, VoxResult,
@@ -11,8 +12,10 @@ use voxflow_ctx::{
     classify_context, detect_secure_field, infer_chinese_script, sanitize_surrounding_context,
     WindowSignals, FCITX5_CAPABILITY_PASSWORD, IBUS_PURPOSE_PASSWORD, IBUS_PURPOSE_PIN,
 };
+use voxflow_types::BeanPhaseTag;
 
 pub const ENV_SOCKET_PATH: &str = "VOXFLOW_SOCKET";
+pub const ENV_DATA_DIR: &str = "VOXFLOW_DATA_DIR";
 pub const BINARY_FRAME_MAGIC: [u8; 2] = [b'V', b'F'];
 pub const MAX_IPC_FRAME_BYTES: usize = 512 * 1024;
 
@@ -21,8 +24,8 @@ const FCITX5_CAPABILITY_TERMINAL: u64 = 1_u64 << 32;
 const IBUS_PURPOSE_EMAIL: u32 = 6;
 const IBUS_PURPOSE_TERMINAL: u32 = 10;
 
-/// Resolves the canonical Unix domain socket path:
-/// `override_path` -> `VOXFLOW_SOCKET` -> `$XDG_RUNTIME_DIR/voxflow.sock` -> `/tmp/voxflow-$UID.sock`.
+/// Resolves the canonical Unix domain socket path from `override_path`, `VOXFLOW_SOCKET`,
+/// `$XDG_RUNTIME_DIR/voxflow.sock`, or `/tmp/voxflow-$UID.sock`.
 pub fn resolve_socket_path(override_path: Option<&Path>) -> PathBuf {
     if let Some(p) = override_path {
         if !p.as_os_str().is_empty() {
@@ -44,6 +47,28 @@ pub fn resolve_socket_path(override_path: Option<&Path>) -> PathBuf {
     PathBuf::from(format!("/tmp/voxflow-{uid}.sock"))
 }
 
+/// Resolves VoxFlow's per-user data directory under `$VOXFLOW_DATA_DIR`, `$XDG_DATA_HOME/voxflow`,
+/// or `~/.local/share/voxflow`.
+pub fn resolve_voxflow_data_dir() -> PathBuf {
+    if let Some(override_dir) = env::var_os(ENV_DATA_DIR) {
+        if !override_dir.is_empty() {
+            return PathBuf::from(override_dir);
+        }
+    }
+    if let Some(xdg_data) = env::var_os("XDG_DATA_HOME") {
+        if !xdg_data.is_empty() {
+            return PathBuf::from(xdg_data).join("voxflow");
+        }
+    }
+    if let Some(home) = env::var_os("HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home).join(".local/share/voxflow");
+        }
+    }
+    let uid = current_euid();
+    PathBuf::from(format!("/tmp/voxflow-{uid}-data"))
+}
+
 /// Resolves the persistent user dictionary path under `$XDG_DATA_HOME/voxflow/lexicon.json`.
 pub fn resolve_lexicon_path() -> PathBuf {
     if let Some(override_p) = env::var_os("VOXFLOW_LEXICON_PATH") {
@@ -51,18 +76,19 @@ pub fn resolve_lexicon_path() -> PathBuf {
             return PathBuf::from(override_p);
         }
     }
-    if let Some(xdg_data) = env::var_os("XDG_DATA_HOME") {
-        if !xdg_data.is_empty() {
-            return PathBuf::from(xdg_data).join("voxflow/lexicon.json");
-        }
-    }
-    if let Some(home) = env::var_os("HOME") {
-        if !home.is_empty() {
-            return PathBuf::from(home).join(".local/share/voxflow/lexicon.json");
-        }
+    if env::var_os(ENV_DATA_DIR).is_some_and(|v| !v.is_empty())
+        || env::var_os("XDG_DATA_HOME").is_some_and(|v| !v.is_empty())
+        || env::var_os("HOME").is_some_and(|v| !v.is_empty())
+    {
+        return resolve_voxflow_data_dir().join("lexicon.json");
     }
     let uid = current_euid();
     PathBuf::from(format!("/tmp/voxflow-{uid}-lexicon.json"))
+}
+
+/// Resolves the persistent Anker Soundcore Work (`D3200`) [`BeanPairingStore`] in VoxFlow's data directory.
+pub fn resolve_bean_pairing_store() -> BeanPairingStore {
+    BeanPairingStore::in_dir(resolve_voxflow_data_dir())
 }
 
 fn current_euid() -> u32 {
@@ -292,9 +318,95 @@ pub enum IpcRequest {
         #[serde(default)]
         client_id: Option<String>,
     },
+    BeanPair {
+        #[serde(default)]
+        timestamp_ms: Option<u64>,
+    },
+    BeanUnpair {
+        #[serde(default)]
+        timestamp_ms: Option<u64>,
+    },
+    BeanSetHotMic {
+        enabled: bool,
+        #[serde(default)]
+        timestamp_ms: Option<u64>,
+    },
+    BeanStatus,
     Status,
     Ping,
     Shutdown,
+}
+
+/// Structured Anker Soundcore Work (`D3200`) pairing, telemetry, and capture state exposed over IPC and CLI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BeanStatusSummary {
+    pub phase: BeanPhaseTag,
+    pub paired_mac: Option<String>,
+    pub firmware: String,
+    pub bean_battery_pct: Option<u8>,
+    pub case_battery_pct: Option<u8>,
+    #[serde(default)]
+    pub bean_charging: bool,
+    #[serde(default)]
+    pub case_charging: bool,
+    pub hot_mic_standby: bool,
+    #[serde(default)]
+    pub bean_capturing_audio: bool,
+    pub status_text: String,
+}
+
+impl Default for BeanStatusSummary {
+    fn default() -> Self {
+        Self {
+            phase: BeanPhaseTag::Unpaired,
+            paired_mac: None,
+            firmware: String::new(),
+            bean_battery_pct: None,
+            case_battery_pct: None,
+            bean_charging: false,
+            case_charging: false,
+            hot_mic_standby: false,
+            bean_capturing_audio: false,
+            status_text: "Not paired".to_owned(),
+        }
+    }
+}
+
+impl BeanStatusSummary {
+    /// Projects a live [`BeanDriveOutcome`] into an IPC/CLI status summary.
+    pub fn from_drive_outcome(outcome: &BeanDriveOutcome) -> Self {
+        Self {
+            phase: outcome.phase,
+            paired_mac: outcome.paired_mac.map(|m| m.to_string()),
+            firmware: outcome.firmware_version.clone(),
+            bean_battery_pct: outcome.bean_battery_pct,
+            case_battery_pct: outcome.case_battery_pct,
+            bean_charging: outcome.bean_charging,
+            case_charging: outcome.case_charging,
+            hot_mic_standby: outcome.hot_mic_standby,
+            bean_capturing_audio: outcome.bean_capturing_audio,
+            status_text: outcome.status_text.clone(),
+        }
+    }
+
+    /// Reads offline pairing state directly from `store` when no daemon is listening.
+    pub fn from_offline_store(store: &BeanPairingStore) -> VoxResult<Self> {
+        let Some(record) = store.load()? else {
+            return Ok(Self::default());
+        };
+        Ok(Self {
+            phase: BeanPhaseTag::Scanning,
+            paired_mac: Some(record.mac.to_string()),
+            firmware: record.firmware_version,
+            bean_battery_pct: None,
+            case_battery_pct: None,
+            bean_charging: false,
+            case_charging: false,
+            hot_mic_standby: record.hot_mic_standby,
+            bean_capturing_audio: false,
+            status_text: "Paired offline, start daemon to connect".to_owned(),
+        })
+    }
 }
 
 /// Real-time IME and HUD events pushed from `voxflow-linux-daemon` back to connected engines.
@@ -340,6 +452,11 @@ pub enum IpcEvent {
         lexicon_entries: usize,
         audio_backend: String,
         hud_backend: String,
+        #[serde(default)]
+        bean: BeanStatusSummary,
+    },
+    BeanStatusReport {
+        bean: BeanStatusSummary,
     },
     Pong,
     Ack {

@@ -17,6 +17,7 @@ use voxflow_audio::{
     read_wav_16khz_mono, AudioCaptureEngine, CaptureBackendKind, VoxtConditioningChain,
     WaveformBarAnalyzer,
 };
+use voxflow_bean::{BeanController, BeanDriveOutcome, BeanPairingStore};
 use voxflow_core::{
     AppContextProfile, CommitObservation, HardwareCapabilities, HudViewModel, InjectionOutcome,
     Millis, OrchestratorObserver, RuntimeProfile, SampleRateHz, SurroundingContext, TextInjector,
@@ -24,16 +25,18 @@ use voxflow_core::{
 };
 use voxflow_dict::UserLexicon;
 use voxflow_hw::auto_profile;
+use voxflow_types::BeanPhaseTag;
 
+use crate::bluez_bean::BluezBeanAdapter;
 use crate::fallback::{
     copy_to_system_clipboard, ensure_wayland_compositor_env, inject_fallback_text,
     probe_active_desktop_context,
 };
 use crate::ipc::{
-    read_ipc_frame, resolve_lexicon_path, resolve_socket_path, write_ipc_event, IpcContextPayload,
-    IpcEvent, IpcRequest, WireFraming,
+    read_ipc_frame, resolve_bean_pairing_store, resolve_lexicon_path, resolve_socket_path,
+    write_ipc_event, BeanStatusSummary, IpcContextPayload, IpcEvent, IpcRequest, WireFraming,
 };
-use crate::platform_bridge::{DesktopHudHandle, LinuxHudBackend};
+use crate::platform_bridge::{DesktopHudHandle, LinuxHudBackend, LinuxTrayAction};
 
 static SHUTDOWN_SIGNALED: AtomicBool = AtomicBool::new(false);
 static NEXT_CLIPBOARD_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -80,6 +83,27 @@ impl CliSessionAction {
     }
 }
 
+/// CLI control actions targeting Anker Soundcore Work (`D3200`) BLE pairing and status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CliBeanAction {
+    Pair,
+    Unpair,
+    SetHotMic { enabled: bool },
+    Status,
+}
+
+impl CliBeanAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pair => "pair_bean",
+            Self::Unpair => "unpair_bean",
+            Self::SetHotMic { .. } => "bean_hot_mic",
+            Self::Status => "bean_status",
+        }
+    }
+}
+
 /// Structured response returned by `start`, `stop`, `toggle`, and `cancel` CLI invocations.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CliActionReport {
@@ -100,6 +124,8 @@ pub struct DaemonStatusSummary {
     pub lexicon_entries: usize,
     pub capabilities: HardwareCapabilities,
     pub profile: RuntimeProfile,
+    #[serde(default)]
+    pub bean: BeanStatusSummary,
 }
 
 /// Structured output returned by `--transcribe-wav`.
@@ -118,11 +144,123 @@ pub struct WavTranscriptionReport {
     pub compute_backend: String,
 }
 
-/// Collects zero-config host hardware capabilities, runtime tier profile, and lexicon status.
+fn send_bean_ipc_request_on_stream(
+    stream: &mut UnixStream,
+    socket_path: &Path,
+    request: &IpcRequest,
+) -> VoxResult<BeanStatusSummary> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let mut payload = serde_json::to_vec(request).map_err(|e| VoxError::InvalidValue {
+        field: "bean_ipc_request",
+        reason: e.to_string(),
+    })?;
+    payload.push(b'\n');
+    stream
+        .write_all(&payload)
+        .and_then(|()| stream.flush())
+        .map_err(|e| VoxError::ContextUnavailable {
+            detail: format!(
+                "failed writing Bean IPC command to '{}': {e}",
+                socket_path.display()
+            ),
+        })?;
+
+    let mut reader = BufReader::new(stream);
+    for _ in 0..32 {
+        let mut line = String::new();
+        use std::io::BufRead;
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Err(e) => {
+                return Err(VoxError::ContextUnavailable {
+                    detail: format!(
+                        "failed reading Bean IPC reply from '{}': {e}",
+                        socket_path.display()
+                    ),
+                });
+            }
+            Ok(_) => {
+                if let Ok(ev) = serde_json::from_str::<IpcEvent>(line.trim()) {
+                    match ev {
+                        IpcEvent::BeanStatusReport { bean } => return Ok(bean),
+                        IpcEvent::StatusReport { bean, .. } => return Ok(bean),
+                        IpcEvent::Error { message } => {
+                            return Err(VoxError::Inference {
+                                stage: "bean_ipc_command",
+                                detail: message,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    Err(VoxError::ContextUnavailable {
+        detail: format!(
+            "daemon on '{}' closed connection without BeanStatusReport",
+            socket_path.display()
+        ),
+    })
+}
+
+fn autostart_background_daemon(
+    socket_path: &Path,
+    socket_override: Option<&Path>,
+) -> VoxResult<UnixStream> {
+    let exe = env::current_exe().map_err(|e| VoxError::ContextUnavailable {
+        detail: format!("failed resolving current executable for autostart: {e}"),
+    })?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("--daemon");
+    if let Some(sock) = socket_override {
+        cmd.arg("--socket").arg(sock);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| VoxError::ContextUnavailable {
+            detail: format!("failed spawning background voxflow-linux-daemon: {e}"),
+        })?;
+    for _ in 0..80 {
+        thread::sleep(Duration::from_millis(35));
+        if let Ok(s) = UnixStream::connect(socket_path) {
+            return Ok(s);
+        }
+    }
+    Err(VoxError::ContextUnavailable {
+        detail: format!(
+            "timed out waiting for background daemon socket '{}'",
+            socket_path.display()
+        ),
+    })
+}
+
+/// Collects zero-config host hardware capabilities, runtime tier profile, lexicon status, and Bean status.
 pub fn query_local_status(socket_override: Option<&Path>) -> VoxResult<DaemonStatusSummary> {
     let (capabilities, profile) = auto_profile()?;
     let socket_path = resolve_socket_path(socket_override);
-    let daemon_running = UnixStream::connect(&socket_path).is_ok();
+    let bean_store = resolve_bean_pairing_store();
+    let (daemon_running, bean) = match UnixStream::connect(&socket_path) {
+        Ok(mut stream) => {
+            let live_bean = send_bean_ipc_request_on_stream(
+                &mut stream,
+                &socket_path,
+                &IpcRequest::BeanStatus,
+            )
+            .or_else(|_| BeanStatusSummary::from_offline_store(&bean_store))
+            .unwrap_or_default();
+            (true, live_bean)
+        }
+        Err(_) => (
+            false,
+            BeanStatusSummary::from_offline_store(&bean_store).unwrap_or_default(),
+        ),
+    };
     let lexicon_path = resolve_lexicon_path();
     let lexicon_entries = UserLexicon::load_from_path(&lexicon_path)
         .map(|l| l.entries().len())
@@ -136,7 +274,138 @@ pub fn query_local_status(socket_override: Option<&Path>) -> VoxResult<DaemonSta
         lexicon_entries,
         capabilities,
         profile,
+        bean,
     })
+}
+
+/// Routes `--pair-bean`, `--unpair-bean`, `--bean-hot-mic`, and `--bean-status` over Unix domain
+/// socket IPC to the resident daemon, reading [`BeanPairingStore`] directly when offline.
+pub fn send_cli_bean_action(
+    action: CliBeanAction,
+    socket_override: Option<&Path>,
+) -> VoxResult<BeanStatusSummary> {
+    let store = resolve_bean_pairing_store();
+    send_cli_bean_action_with_store(action, socket_override, &store, true)
+}
+
+/// Dispatches a [`CliBeanAction`] against `socket_override` and `store`.
+pub fn send_cli_bean_action_with_store(
+    action: CliBeanAction,
+    socket_override: Option<&Path>,
+    store: &BeanPairingStore,
+    allow_autostart: bool,
+) -> VoxResult<BeanStatusSummary> {
+    let socket_path = resolve_socket_path(socket_override);
+    let stream_opt = match UnixStream::connect(&socket_path) {
+        Ok(s) => Some(s),
+        Err(_) => match action {
+            CliBeanAction::Pair if allow_autostart => {
+                Some(autostart_background_daemon(&socket_path, socket_override)?)
+            }
+            CliBeanAction::Pair => {
+                return Err(VoxError::ContextUnavailable {
+                    detail: format!(
+                        "no voxflow-linux-daemon listening on '{}'",
+                        socket_path.display()
+                    ),
+                });
+            }
+            CliBeanAction::Status => return BeanStatusSummary::from_offline_store(store),
+            CliBeanAction::Unpair => {
+                store.clear()?;
+                return BeanStatusSummary::from_offline_store(store);
+            }
+            CliBeanAction::SetHotMic { enabled } => {
+                if let Some(mut record) = store.load()? {
+                    record.hot_mic_standby = enabled;
+                    store.save(&record)?;
+                }
+                return BeanStatusSummary::from_offline_store(store);
+            }
+        },
+    };
+
+    let mut stream = stream_opt.expect("connected or returned offline");
+    let request = match action {
+        CliBeanAction::Pair => IpcRequest::BeanPair { timestamp_ms: None },
+        CliBeanAction::Unpair => IpcRequest::BeanUnpair { timestamp_ms: None },
+        CliBeanAction::SetHotMic { enabled } => IpcRequest::BeanSetHotMic {
+            enabled,
+            timestamp_ms: None,
+        },
+        CliBeanAction::Status => IpcRequest::BeanStatus,
+    };
+
+    send_bean_ipc_request_on_stream(&mut stream, &socket_path, &request)
+}
+
+/// Synchronizes [`BeanController`] and [`VoxOrchestrator`] on each daemon tick, returning the
+/// drive outcome and whether Bean audio capture suppresses opening local `cpal` [`AudioCaptureEngine`].
+pub fn step_bean_and_orchestrator<F>(
+    bean_controller: &mut BeanController,
+    orchestrator: &mut VoxOrchestrator,
+    external_wav_fed_in_session: bool,
+    local_cpal_already_open: bool,
+    now: Millis,
+    resolve_button_context: F,
+) -> (BeanDriveOutcome, bool)
+where
+    F: FnOnce() -> (AppContextProfile, SurroundingContext),
+{
+    let host_wants_bean_capture =
+        orchestrator.is_mic_active() && !external_wav_fed_in_session && !local_cpal_already_open;
+    let mut outcome =
+        bean_controller.drive_orchestrator(orchestrator, host_wants_bean_capture, now);
+
+    if outcome.button_start_requested
+        && matches!(
+            orchestrator.state(),
+            VoxSessionState::Idle
+                | VoxSessionState::CommittedWatch { .. }
+                | VoxSessionState::Notice { .. }
+        )
+    {
+        let (ctx_profile, surrounding) = resolve_button_context();
+        if orchestrator
+            .trigger_down(now, ctx_profile, surrounding)
+            .and_then(|_| orchestrator.trigger_up(now))
+            .is_ok()
+        {
+            let latched = bean_controller.drive_orchestrator(orchestrator, true, now);
+            outcome.phase = latched.phase;
+            outcome.bean_capturing_audio = latched.bean_capturing_audio;
+            outcome.status_text = latched.status_text;
+            outcome.button_commit_requested |= latched.button_commit_requested;
+            outcome.stream_lost |= latched.stream_lost;
+        }
+    }
+
+    if outcome.button_commit_requested {
+        if let VoxSessionState::Capturing {
+            mode, started_at, ..
+        } = orchestrator.state()
+        {
+            match mode {
+                TriggerMode::PushToTalk => {
+                    let seal_at =
+                        Millis::new(now.as_u64().max(started_at.as_u64().saturating_add(250)));
+                    let _ = orchestrator.trigger_up(seal_at);
+                }
+                TriggerMode::ToggleToTalk | TriggerMode::HandsFreeLocked => {
+                    let _ = orchestrator.enter_pressed(now);
+                }
+            }
+        }
+    }
+
+    if outcome.stream_lost && orchestrator.is_mic_active() {
+        let _ = orchestrator.mic_disconnected(now);
+    }
+
+    let bean_suppresses_local_mic = !external_wav_fed_in_session
+        && !local_cpal_already_open
+        && (bean_controller.is_ready_for_capture() || outcome.bean_capturing_audio);
+    (outcome, bean_suppresses_local_mic)
 }
 
 /// Sends a `start`, `stop`, `toggle`, or `cancel` control command to the resident Linux daemon,
@@ -153,39 +422,9 @@ pub fn send_cli_session_action(
         Err(_) => match action {
             CliSessionAction::Stop | CliSessionAction::Cancel => None,
             CliSessionAction::Start | CliSessionAction::Toggle => {
-                let exe = env::current_exe().map_err(|e| VoxError::ContextUnavailable {
-                    detail: format!("failed resolving current executable for autostart: {e}"),
-                })?;
-                let mut cmd = Command::new(exe);
-                cmd.arg("--daemon");
-                if let Some(sock) = socket_override {
-                    cmd.arg("--socket").arg(sock);
-                }
-                cmd.stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .map_err(|e| VoxError::ContextUnavailable {
-                        detail: format!("failed spawning background voxflow-linux-daemon: {e}"),
-                    })?;
+                let connected = autostart_background_daemon(&socket_path, socket_override)?;
                 daemon_autostarted = true;
-                let mut connected = None;
-                for _ in 0..80 {
-                    thread::sleep(Duration::from_millis(35));
-                    if let Ok(s) = UnixStream::connect(&socket_path) {
-                        connected = Some(s);
-                        break;
-                    }
-                }
-                if connected.is_none() {
-                    return Err(VoxError::ContextUnavailable {
-                        detail: format!(
-                            "timed out waiting for background daemon socket '{}'",
-                            socket_path.display()
-                        ),
-                    });
-                }
-                connected
+                Some(connected)
             }
         },
     };
@@ -847,6 +1086,18 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
     });
 
     let epoch = Instant::now();
+    let bean_store = resolve_bean_pairing_store();
+    let mut bean_controller = match BeanController::try_new(bean_store.clone()) {
+        Ok(ctrl) => ctrl,
+        Err(_) => {
+            let _ = bean_store.clear();
+            BeanController::try_new(bean_store)?
+        }
+    };
+    let mut bluez_adapter = BluezBeanAdapter::new();
+    bluez_adapter.flush_controller_cmds(&mut bean_controller);
+    let mut last_tray_sync: Option<(BeanPhaseTag, bool, Option<u8>, String)> = None;
+
     let mut live_audio: Option<AudioCaptureEngine> = None;
     let mut last_audio_backend = "closed_idle".to_owned();
     let mut pcm_drain_buf = vec![0.0_f32; 2_048];
@@ -1170,7 +1421,74 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                                 }
                             }
                         }
+                        IpcRequest::BeanPair { timestamp_ms } => {
+                            let at = Millis::new(timestamp_ms.unwrap_or(now_ms));
+                            bean_controller.pair_one_click(at);
+                            bluez_adapter.flush_controller_cmds(&mut bean_controller);
+                            let snap = bean_controller.status_snapshot();
+                            send_direct_reply(
+                                &writer,
+                                &IpcEvent::BeanStatusReport {
+                                    bean: BeanStatusSummary::from_drive_outcome(&snap),
+                                },
+                            );
+                        }
+                        IpcRequest::BeanUnpair { timestamp_ms } => {
+                            let at = Millis::new(timestamp_ms.unwrap_or(now_ms));
+                            match bean_controller.unpair(at) {
+                                Ok(()) => {
+                                    bluez_adapter.flush_controller_cmds(&mut bean_controller);
+                                    let snap = bean_controller.status_snapshot();
+                                    send_direct_reply(
+                                        &writer,
+                                        &IpcEvent::BeanStatusReport {
+                                            bean: BeanStatusSummary::from_drive_outcome(&snap),
+                                        },
+                                    );
+                                }
+                                Err(err) => send_direct_reply(
+                                    &writer,
+                                    &IpcEvent::Error {
+                                        message: err.to_string(),
+                                    },
+                                ),
+                            }
+                        }
+                        IpcRequest::BeanSetHotMic {
+                            enabled,
+                            timestamp_ms,
+                        } => {
+                            let at = Millis::new(timestamp_ms.unwrap_or(now_ms));
+                            match bean_controller.set_hot_mic_standby(enabled, at) {
+                                Ok(()) => {
+                                    bluez_adapter.flush_controller_cmds(&mut bean_controller);
+                                    let snap = bean_controller.status_snapshot();
+                                    send_direct_reply(
+                                        &writer,
+                                        &IpcEvent::BeanStatusReport {
+                                            bean: BeanStatusSummary::from_drive_outcome(&snap),
+                                        },
+                                    );
+                                }
+                                Err(err) => send_direct_reply(
+                                    &writer,
+                                    &IpcEvent::Error {
+                                        message: err.to_string(),
+                                    },
+                                ),
+                            }
+                        }
+                        IpcRequest::BeanStatus => {
+                            let snap = bean_controller.status_snapshot();
+                            send_direct_reply(
+                                &writer,
+                                &IpcEvent::BeanStatusReport {
+                                    bean: BeanStatusSummary::from_drive_outcome(&snap),
+                                },
+                            );
+                        }
                         IpcRequest::Status => {
+                            let snap = bean_controller.status_snapshot();
                             send_direct_reply(
                                 &writer,
                                 &IpcEvent::StatusReport {
@@ -1180,6 +1498,7 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                                     lexicon_entries: lexicon.entries().len(),
                                     audio_backend: last_audio_backend.clone(),
                                     hud_backend: hud_backend.as_str().to_owned(),
+                                    bean: BeanStatusSummary::from_drive_outcome(&snap),
                                 },
                             );
                         }
@@ -1202,55 +1521,174 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
 
         let now = Millis::new(epoch.elapsed().as_millis() as u64);
 
-        if orchestrator.is_mic_active() {
-            if live_audio.is_none() && !external_wav_fed_in_session {
-                ensure_pipewire_microphone_source();
-                if let Ok(engine) = AudioCaptureEngine::open_default_or_mock(Millis::new(600)) {
-                    last_audio_backend = match engine.backend_kind() {
-                        CaptureBackendKind::HardwareCpal { device_name } => {
-                            format!("cpal:{device_name}")
+        if let Some(ref hud) = hud_handle {
+            hud.pump_events();
+            while let Some(tray_action) = hud.poll_tray_action() {
+                match tray_action {
+                    LinuxTrayAction::PairBean => {
+                        bean_controller.pair_one_click(now);
+                        bluez_adapter.flush_controller_cmds(&mut bean_controller);
+                    }
+                    LinuxTrayAction::ToggleBeanHotMic => {
+                        let next_hot = !bean_controller.status_snapshot().hot_mic_standby;
+                        let _ = bean_controller.set_hot_mic_standby(next_hot, now);
+                        bluez_adapter.flush_controller_cmds(&mut bean_controller);
+                    }
+                    LinuxTrayAction::UnpairBean => {
+                        let _ = bean_controller.unpair(now);
+                        bluez_adapter.flush_controller_cmds(&mut bean_controller);
+                    }
+                    LinuxTrayAction::ToggleDictation => match orchestrator.state() {
+                        VoxSessionState::Idle
+                        | VoxSessionState::CommittedWatch { .. }
+                        | VoxSessionState::Notice { .. } => {
+                            let (ctx_profile, surrounding) =
+                                probe_active_desktop_context().into_domain_context();
+                            {
+                                let mut guard = router.lock().expect("router mutex poisoned");
+                                guard.active_profile = ctx_profile.clone();
+                                guard.active_is_secure = surrounding.is_secure_field;
+                            }
+                            external_wav_fed_in_session = false;
+                            let _ = orchestrator
+                                .trigger_down(now, ctx_profile, surrounding)
+                                .and_then(|_| orchestrator.trigger_up(now))
+                                .and_then(|_| orchestrator.trigger_double_tap(now));
+                            if let Some(sid) = orchestrator.state().active_session_id() {
+                                let mut guard = router.lock().expect("router mutex poisoned");
+                                guard.active_session_id = sid.as_u64();
+                            }
                         }
-                        CaptureBackendKind::HeadlessMock { reason } => {
-                            format!("headless_mock:{reason}")
+                        VoxSessionState::Capturing {
+                            mode, started_at, ..
+                        } => match mode {
+                            TriggerMode::PushToTalk => {
+                                let seal_at = Millis::new(
+                                    now.as_u64().max(started_at.as_u64().saturating_add(250)),
+                                );
+                                let _ = orchestrator.trigger_up(seal_at);
+                            }
+                            TriggerMode::ToggleToTalk | TriggerMode::HandsFreeLocked => {
+                                let _ = orchestrator.enter_pressed(now);
+                            }
+                        },
+                        VoxSessionState::Polishing { .. } | VoxSessionState::Injecting { .. } => {
+                            let _ = orchestrator.cancel(now);
                         }
-                    };
-                    let _ = engine.front_end().arm_capture();
-                    live_audio = Some(engine);
+                    },
                 }
             }
+        }
 
-            if let Some(ref engine) = live_audio {
-                let fe = engine.front_end();
-                if fe.is_device_lost() {
-                    let _ = orchestrator.mic_disconnected(now);
+        bluez_adapter.pump(&mut bean_controller, now);
+        let (bean_outcome, bean_suppresses_local_mic) = step_bean_and_orchestrator(
+            &mut bean_controller,
+            &mut orchestrator,
+            external_wav_fed_in_session,
+            live_audio.is_some(),
+            now,
+            || {
+                let (ctx_profile, surrounding) =
+                    probe_active_desktop_context().into_domain_context();
+                if let Ok(mut guard) = router.lock() {
+                    guard.active_profile = ctx_profile.clone();
+                    guard.active_is_secure = surrounding.is_secure_field;
+                }
+                (ctx_profile, surrounding)
+            },
+        );
+        if bean_outcome.button_start_requested {
+            external_wav_fed_in_session = false;
+            if let Some(sid) = orchestrator.state().active_session_id() {
+                if let Ok(mut guard) = router.lock() {
+                    guard.active_session_id = sid.as_u64();
+                }
+            }
+        }
+        bluez_adapter.flush_controller_cmds(&mut bean_controller);
+
+        if orchestrator.is_mic_active() {
+            if bean_suppresses_local_mic {
+                if live_audio.is_some() {
                     live_audio = None;
-                    last_audio_backend = "closed_device_lost".to_owned();
-                } else {
-                    loop {
-                        let popped = fe.ring.pop_samples(&mut pcm_drain_buf);
-                        if popped == 0 {
-                            break;
+                }
+                last_audio_backend = "bean_ble:d3200".to_owned();
+            } else {
+                if live_audio.is_none() && !external_wav_fed_in_session {
+                    ensure_pipewire_microphone_source();
+                    if let Ok(engine) = AudioCaptureEngine::open_default_or_mock(Millis::new(600)) {
+                        last_audio_backend = match engine.backend_kind() {
+                            CaptureBackendKind::HardwareCpal { device_name } => {
+                                format!("cpal:{device_name}")
+                            }
+                            CaptureBackendKind::HeadlessMock { reason } => {
+                                format!("headless_mock:{reason}")
+                            }
+                        };
+                        let _ = engine.front_end().arm_capture();
+                        live_audio = Some(engine);
+                    }
+                }
+
+                if let Some(ref engine) = live_audio {
+                    let fe = engine.front_end();
+                    if fe.is_device_lost() {
+                        let _ = orchestrator.mic_disconnected(now);
+                        live_audio = None;
+                        last_audio_backend = "closed_device_lost".to_owned();
+                    } else {
+                        loop {
+                            let popped = fe.ring.pop_samples(&mut pcm_drain_buf);
+                            if popped == 0 {
+                                break;
+                            }
+                            let bars = fe.step_waveform_bars(0.016);
+                            orchestrator.set_custom_meter_bars(Some(bars));
+                            let _ = orchestrator.push_audio(
+                                &pcm_drain_buf[..popped],
+                                SampleRateHz::PCM_16KHZ,
+                                now,
+                            );
                         }
-                        let bars = fe.step_waveform_bars(0.016);
-                        orchestrator.set_custom_meter_bars(Some(bars));
-                        let _ = orchestrator.push_audio(
-                            &pcm_drain_buf[..popped],
-                            SampleRateHz::PCM_16KHZ,
-                            now,
-                        );
                     }
                 }
             }
-        } else if live_audio.is_some() {
-            live_audio = None;
+        } else {
+            if live_audio.is_some() {
+                live_audio = None;
+            }
             external_wav_fed_in_session = false;
-            last_audio_backend = "closed_idle".to_owned();
+            last_audio_backend = if bean_controller.is_ready_for_capture() {
+                if bean_outcome.hot_mic_standby {
+                    "bean_ble:hot_mic_standby".to_owned()
+                } else {
+                    "bean_ble:ready_idle".to_owned()
+                }
+            } else {
+                "closed_idle".to_owned()
+            };
         }
 
         let _ = orchestrator.tick_timer(now);
         persist_observations_to_lexicon(&mut orchestrator, &mut lexicon, &lexicon_path);
 
         if let Some(ref hud) = hud_handle {
+            let tray_key = (
+                bean_outcome.phase,
+                bean_outcome.hot_mic_standby,
+                bean_outcome.bean_battery_pct,
+                bean_outcome.status_text.clone(),
+            );
+            if last_tray_sync.as_ref() != Some(&tray_key) {
+                hud.set_bean_tray_state(
+                    bean_outcome.phase,
+                    bean_outcome.hot_mic_standby,
+                    bean_outcome.bean_battery_pct,
+                    &bean_outcome.status_text,
+                );
+                last_tray_sync = Some(tray_key);
+            }
+
             let pending_snap = {
                 let mut guard = router.lock().expect("router mutex poisoned");
                 if guard.hud_dirty {

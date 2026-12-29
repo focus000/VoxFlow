@@ -17,6 +17,14 @@ enum VfLinuxHudBackendTag {
     VF_LINUX_HUD_X11_OVERRIDE_REDIRECT = 3
 };
 
+enum VfLinuxTrayActionTag {
+    VF_LINUX_TRAY_ACTION_NONE = 0,
+    VF_LINUX_TRAY_ACTION_PAIR_BEAN = 1,
+    VF_LINUX_TRAY_ACTION_TOGGLE_BEAN_HOT_MIC = 2,
+    VF_LINUX_TRAY_ACTION_UNPAIR_BEAN = 3,
+    VF_LINUX_TRAY_ACTION_TOGGLE_DICTATION = 4
+};
+
 typedef struct VfLinuxHudSelfTestReport {
     uint32_t backend_tag;
     bool override_redirect;
@@ -49,6 +57,17 @@ int32_t vf_linux_desktop_apply_hud(const VfHudSnapshot *snapshot);
 
 /** Pumps pending non-blocking GLib/GTK/D-Bus main-context events. */
 void vf_linux_desktop_pump_events(void);
+
+/** Updates cached Anker Recording Bean status reflected in the StatusNotifierItem tray menu. */
+void vf_linux_desktop_set_bean_tray_state(
+    uint32_t bean_phase_tag,
+    bool hot_mic_standby,
+    int32_t bean_battery_pct,
+    const char *bean_status_utf8
+);
+
+/** Pops the next queued `VfLinuxTrayActionTag` (`VF_LINUX_TRAY_ACTION_NONE` when empty). */
+uint32_t vf_linux_desktop_poll_tray_action(void);
 
 /** Releases GTK HUD window, X11 handles, and StatusNotifierItem D-Bus registration. */
 void vf_linux_desktop_shutdown(void);

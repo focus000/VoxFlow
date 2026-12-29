@@ -1217,6 +1217,7 @@ dependencies = [
  "serde_json",
  "voxflow-asr",
  "voxflow-audio",
+ "voxflow-bean",
  "voxflow-core",
  "voxflow-ctx",
  "voxflow-dict",

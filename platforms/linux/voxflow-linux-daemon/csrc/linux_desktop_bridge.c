@@ -117,6 +117,18 @@ typedef struct VfDesktopState {
     char sni_icon_name[64];
     char sni_title[128];
     char sni_status[32];
+    bool gtk_ready;
+    GtkWidget *tray_menu;
+    gint tray_popup_x;
+    gint tray_popup_y;
+    bool tray_suppress_cb;
+    uint32_t bean_phase_tag;
+    bool bean_hot_mic_standby;
+    int32_t bean_battery_pct;
+    char bean_status_utf8[VF_BEAN_STATUS_UTF8_CAP];
+    uint32_t tray_actions[16];
+    size_t tray_action_head;
+    size_t tray_action_count;
 } VfDesktopState;
 
 static VfDesktopState g_desktop = {0};
@@ -575,6 +587,163 @@ static void on_window_realize(GtkWidget *widget, gpointer user_data) {
     }
 }
 
+static void push_tray_action(uint32_t action_tag) {
+    if (action_tag == VF_LINUX_TRAY_ACTION_NONE) {
+        return;
+    }
+    if (g_desktop.tray_action_count >= 16u) {
+        g_desktop.tray_action_head = (g_desktop.tray_action_head + 1u) % 16u;
+        g_desktop.tray_action_count -= 1u;
+    }
+    size_t slot = (g_desktop.tray_action_head + g_desktop.tray_action_count) % 16u;
+    g_desktop.tray_actions[slot] = action_tag;
+    g_desktop.tray_action_count += 1u;
+}
+
+static bool ensure_tray_gtk_ready(void) {
+    if (!g_desktop.gtk_ready) {
+        const char *wl = getenv("WAYLAND_DISPLAY");
+        const char *x11 = getenv("DISPLAY");
+        if ((!wl || wl[0] == '\0') && (!x11 || x11[0] == '\0')) {
+            return false;
+        }
+        int argc = 0;
+        char **argv = NULL;
+        if (!gtk_init_check(&argc, &argv)) {
+            return false;
+        }
+        g_desktop.gtk_ready = true;
+    }
+    return gdk_display_get_default() != NULL;
+}
+
+static void on_tray_menu_item_activate(GtkMenuItem *item, gpointer user_data) {
+    (void)item;
+    if (g_desktop.tray_suppress_cb) {
+        return;
+    }
+    uint32_t tag = (uint32_t)GPOINTER_TO_UINT(user_data);
+    push_tray_action(tag);
+}
+
+static void position_sni_tray_menu(
+    GtkMenu *menu,
+    gint *x,
+    gint *y,
+    gboolean *push_in,
+    gpointer user_data
+) {
+    (void)menu;
+    (void)user_data;
+    if (x && (g_desktop.tray_popup_x != 0 || g_desktop.tray_popup_y != 0)) {
+        *x = g_desktop.tray_popup_x;
+    }
+    if (y && (g_desktop.tray_popup_x != 0 || g_desktop.tray_popup_y != 0)) {
+        *y = g_desktop.tray_popup_y;
+    }
+    if (push_in) {
+        *push_in = TRUE;
+    }
+}
+
+static void popup_sni_tray_menu(gint popup_x, gint popup_y) {
+    if (!ensure_tray_gtk_ready()) {
+        return;
+    }
+    if (g_desktop.tray_menu) {
+        gtk_widget_destroy(g_desktop.tray_menu);
+        g_desktop.tray_menu = NULL;
+    }
+
+    GtkWidget *menu = gtk_menu_new();
+    gtk_menu_set_take_focus(GTK_MENU(menu), FALSE);
+
+    char header_buf[192];
+    const char *status_line = g_desktop.bean_status_utf8[0] != '\0'
+        ? g_desktop.bean_status_utf8
+        : "Not paired";
+    if (g_desktop.bean_battery_pct >= 0 && g_desktop.bean_battery_pct <= 100) {
+        snprintf(
+            header_buf,
+            sizeof(header_buf),
+            "Anker Bean: %.110s (%d%%)",
+            status_line,
+            (int)g_desktop.bean_battery_pct
+        );
+    } else {
+        snprintf(header_buf, sizeof(header_buf), "Anker Bean: %.120s", status_line);
+    }
+
+    GtkWidget *header_item = gtk_menu_item_new_with_label(header_buf);
+    gtk_widget_set_sensitive(header_item, FALSE);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), header_item);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
+
+    GtkWidget *pair_item = gtk_menu_item_new_with_label("Pair Anker Recording Bean");
+    g_signal_connect(
+        pair_item,
+        "activate",
+        G_CALLBACK(on_tray_menu_item_activate),
+        GUINT_TO_POINTER(VF_LINUX_TRAY_ACTION_PAIR_BEAN)
+    );
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), pair_item);
+
+    g_desktop.tray_suppress_cb = true;
+    GtkWidget *hot_mic_item = gtk_check_menu_item_new_with_label("Clamshell Hot-Mic Standby");
+    gtk_check_menu_item_set_active(
+        GTK_CHECK_MENU_ITEM(hot_mic_item),
+        g_desktop.bean_hot_mic_standby ? TRUE : FALSE
+    );
+    g_signal_connect(
+        hot_mic_item,
+        "toggled",
+        G_CALLBACK(on_tray_menu_item_activate),
+        GUINT_TO_POINTER(VF_LINUX_TRAY_ACTION_TOGGLE_BEAN_HOT_MIC)
+    );
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), hot_mic_item);
+    g_desktop.tray_suppress_cb = false;
+
+    GtkWidget *unpair_item = gtk_menu_item_new_with_label("Unpair Anker Recording Bean");
+    gtk_widget_set_sensitive(
+        unpair_item,
+        g_desktop.bean_phase_tag != VF_BEAN_PHASE_UNPAIRED ? TRUE : FALSE
+    );
+    g_signal_connect(
+        unpair_item,
+        "activate",
+        G_CALLBACK(on_tray_menu_item_activate),
+        GUINT_TO_POINTER(VF_LINUX_TRAY_ACTION_UNPAIR_BEAN)
+    );
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), unpair_item);
+
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
+
+    GtkWidget *dict_item = gtk_menu_item_new_with_label("Toggle Hands-Free Dictation");
+    g_signal_connect(
+        dict_item,
+        "activate",
+        G_CALLBACK(on_tray_menu_item_activate),
+        GUINT_TO_POINTER(VF_LINUX_TRAY_ACTION_TOGGLE_DICTATION)
+    );
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), dict_item);
+
+    g_desktop.tray_menu = menu;
+    g_desktop.tray_popup_x = popup_x;
+    g_desktop.tray_popup_y = popup_y;
+    gtk_widget_show_all(menu);
+
+    /* StatusNotifierItem delivers click coordinates over D-Bus with no GdkEvent; gtk_menu_popup positions without requiring one. */
+    gtk_menu_popup(
+        GTK_MENU(menu),
+        NULL,
+        NULL,
+        position_sni_tray_menu,
+        NULL,
+        0,
+        GDK_CURRENT_TIME
+    );
+}
+
 static void sni_handle_method_call(
     GDBusConnection *connection,
     const gchar *sender,
@@ -589,10 +758,21 @@ static void sni_handle_method_call(
     (void)sender;
     (void)object_path;
     (void)interface_name;
-    (void)method_name;
-    (void)parameters;
     (void)user_data;
+
+    gint px = 0;
+    gint py = 0;
+    if (parameters && g_variant_is_of_type(parameters, G_VARIANT_TYPE("(ii)"))) {
+        g_variant_get(parameters, "(ii)", &px, &py);
+    }
     g_dbus_method_invocation_return_value(invocation, NULL);
+
+    if (method_name && (
+        strcmp(method_name, "ContextMenu") == 0 ||
+        strcmp(method_name, "SecondaryActivate") == 0 ||
+        strcmp(method_name, "Activate") == 0)) {
+        popup_sni_tray_menu(px, py);
+    }
 }
 
 static GVariant *sni_handle_get_property(
@@ -1149,6 +1329,8 @@ int32_t vf_linux_desktop_init(uint32_t *out_backend_tag) {
     }
 
     memset(&g_desktop, 0, sizeof(g_desktop));
+    g_desktop.bean_battery_pct = -1;
+    snprintf(g_desktop.bean_status_utf8, sizeof(g_desktop.bean_status_utf8), "%s", "Not paired");
     init_status_notifier_tray();
 
     char probed_wl[64] = {0};
@@ -1211,6 +1393,7 @@ int32_t vf_linux_desktop_init(uint32_t *out_backend_tag) {
         }
         return VF_OK;
     }
+    g_desktop.gtk_ready = true;
 
     detect_accessibility_and_theme();
 
@@ -1348,11 +1531,46 @@ void vf_linux_desktop_pump_events(void) {
     }
 }
 
+void vf_linux_desktop_set_bean_tray_state(
+    uint32_t bean_phase_tag,
+    bool hot_mic_standby,
+    int32_t bean_battery_pct,
+    const char *bean_status_utf8
+) {
+    g_desktop.bean_phase_tag = bean_phase_tag;
+    g_desktop.bean_hot_mic_standby = hot_mic_standby;
+    g_desktop.bean_battery_pct = bean_battery_pct;
+    if (bean_status_utf8 && bean_status_utf8[0] != '\0') {
+        snprintf(
+            g_desktop.bean_status_utf8,
+            sizeof(g_desktop.bean_status_utf8),
+            "%s",
+            bean_status_utf8
+        );
+    } else {
+        snprintf(g_desktop.bean_status_utf8, sizeof(g_desktop.bean_status_utf8), "%s", "Not paired");
+    }
+}
+
+uint32_t vf_linux_desktop_poll_tray_action(void) {
+    if (g_desktop.tray_action_count == 0) {
+        return VF_LINUX_TRAY_ACTION_NONE;
+    }
+    uint32_t action = g_desktop.tray_actions[g_desktop.tray_action_head];
+    g_desktop.tray_action_head = (g_desktop.tray_action_head + 1u) % 16u;
+    g_desktop.tray_action_count -= 1u;
+    return action;
+}
+
 void vf_linux_desktop_shutdown(void) {
     if (!g_desktop.initialized) {
         return;
     }
     wl_teardown_connection();
+    if (g_desktop.tray_menu) {
+        gtk_widget_destroy(g_desktop.tray_menu);
+        g_desktop.tray_menu = NULL;
+    }
     if (g_desktop.window) {
         gtk_widget_destroy(g_desktop.window);
         g_desktop.window = NULL;
