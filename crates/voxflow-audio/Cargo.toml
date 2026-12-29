@@ -6,6 +6,10 @@ license.workspace = true
 rust-version.workspace = true
 description = "Lock-free 16 kHz PCM ring buffer, 300-600ms pre-roll, polyphase resampler, Butterworth/AGC DSP chain, 9-bar waveform analyzer, WAV and cpal capture."
 
+[features]
+default = ["cpal-backend"]
+cpal-backend = ["dep:cpal"]
+
 [dependencies]
 voxflow-types.workspace = true
-cpal = "0.15"
+cpal = { version = "0.15", optional = true }

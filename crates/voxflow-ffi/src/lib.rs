@@ -9,9 +9,12 @@ use std::ptr;
 use std::slice;
 use std::sync::Arc;
 
+use voxflow_bean::{
+    BeanController, BeanDriveOutcome, BeanPairingStore, BeanTransportCmd,
+};
 use voxflow_core::{
-    truncate_utf8_grapheme_safe, AppContextProfile, ChineseScriptVariant, CommitObservation,
-    HudViewModel, InjectionOutcome, LexiconEntry, Millis, OrchestratorObserver,
+    sanitize_meter_bars, truncate_utf8_grapheme_safe, AppContextProfile, ChineseScriptVariant,
+    CommitObservation, HudViewModel, InjectionOutcome, LexiconEntry, Millis, OrchestratorObserver,
     PassthroughPolishBackend, PolishBackend, PolishRequest, PolishResult, PolishTierUsed,
     RawTranscript, SampleRateHz, SpeechEngine, SurroundingContext, TextInjector, TriggerMode,
     VadDecision, VadEngine, VoxError, VoxOrchestrator, VoxResult, VoxSessionState,
@@ -25,6 +28,10 @@ use voxflow_polish::{
 pub const VF_ABI_VERSION: u32 = 1;
 pub const VF_HUD_GHOST_BUF_CAP: usize = 512;
 pub const VF_HUD_LABEL_BUF_CAP: usize = 16;
+pub const VF_BEAN_PERIPHERAL_HINT_CAP: usize = 64;
+pub const VF_BEAN_MAC_UTF8_CAP: usize = 24;
+pub const VF_BEAN_FIRMWARE_UTF8_CAP: usize = 16;
+pub const VF_BEAN_STATUS_UTF8_CAP: usize = 128;
 
 pub const VF_OK: i32 = 0;
 pub const VF_ERR_INVALID_VALUE: i32 = -1;
@@ -72,6 +79,24 @@ pub const VF_SIGNAL_LATCHED_AMBER: u32 = 2;
 pub const VF_SIGNAL_POLISH_CERULEAN: u32 = 3;
 pub const VF_SIGNAL_READY_JADE: u32 = 4;
 pub const VF_SIGNAL_ALERT_AMBER: u32 = 5;
+
+pub const VF_BEAN_PHASE_UNPAIRED: u32 = 0;
+pub const VF_BEAN_PHASE_SCANNING: u32 = 1;
+pub const VF_BEAN_PHASE_CONNECTING: u32 = 2;
+pub const VF_BEAN_PHASE_HANDSHAKING: u32 = 3;
+pub const VF_BEAN_PHASE_AWAITING_CASE_BUTTON: u32 = 4;
+pub const VF_BEAN_PHASE_AUTH_LOCKED: u32 = 5;
+pub const VF_BEAN_PHASE_READY_IDLE: u32 = 6;
+pub const VF_BEAN_PHASE_STARTING_STREAM: u32 = 7;
+pub const VF_BEAN_PHASE_STREAMING_LIVE: u32 = 8;
+pub const VF_BEAN_PHASE_DRAINING_TAIL: u32 = 9;
+
+pub const VF_BEAN_CMD_NONE: u32 = 0;
+pub const VF_BEAN_CMD_START_SCAN: u32 = 1;
+pub const VF_BEAN_CMD_STOP_SCAN: u32 = 2;
+pub const VF_BEAN_CMD_CONNECT: u32 = 3;
+pub const VF_BEAN_CMD_DISCONNECT: u32 = 4;
+pub const VF_BEAN_CMD_WRITE_GATT: u32 = 5;
 
 const MAX_CALLBACK_UTF8_BYTES: usize = 4 * 1024 * 1024;
 const INITIAL_CALLBACK_BUF_BYTES: usize = 8_192;
@@ -1419,6 +1444,28 @@ pub unsafe extern "C" fn vf_session_push_audio(
     })
 }
 
+/// Overrides the 9 HUD waveform meter bars (`[0.0, 1.0]`), or clears custom bars when `bars_9` is `NULL`.
+#[no_mangle]
+pub unsafe extern "C" fn vf_session_set_custom_meter_bars(
+    handle: *mut VfSessionHandle,
+    bars_9: *const f32,
+) -> i32 {
+    ffi_guard_status(|| {
+        let session = unsafe { mut_handle(handle)? };
+        if bars_9.is_null() {
+            session.orchestrator.set_custom_meter_bars(None);
+            return Ok(());
+        }
+        let slice = unsafe { slice::from_raw_parts(bars_9, 9) };
+        let mut raw = [0.0_f32; 9];
+        raw.copy_from_slice(slice);
+        session
+            .orchestrator
+            .set_custom_meter_bars(Some(sanitize_meter_bars(raw)));
+        Ok(())
+    })
+}
+
 /// Executes Two-Stage Undo (`<= 4s`: Stage 1 reverts polished -> raw; Stage 2 deletes raw -> Idle).
 #[no_mangle]
 pub unsafe extern "C" fn vf_session_undo(handle: *mut VfSessionHandle, now_ms: u64) -> i32 {
@@ -2064,4 +2111,777 @@ pub unsafe extern "C" fn vf_multilingual_asr_set_hotwords_json(
             Ok(())
         }
     })
+}
+
+/// Opaque FFI handle owning a pure-Rust [`BeanController`] (`Anker Soundcore Work` / `D3200`).
+pub struct VfBeanHandle {
+    controller: BeanController,
+}
+
+/// C99 BLE GATT transport command polled by platform adapters (`CoreBluetooth`, `BlueZ`, `WinRT`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VfBeanTransportCmd {
+    pub cmd_tag: u32,
+    pub target_mac: [u8; 6],
+    pub peripheral_hint: [c_char; VF_BEAN_PERIPHERAL_HINT_CAP],
+    pub payload_len: usize,
+}
+
+impl Default for VfBeanTransportCmd {
+    fn default() -> Self {
+        Self {
+            cmd_tag: VF_BEAN_CMD_NONE,
+            target_mac: [0; 6],
+            peripheral_hint: [0; VF_BEAN_PERIPHERAL_HINT_CAP],
+            payload_len: 0,
+        }
+    }
+}
+
+/// C99 status and session synchronization projection returned by [`vf_bean_drive_session`] and [`vf_bean_get_status`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VfBeanDriveOutcome {
+    pub phase_tag: u32,
+    pub bean_battery_pct: i32,
+    pub case_battery_pct: i32,
+    pub bean_charging: bool,
+    pub case_charging: bool,
+    pub hot_mic_standby: bool,
+    pub bean_capturing_audio: bool,
+    pub button_start_requested: bool,
+    pub button_commit_requested: bool,
+    pub stream_lost: bool,
+    pub paired_mac_utf8: [c_char; VF_BEAN_MAC_UTF8_CAP],
+    pub firmware_utf8: [c_char; VF_BEAN_FIRMWARE_UTF8_CAP],
+    pub status_utf8: [c_char; VF_BEAN_STATUS_UTF8_CAP],
+}
+
+impl Default for VfBeanDriveOutcome {
+    fn default() -> Self {
+        Self {
+            phase_tag: VF_BEAN_PHASE_UNPAIRED,
+            bean_battery_pct: -1,
+            case_battery_pct: -1,
+            bean_charging: false,
+            case_charging: false,
+            hot_mic_standby: false,
+            bean_capturing_audio: false,
+            button_start_requested: false,
+            button_commit_requested: false,
+            stream_lost: false,
+            paired_mac_utf8: [0; VF_BEAN_MAC_UTF8_CAP],
+            firmware_utf8: [0; VF_BEAN_FIRMWARE_UTF8_CAP],
+            status_utf8: [0; VF_BEAN_STATUS_UTF8_CAP],
+        }
+    }
+}
+
+unsafe fn mut_bean_handle<'a>(
+    handle: *mut VfBeanHandle,
+) -> Result<&'a mut VfBeanHandle, (i32, String)> {
+    if handle.is_null() {
+        return Err((
+            VF_ERR_INVALID_VALUE,
+            "VfBeanHandle pointer is NULL".to_owned(),
+        ));
+    }
+    Ok(unsafe { &mut *handle })
+}
+
+fn project_c_bean_outcome(src: &BeanDriveOutcome) -> VfBeanDriveOutcome {
+    let mut out = VfBeanDriveOutcome {
+        phase_tag: src.phase.discriminant_u32(),
+        bean_battery_pct: src.bean_battery_pct.map_or(-1, i32::from),
+        case_battery_pct: src.case_battery_pct.map_or(-1, i32::from),
+        bean_charging: src.bean_charging,
+        case_charging: src.case_charging,
+        hot_mic_standby: src.hot_mic_standby,
+        bean_capturing_audio: src.bean_capturing_audio,
+        button_start_requested: src.button_start_requested,
+        button_commit_requested: src.button_commit_requested,
+        stream_lost: src.stream_lost,
+        paired_mac_utf8: [0; VF_BEAN_MAC_UTF8_CAP],
+        firmware_utf8: [0; VF_BEAN_FIRMWARE_UTF8_CAP],
+        status_utf8: [0; VF_BEAN_STATUS_UTF8_CAP],
+    };
+    if let Some(mac) = src.paired_mac {
+        let mac_str = mac.to_string();
+        copy_str_to_fixed_c_buf(&mac_str, &mut out.paired_mac_utf8);
+    }
+    copy_str_to_fixed_c_buf(&src.firmware_version, &mut out.firmware_utf8);
+    copy_str_to_fixed_c_buf(&src.status_text, &mut out.status_utf8);
+    out
+}
+
+/// Creates a [`VfBeanHandle`] backed by `bean_pairing_v1.json` in `storage_dir_utf8` (auto-default when `NULL` or empty).
+#[no_mangle]
+pub unsafe extern "C" fn vf_bean_create(
+    storage_dir_utf8: *const c_char,
+    out_handle: *mut *mut VfBeanHandle,
+) -> i32 {
+    ffi_guard_status(|| {
+        if out_handle.is_null() {
+            return Err((
+                VF_ERR_INVALID_VALUE,
+                "out_handle pointer must not be NULL".to_owned(),
+            ));
+        }
+        unsafe {
+            *out_handle = ptr::null_mut();
+        }
+        let dir_opt = unsafe { parse_opt_cstr(storage_dir_utf8, "storage_dir_utf8")? };
+        let store = match dir_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(dir) => BeanPairingStore::in_dir(std::path::PathBuf::from(dir)),
+            None => BeanPairingStore::auto_default(),
+        };
+        let controller = BeanController::try_new(store).map_err(vox_err_tuple)?;
+        let boxed = Box::new(VfBeanHandle { controller });
+        unsafe {
+            *out_handle = Box::into_raw(boxed);
+        }
+        Ok(())
+    })
+}
+
+/// Destroys `handle` (`NULL`-safe).
+#[no_mangle]
+pub unsafe extern "C" fn vf_bean_destroy(handle: *mut VfBeanHandle) {
+    ffi_guard_value((), || {
+        if !handle.is_null() {
+            unsafe {
+                drop(Box::from_raw(handle));
+            }
+        }
+    });
+}
+
+/// Starts an 8-second one-click BLE scan to pair with the strongest nearby Anker Soundcore Work (`D3200`).
+#[no_mangle]
+pub unsafe extern "C" fn vf_bean_pair_one_click(handle: *mut VfBeanHandle, now_ms: u64) -> i32 {
+    ffi_guard_status(|| {
+        let bean = unsafe { mut_bean_handle(handle)? };
+        bean.controller.pair_one_click(Millis::new(now_ms));
+        Ok(())
+    })
+}
+
+/// Unpairs the stored `D3200`, removes `bean_pairing_v1.json`, and disconnects any active BLE link.
+#[no_mangle]
+pub unsafe extern "C" fn vf_bean_unpair(handle: *mut VfBeanHandle, now_ms: u64) -> i32 {
+    ffi_guard_status(|| {
+        let bean = unsafe { mut_bean_handle(handle)? };
+        bean.controller
+            .unpair(Millis::new(now_ms))
+            .map_err(vox_err_tuple)?;
+        Ok(())
+    })
+}
+
+/// Enables or disables `HotMicStandby` (`0 ms` pre-roll audio streaming while connected and idle).
+#[no_mangle]
+pub unsafe extern "C" fn vf_bean_set_hot_mic_standby(
+    handle: *mut VfBeanHandle,
+    enabled: bool,
+    now_ms: u64,
+) -> i32 {
+    ffi_guard_status(|| {
+        let bean = unsafe { mut_bean_handle(handle)? };
+        bean.controller
+            .set_hot_mic_standby(enabled, Millis::new(now_ms))
+            .map_err(vox_err_tuple)?;
+        Ok(())
+    })
+}
+
+/// Imports `d3200-auth.json` or `BeanBindingCredentials` UTF-8 JSON (`accountId` + 64-char `bindingKeyHex`).
+#[no_mangle]
+pub unsafe extern "C" fn vf_bean_import_credentials_json(
+    handle: *mut VfBeanHandle,
+    json_utf8: *const c_char,
+    json_len: usize,
+    now_ms: u64,
+) -> i32 {
+    ffi_guard_status(|| {
+        let bean = unsafe { mut_bean_handle(handle)? };
+        let json_str = unsafe { parse_utf8_slice(json_utf8, json_len, "json_utf8")? };
+        bean.controller
+            .import_credentials_json(json_str, Millis::new(now_ms))
+            .map_err(vox_err_tuple)?;
+        Ok(())
+    })
+}
+
+/// Delivers a BLE scan discovery callback (`mfr_ptr` carries combined `[company_id_le_2B || payload]` bytes).
+#[no_mangle]
+pub unsafe extern "C" fn vf_bean_on_discovered(
+    handle: *mut VfBeanHandle,
+    peripheral_id_utf8: *const c_char,
+    local_name_utf8: *const c_char,
+    rssi: i16,
+    service_matched: bool,
+    mfr_ptr: *const u8,
+    mfr_len: usize,
+    now_ms: u64,
+) -> i32 {
+    ffi_guard_status(|| {
+        let bean = unsafe { mut_bean_handle(handle)? };
+        let peripheral_id = unsafe { parse_opt_cstr(peripheral_id_utf8, "peripheral_id_utf8")? }
+            .unwrap_or_default();
+        let local_name = unsafe { parse_opt_cstr(local_name_utf8, "local_name_utf8")? };
+        let mfr_slice: &[u8] = if mfr_len == 0 {
+            &[]
+        } else {
+            if mfr_ptr.is_null() {
+                return Err((
+                    VF_ERR_INVALID_VALUE,
+                    "mfr_ptr is NULL with non-zero mfr_len".to_owned(),
+                ));
+            }
+            unsafe { slice::from_raw_parts(mfr_ptr, mfr_len) }
+        };
+        bean.controller.on_discovered(
+            &peripheral_id,
+            local_name.as_deref(),
+            rssi,
+            service_matched,
+            mfr_slice,
+            Millis::new(now_ms),
+        );
+        Ok(())
+    })
+}
+
+/// Notifies that BLE GATT characteristics (`00007777` write and `00008888` notify) are ready.
+#[no_mangle]
+pub unsafe extern "C" fn vf_bean_on_connected(
+    handle: *mut VfBeanHandle,
+    peripheral_id_utf8: *const c_char,
+    max_write_len: usize,
+    now_ms: u64,
+) -> i32 {
+    ffi_guard_status(|| {
+        let bean = unsafe { mut_bean_handle(handle)? };
+        let peripheral_id = unsafe { parse_opt_cstr(peripheral_id_utf8, "peripheral_id_utf8")? }
+            .unwrap_or_default();
+        bean.controller
+            .on_connected(&peripheral_id, max_write_len, Millis::new(now_ms));
+        Ok(())
+    })
+}
+
+/// Updates the negotiated GATT maximum write payload length (`MTU - 3`).
+#[no_mangle]
+pub unsafe extern "C" fn vf_bean_on_mtu_updated(
+    handle: *mut VfBeanHandle,
+    max_write_len: usize,
+    now_ms: u64,
+) -> i32 {
+    ffi_guard_status(|| {
+        let bean = unsafe { mut_bean_handle(handle)? };
+        bean.controller
+            .on_mtu_updated(max_write_len, Millis::new(now_ms));
+        Ok(())
+    })
+}
+
+/// Notifies that the BLE GATT link disconnected.
+#[no_mangle]
+pub unsafe extern "C" fn vf_bean_on_disconnected(handle: *mut VfBeanHandle, now_ms: u64) -> i32 {
+    ffi_guard_status(|| {
+        let bean = unsafe { mut_bean_handle(handle)? };
+        bean.controller.on_disconnected(Millis::new(now_ms));
+        Ok(())
+    })
+}
+
+/// Feeds raw BLE GATT notification bytes received from characteristic `00008888-...`.
+#[no_mangle]
+pub unsafe extern "C" fn vf_bean_on_gatt_notify(
+    handle: *mut VfBeanHandle,
+    bytes_ptr: *const u8,
+    bytes_len: usize,
+    now_ms: u64,
+) -> i32 {
+    ffi_guard_status(|| {
+        let bean = unsafe { mut_bean_handle(handle)? };
+        if bytes_len == 0 {
+            return Ok(());
+        }
+        if bytes_ptr.is_null() {
+            return Err((
+                VF_ERR_INVALID_VALUE,
+                "bytes_ptr is NULL with non-zero bytes_len".to_owned(),
+            ));
+        }
+        let chunk = unsafe { slice::from_raw_parts(bytes_ptr, bytes_len) };
+        bean.controller.on_gatt_notify(chunk, Millis::new(now_ms));
+        Ok(())
+    })
+}
+
+/// Polls the next queued BLE transport command (`VF_BEAN_CMD_NONE` when empty).
+#[no_mangle]
+pub unsafe extern "C" fn vf_bean_poll_transport_cmd(
+    handle: *mut VfBeanHandle,
+    out_cmd: *mut VfBeanTransportCmd,
+    out_payload_buf: *mut u8,
+    payload_cap: usize,
+) -> i32 {
+    ffi_guard_status(|| {
+        let bean = unsafe { mut_bean_handle(handle)? };
+        if out_cmd.is_null() {
+            return Err((
+                VF_ERR_INVALID_VALUE,
+                "out_cmd pointer must not be NULL".to_owned(),
+            ));
+        }
+
+        let Some(front) = bean.controller.peek_transport_cmd() else {
+            unsafe {
+                *out_cmd = VfBeanTransportCmd::default();
+            }
+            return Ok(());
+        };
+
+        if let BeanTransportCmd::WriteGatt { data } = front {
+            let needed = data.len();
+            if needed > 0 && (out_payload_buf.is_null() || payload_cap < needed) {
+                unsafe {
+                    *out_cmd = VfBeanTransportCmd {
+                        cmd_tag: VF_BEAN_CMD_WRITE_GATT,
+                        target_mac: [0; 6],
+                        peripheral_hint: [0; VF_BEAN_PERIPHERAL_HINT_CAP],
+                        payload_len: needed,
+                    };
+                }
+                return Err((
+                    VF_ERR_BUFFER_TOO_SMALL,
+                    format!("payload_cap {payload_cap} smaller than GATT write length {needed}"),
+                ));
+            }
+        }
+
+        let popped = bean
+            .controller
+            .poll_transport_cmd()
+            .expect("peeked command must exist");
+        let mut c_cmd = VfBeanTransportCmd::default();
+        match popped {
+            BeanTransportCmd::StartScan => {
+                c_cmd.cmd_tag = VF_BEAN_CMD_START_SCAN;
+            }
+            BeanTransportCmd::StopScan => {
+                c_cmd.cmd_tag = VF_BEAN_CMD_STOP_SCAN;
+            }
+            BeanTransportCmd::Connect {
+                mac,
+                peripheral_hint,
+            } => {
+                c_cmd.cmd_tag = VF_BEAN_CMD_CONNECT;
+                c_cmd.target_mac = *mac.as_bytes();
+                if let Some(ref hint) = peripheral_hint {
+                    copy_str_to_fixed_c_buf(hint, &mut c_cmd.peripheral_hint);
+                }
+            }
+            BeanTransportCmd::Disconnect => {
+                c_cmd.cmd_tag = VF_BEAN_CMD_DISCONNECT;
+            }
+            BeanTransportCmd::WriteGatt { data } => {
+                c_cmd.cmd_tag = VF_BEAN_CMD_WRITE_GATT;
+                c_cmd.payload_len = data.len();
+                if !data.is_empty() {
+                    unsafe {
+                        ptr::copy_nonoverlapping(data.as_ptr(), out_payload_buf, data.len());
+                    }
+                }
+            }
+        }
+        unsafe {
+            *out_cmd = c_cmd;
+        }
+        Ok(())
+    })
+}
+
+/// Advances `D3200` timers, synchronizes capture intent, and pumps `16 kHz` conditioned PCM into `session`.
+#[no_mangle]
+pub unsafe extern "C" fn vf_bean_drive_session(
+    handle: *mut VfBeanHandle,
+    session: *mut VfSessionHandle,
+    host_wants_capture: bool,
+    now_ms: u64,
+    out_outcome: *mut VfBeanDriveOutcome,
+) -> i32 {
+    ffi_guard_status(|| {
+        let bean = unsafe { mut_bean_handle(handle)? };
+        let sess = unsafe { mut_handle(session)? };
+        if out_outcome.is_null() {
+            return Err((
+                VF_ERR_INVALID_VALUE,
+                "out_outcome pointer must not be NULL".to_owned(),
+            ));
+        }
+        let outcome = bean.controller.drive_orchestrator(
+            &mut sess.orchestrator,
+            host_wants_capture,
+            Millis::new(now_ms),
+        );
+        unsafe {
+            *out_outcome = project_c_bean_outcome(&outcome);
+        }
+        Ok(())
+    })
+}
+
+/// Reads a non-mutating snapshot of current `D3200` pairing, battery, and phase state into `*out_outcome`.
+#[no_mangle]
+pub unsafe extern "C" fn vf_bean_get_status(
+    handle: *const VfBeanHandle,
+    out_outcome: *mut VfBeanDriveOutcome,
+) -> i32 {
+    ffi_guard_status(|| {
+        if handle.is_null() || out_outcome.is_null() {
+            return Err((
+                VF_ERR_INVALID_VALUE,
+                "handle and out_outcome pointers must not be NULL".to_owned(),
+            ));
+        }
+        let bean = unsafe { &*handle };
+        let snap = bean.controller.status_snapshot();
+        unsafe {
+            *out_outcome = project_c_bean_outcome(&snap);
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod bean_ffi_tests {
+    use super::*;
+    use std::ffi::CStr;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const REAL_0488_INFO_FALSE_HEX: &str = concat!(
+        "09FF00000101014B00",
+        "01090130342E383833323030303037663164336539663466",
+        "00F1A3030070A30300312E322E3207212121212121320001",
+        "00000030332E303601000000000000000021"
+    );
+
+    const REAL_0488_OPUS_HEX: &str = concat!(
+        "bc8969551dfbfc0e91c70d123c75e36ca7ca01d7a25152ea21b963e663f3fa4e",
+        "abcb21a6b16c4592bad85620995e55437f8f6b2bc6c1cdd60b77e85c5eae846d",
+        "e3585a664fa86144290ed9ee9978ff6c4c637b108ee6b5e017f94a01715731d1",
+        "f291ee86d07cec90bf115d8b009cc79214592bc61f864df06fe99d66e23427d4",
+        "cd6ff47197e78b0586a3c876fd475eac5cf33959121bedba0696b055f77f81cf"
+    );
+
+    static FFI_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn decode_hex(hex: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(hex.len() / 2);
+        for pair in hex.as_bytes().chunks_exact(2) {
+            out.push(u8::from_str_radix(core::str::from_utf8(pair).unwrap(), 16).unwrap());
+        }
+        out
+    }
+
+    fn rx_frame(status: u8, cmd_type: u8, cmd_id: u8, payload: &[u8]) -> Vec<u8> {
+        let total = 10 + payload.len();
+        let mut raw = Vec::with_capacity(total);
+        raw.extend_from_slice(&voxflow_bean::RX_MAGIC);
+        raw.push(status);
+        raw.push(cmd_type);
+        raw.push(cmd_id);
+        raw.extend_from_slice(&(total as u16).to_le_bytes());
+        raw.extend_from_slice(payload);
+        raw.push(voxflow_bean::additive_checksum(&raw));
+        raw
+    }
+
+    unsafe extern "C" fn stub_push_pcm(
+        user_data: *mut c_void,
+        _pcm_f32: *const f32,
+        sample_count: usize,
+        sample_rate_hz: u32,
+        out_partial_utf8: *mut c_char,
+        out_cap: usize,
+        out_written: *mut usize,
+    ) -> i32 {
+        assert_eq!(sample_rate_hz, 16_000);
+        let counter = unsafe { &mut *user_data.cast::<usize>() };
+        *counter += sample_count;
+        let msg = format!("ffi samples {}", *counter);
+        unsafe {
+            *out_written = msg.len();
+            if out_cap > msg.len() {
+                ptr::copy_nonoverlapping(msg.as_ptr(), out_partial_utf8.cast::<u8>(), msg.len());
+                *out_partial_utf8.add(msg.len()) = 0;
+            }
+        }
+        VF_OK
+    }
+
+    #[test]
+    fn c99_ffi_bean_and_session_roundtrip() {
+        let seq = FFI_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "vf_bean_ffi_test_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_c = CString::new(dir.to_str().unwrap()).unwrap();
+
+        let mut pcm_counter: usize = 0;
+        let vtable = VfNeuralBackendVTable {
+            user_data: (&mut pcm_counter as *mut usize).cast::<c_void>(),
+            vad_frame_samples: 512,
+            vad_sample_rate_hz: 16_000,
+            stream_push_pcm: Some(stub_push_pcm),
+            ..VfNeuralBackendVTable::default()
+        };
+
+        let mut session: *mut VfSessionHandle = ptr::null_mut();
+        let mut bean: *mut VfBeanHandle = ptr::null_mut();
+        let mut payload = [0_u8; 512];
+        unsafe {
+            assert_eq!(
+                vf_session_create(&vtable, ptr::null(), &mut session),
+                VF_OK
+            );
+            assert_eq!(vf_bean_create(dir_c.as_ptr(), &mut bean), VF_OK);
+
+            let custom_bars: [f32; 9] = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9];
+            assert_eq!(
+                vf_session_set_custom_meter_bars(session, custom_bars.as_ptr()),
+                VF_OK
+            );
+            assert_eq!(vf_session_trigger_down(session, 100, ptr::null()), VF_OK);
+            let mut hud = VfHudSnapshot::default();
+            assert_eq!(vf_session_get_hud_snapshot(session, 110, &mut hud), VF_OK);
+            assert!((hud.bars[8] - 0.9).abs() < 1.0e-5);
+            assert_eq!(vf_session_cancel(session, 120), VF_OK);
+
+            let mut status = VfBeanDriveOutcome::default();
+            assert_eq!(vf_bean_get_status(bean, &mut status), VF_OK);
+            assert_eq!(status.phase_tag, VF_BEAN_PHASE_UNPAIRED);
+            assert_eq!(status.bean_battery_pct, -1);
+
+            assert_eq!(vf_bean_pair_one_click(bean, 1_000), VF_OK);
+            let mut cmd = VfBeanTransportCmd::default();
+            assert_eq!(
+                vf_bean_poll_transport_cmd(bean, &mut cmd, payload.as_mut_ptr(), payload.len()),
+                VF_OK
+            );
+            assert_eq!(cmd.cmd_tag, VF_BEAN_CMD_START_SCAN);
+
+            let mfr = [0x00_u8, 0x7F, 0x1D, 0x3E, 0x9F, 0x4F, 0x11, 0x00];
+            let periph_c = CString::new("FFI-UUID-1").unwrap();
+            assert_eq!(
+                vf_bean_on_discovered(
+                    bean,
+                    periph_c.as_ptr(),
+                    ptr::null(),
+                    -36,
+                    true,
+                    mfr.as_ptr(),
+                    mfr.len(),
+                    1_050
+                ),
+                VF_OK
+            );
+            assert_eq!(
+                vf_bean_drive_session(bean, session, false, 1_400, &mut status),
+                VF_OK
+            );
+            assert_eq!(status.phase_tag, VF_BEAN_PHASE_CONNECTING);
+
+            assert_eq!(
+                vf_bean_poll_transport_cmd(bean, &mut cmd, payload.as_mut_ptr(), payload.len()),
+                VF_OK
+            );
+            assert_eq!(cmd.cmd_tag, VF_BEAN_CMD_STOP_SCAN);
+            assert_eq!(
+                vf_bean_poll_transport_cmd(bean, &mut cmd, payload.as_mut_ptr(), payload.len()),
+                VF_OK
+            );
+            assert_eq!(cmd.cmd_tag, VF_BEAN_CMD_CONNECT);
+            assert_eq!(cmd.target_mac, [0x00, 0x7F, 0x1D, 0x3E, 0x9F, 0x4F]);
+
+            assert_eq!(
+                vf_bean_on_connected(bean, periph_c.as_ptr(), 20, 1_500),
+                VF_OK
+            );
+            assert_eq!(vf_bean_on_mtu_updated(bean, 247, 1_520), VF_OK);
+            assert_eq!(
+                vf_bean_poll_transport_cmd(bean, &mut cmd, payload.as_mut_ptr(), payload.len()),
+                VF_OK
+            );
+            assert_eq!(cmd.cmd_tag, VF_BEAN_CMD_WRITE_GATT);
+            assert_eq!((payload[5], payload[6]), (0x01, 0x01));
+
+            let info_bytes = decode_hex(REAL_0488_INFO_FALSE_HEX);
+            assert_eq!(
+                vf_bean_on_gatt_notify(bean, info_bytes.as_ptr(), info_bytes.len(), 1_550),
+                VF_OK
+            );
+
+            assert_eq!(
+                vf_bean_poll_transport_cmd(bean, &mut cmd, ptr::null_mut(), 0),
+                VF_ERR_BUFFER_TOO_SMALL
+            );
+            assert_eq!(cmd.payload_len, 75);
+            assert_eq!(
+                vf_bean_poll_transport_cmd(bean, &mut cmd, payload.as_mut_ptr(), payload.len()),
+                VF_OK
+            );
+            assert_eq!((payload[5], payload[6]), (0x2E, 0x01));
+        }
+
+        let mut dev_scalar = [0_u8; 32];
+        dev_scalar[31] = 0x09;
+        let host_pub = &payload[9..74];
+        let (dev_pub, dev_shared, session_key) = compute_ecdh_for_ffi(&dev_scalar, host_pub);
+
+        unsafe {
+            let hs_reply = rx_frame(
+                0x01,
+                0x2E,
+                0x01,
+                &[dev_pub.as_slice(), dev_shared.as_slice()].concat(),
+            );
+            assert_eq!(
+                vf_bean_on_gatt_notify(bean, hs_reply.as_ptr(), hs_reply.len(), 1_600),
+                VF_OK
+            );
+            let mut cmd = VfBeanTransportCmd::default();
+            assert_eq!(
+                vf_bean_poll_transport_cmd(bean, &mut cmd, payload.as_mut_ptr(), payload.len()),
+                VF_OK
+            );
+            assert_eq!((payload[5], payload[6]), (0x1B, 0x0E));
+
+            let empty_1b = rx_frame(0x01, 0x1B, 0x0E, &[]);
+            assert_eq!(
+                vf_bean_on_gatt_notify(bean, empty_1b.as_ptr(), empty_1b.len(), 1_620),
+                VF_OK
+            );
+            assert_eq!(
+                vf_bean_poll_transport_cmd(bean, &mut cmd, payload.as_mut_ptr(), payload.len()),
+                VF_OK
+            );
+            assert_eq!((payload[5], payload[6]), (0x1A, 0x0E));
+            let empty_1a = rx_frame(0x01, 0x1A, 0x0E, &[]);
+            assert_eq!(
+                vf_bean_on_gatt_notify(bean, empty_1a.as_ptr(), empty_1a.len(), 1_640),
+                VF_OK
+            );
+
+            let mut status = VfBeanDriveOutcome::default();
+            assert_eq!(vf_bean_get_status(bean, &mut status), VF_OK);
+            assert_eq!(status.phase_tag, VF_BEAN_PHASE_READY_IDLE);
+            assert_eq!(status.bean_battery_pct, 100);
+            assert_eq!(status.case_battery_pct, 80);
+            assert_eq!(
+                CStr::from_ptr(status.paired_mac_utf8.as_ptr())
+                    .to_str()
+                    .unwrap(),
+                "00:7F:1D:3E:9F:4F"
+            );
+            assert_eq!(
+                CStr::from_ptr(status.firmware_utf8.as_ptr())
+                    .to_str()
+                    .unwrap(),
+                "04.88"
+            );
+
+            assert_eq!(vf_session_trigger_down(session, 2_000, ptr::null()), VF_OK);
+            assert_eq!(
+                vf_bean_drive_session(bean, session, true, 2_000, &mut status),
+                VF_OK
+            );
+            assert_eq!(status.phase_tag, VF_BEAN_PHASE_STARTING_STREAM);
+            assert_eq!(
+                vf_bean_poll_transport_cmd(bean, &mut cmd, payload.as_mut_ptr(), payload.len()),
+                VF_OK
+            );
+            assert_eq!((payload[5], payload[6], payload[9]), (0x18, 0x82, 0x01));
+
+            let file_id: u32 = 1_736_111_222;
+            let rec_notify = rx_frame(0x01, 0x1A, 0x06, &file_id.to_le_bytes());
+            assert_eq!(
+                vf_bean_on_gatt_notify(bean, rec_notify.as_ptr(), rec_notify.len(), 2_050),
+                VF_OK
+            );
+            assert_eq!(
+                vf_bean_poll_transport_cmd(bean, &mut cmd, payload.as_mut_ptr(), payload.len()),
+                VF_OK
+            );
+            assert_eq!((payload[5], payload[6]), (0x1A, 0x07));
+
+            let file_key = [0xAB_u8; 32];
+            let file_nonce = [0xCD_u8; 16];
+            let session_nonce = [0xEF_u8; 16];
+            let mut key_mat = Vec::from(&b"soundcored3200"[..]);
+            key_mat.extend_from_slice(&file_key);
+            let wrapped = voxflow_bean::aes_256_ctr_apply(&session_key, &session_nonce, &key_mat);
+            let mut head_payload = Vec::with_capacity(87);
+            head_payload.extend_from_slice(&file_id.to_le_bytes());
+            head_payload.extend_from_slice(&u32::MAX.to_le_bytes());
+            head_payload.extend_from_slice(&file_nonce);
+            head_payload.extend_from_slice(&wrapped);
+            head_payload.extend_from_slice(&session_nonce);
+            head_payload.push(0);
+            let head_rx = rx_frame(0x01, 0x1A, 0x07, &head_payload);
+            assert_eq!(
+                vf_bean_on_gatt_notify(bean, head_rx.as_ptr(), head_rx.len(), 2_080),
+                VF_OK
+            );
+
+            let opus_plain = decode_hex(REAL_0488_OPUS_HEX);
+            let slice_iv = voxflow_bean::audio_slice_iv(&file_nonce, 0).unwrap();
+            let slice_ct = voxflow_bean::aes_256_ctr_apply(&file_key, &slice_iv, &opus_plain);
+            let mut slice_unit = Vec::with_capacity(166);
+            slice_unit.extend_from_slice(&0_u32.to_le_bytes());
+            slice_unit.push(0x02);
+            slice_unit.extend_from_slice(&slice_ct);
+            slice_unit.push(0);
+            let slice_rx = rx_frame(0x01, 0x1A, 0x08, &slice_unit);
+            assert_eq!(
+                vf_bean_on_gatt_notify(bean, slice_rx.as_ptr(), slice_rx.len(), 2_100),
+                VF_OK
+            );
+
+            assert_eq!(
+                vf_bean_drive_session(bean, session, true, 2_110, &mut status),
+                VF_OK
+            );
+            assert_eq!(status.phase_tag, VF_BEAN_PHASE_STREAMING_LIVE);
+            assert!(status.bean_capturing_audio);
+            assert_eq!(pcm_counter, 320);
+
+            assert_eq!(vf_bean_unpair(bean, 3_000), VF_OK);
+            assert_eq!(vf_bean_get_status(bean, &mut status), VF_OK);
+            assert_eq!(status.phase_tag, VF_BEAN_PHASE_UNPAIRED);
+
+            vf_bean_destroy(bean);
+            vf_session_destroy(session);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn compute_ecdh_for_ffi(
+        dev_scalar: &[u8; 32],
+        host_pub: &[u8],
+    ) -> ([u8; 65], [u8; 32], [u8; 32]) {
+        let dev_kp = voxflow_bean::P256KeyPair::from_secret_bytes(dev_scalar).unwrap();
+        let dev_pub = dev_kp.public_key_bytes();
+        let shared = dev_kp.diffie_hellman_raw(host_pub).unwrap();
+        let session_key = voxflow_bean::derive_hkdf_key(&shared);
+        (dev_pub, *shared, session_key)
+    }
 }

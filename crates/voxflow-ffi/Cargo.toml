@@ -12,6 +12,7 @@ crate-type = ["rlib", "staticlib", "cdylib"]
 [dependencies]
 voxflow-types.workspace = true
 voxflow-core.workspace = true
+voxflow-bean.workspace = true
 voxflow-ctx.workspace = true
 voxflow-dict.workspace = true
 voxflow-polish.workspace = true

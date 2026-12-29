@@ -3,6 +3,7 @@
 //! Canonical shared domain types, session statechart contracts, hardware profiles,
 //! and pure boundary traits for VoxFlow.
 
+pub mod bean;
 pub mod error;
 pub mod hardware;
 pub mod primitives;
@@ -10,6 +11,10 @@ pub mod session;
 pub mod speech_polish;
 pub mod traits;
 
+pub use bean::{
+    BeanBindingCredentials, BeanCaptureMode, BeanMac, BeanPairingRecord, BeanPhaseTag,
+    BeanTelemetry,
+};
 pub use error::{VoxError, VoxResult};
 pub use hardware::{
     AppleAneCaps, ComputeBackend, CpuArch, HardwareCapabilities, HardwareTier, PlatformOs,

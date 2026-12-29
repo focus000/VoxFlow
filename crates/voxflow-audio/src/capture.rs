@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "cpal-backend")]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use voxflow_types::{Decibels, Millis, SampleRateHz, VoxError, VoxResult};
 
@@ -112,6 +113,7 @@ impl MockAudioSource {
 pub struct AudioCaptureEngine {
     kind: CaptureBackendKind,
     front_end: Arc<SharedAudioFrontEnd>,
+    #[cfg(feature = "cpal-backend")]
     _stream: Option<cpal::Stream>,
     mock: Option<Mutex<MockAudioSource>>,
 }
@@ -121,23 +123,42 @@ impl AudioCaptureEngine {
     /// if the host has no input device or soundcard driver (such as headless CI containers).
     pub fn open_default_or_mock(pre_roll: Millis) -> VoxResult<Self> {
         let front_end = SharedAudioFrontEnd::try_new(pre_roll)?;
-        match Self::try_open_cpal(Arc::clone(&front_end)) {
-            Ok((device_name, stream)) => Ok(Self {
-                kind: CaptureBackendKind::HardwareCpal { device_name },
-                front_end,
-                _stream: Some(stream),
-                mock: None,
-            }),
-            Err(reason) => {
-                let mock =
-                    MockAudioSource::try_new(Arc::clone(&front_end), SampleRateHz::PCM_16KHZ, 1)?;
-                Ok(Self {
-                    kind: CaptureBackendKind::HeadlessMock { reason },
+        #[cfg(feature = "cpal-backend")]
+        {
+            match Self::try_open_cpal(Arc::clone(&front_end)) {
+                Ok((device_name, stream)) => Ok(Self {
+                    kind: CaptureBackendKind::HardwareCpal { device_name },
                     front_end,
-                    _stream: None,
-                    mock: Some(Mutex::new(mock)),
-                })
+                    _stream: Some(stream),
+                    mock: None,
+                }),
+                Err(reason) => {
+                    let mock = MockAudioSource::try_new(
+                        Arc::clone(&front_end),
+                        SampleRateHz::PCM_16KHZ,
+                        1,
+                    )?;
+                    Ok(Self {
+                        kind: CaptureBackendKind::HeadlessMock { reason },
+                        front_end,
+                        _stream: None,
+                        mock: Some(Mutex::new(mock)),
+                    })
+                }
             }
+        }
+        #[cfg(not(feature = "cpal-backend"))]
+        {
+            let _ = &front_end.device_lost;
+            let mock =
+                MockAudioSource::try_new(Arc::clone(&front_end), SampleRateHz::PCM_16KHZ, 1)?;
+            Ok(Self {
+                kind: CaptureBackendKind::HeadlessMock {
+                    reason: "cpal-backend feature disabled".to_owned(),
+                },
+                front_end,
+                mock: Some(Mutex::new(mock)),
+            })
         }
     }
 
@@ -160,6 +181,7 @@ impl AudioCaptureEngine {
         Ok(guard.push_interleaved(samples))
     }
 
+    #[cfg(feature = "cpal-backend")]
     fn try_open_cpal(front_end: Arc<SharedAudioFrontEnd>) -> Result<(String, cpal::Stream), String> {
         let host = cpal::default_host();
         let candidates = Self::candidate_input_devices(&host)?;
@@ -177,6 +199,7 @@ impl AudioCaptureEngine {
         Err(last_err)
     }
 
+    #[cfg(feature = "cpal-backend")]
     fn candidate_input_devices(host: &cpal::Host) -> Result<Vec<(String, cpal::Device)>, String> {
         let requested = std::env::var("VOXFLOW_AUDIO_DEVICE")
             .ok()
@@ -269,6 +292,7 @@ impl AudioCaptureEngine {
         Ok(ordered)
     }
 
+    #[cfg(feature = "cpal-backend")]
     fn select_input_config(
         device: &cpal::Device,
     ) -> Result<(cpal::SampleFormat, cpal::StreamConfig), String> {
@@ -344,6 +368,7 @@ impl AudioCaptureEngine {
         Ok((fmt, fallback.into()))
     }
 
+    #[cfg(feature = "cpal-backend")]
     fn try_open_device(
         device: &cpal::Device,
         _device_name: &str,

@@ -10,6 +10,7 @@ members = [
     "crates/voxflow-dict",
     "crates/voxflow-polish",
     "crates/voxflow-core",
+    "crates/voxflow-bean",
     "crates/voxflow-ffi",
     "crates/voxflow-bench",
     "platforms/linux/voxflow-linux-daemon",
@@ -31,6 +32,7 @@ voxflow-ctx = { path = "crates/voxflow-ctx" }
 voxflow-dict = { path = "crates/voxflow-dict" }
 voxflow-polish = { path = "crates/voxflow-polish" }
 voxflow-core = { path = "crates/voxflow-core" }
+voxflow-bean = { path = "crates/voxflow-bean" }
 voxflow-ffi = { path = "crates/voxflow-ffi" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

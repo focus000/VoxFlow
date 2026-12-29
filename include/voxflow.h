@@ -18,6 +18,27 @@ extern "C" {
 /** Fixed UTF-8 byte capacity of `VfHudSnapshot` timer and badge labels (always NUL-terminated). */
 #define VF_HUD_LABEL_BUF_CAP 16u
 
+/** Fixed UTF-8 byte capacity of `VfBeanTransportCmd.peripheral_hint` (always NUL-terminated). */
+#define VF_BEAN_PERIPHERAL_HINT_CAP 64u
+
+/** Fixed UTF-8 byte capacity of `VfBeanDriveOutcome.paired_mac_utf8` (always NUL-terminated). */
+#define VF_BEAN_MAC_UTF8_CAP 24u
+
+/** Fixed UTF-8 byte capacity of `VfBeanDriveOutcome.firmware_utf8` (always NUL-terminated). */
+#define VF_BEAN_FIRMWARE_UTF8_CAP 16u
+
+/** Fixed UTF-8 byte capacity of `VfBeanDriveOutcome.status_utf8` (always NUL-terminated). */
+#define VF_BEAN_STATUS_UTF8_CAP 128u
+
+/** Anker Soundcore Work (`D3200`) primary BLE GATT service UUID. */
+#define VF_BEAN_SERVICE_UUID "020cf5da-0000-1000-8000-00805f9b34fb"
+
+/** Anker Soundcore Work (`D3200`) BLE GATT write characteristic UUID (`08 EE` TX). */
+#define VF_BEAN_WRITE_CHAR_UUID "00007777-0000-1000-8000-00805f9b34fb"
+
+/** Anker Soundcore Work (`D3200`) BLE GATT notify characteristic UUID (`09 FF` RX). */
+#define VF_BEAN_NOTIFY_CHAR_UUID "00008888-0000-1000-8000-00805f9b34fb"
+
 /** Negative FFI status codes (`0` = success). */
 enum VfStatusCode {
     VF_OK = 0,
@@ -324,6 +345,12 @@ int32_t vf_session_push_audio(
     uint64_t now_ms
 );
 
+/** Overrides the 9 HUD waveform meter bars (`[0.0, 1.0]`), or clears custom bars when `bars_9` is `NULL`. */
+int32_t vf_session_set_custom_meter_bars(
+    VfSessionHandle *handle,
+    const float *bars_9
+);
+
 /** Executes Two-Stage Undo (`<= 4s`: Stage 1 reverts polished -> raw; Stage 2 deletes raw -> Idle). */
 int32_t vf_session_undo(VfSessionHandle *handle, uint64_t now_ms);
 
@@ -419,6 +446,158 @@ int32_t vf_multilingual_asr_set_hotwords_json(
     VfMultilingualAsrHandle *handle,
     const char *lexicon_json_utf8,
     size_t json_len
+);
+
+/** Opaque handle owning a pure-Rust Anker Soundcore Work (`D3200`) protocol, Opus/DSP, and pairing controller. */
+typedef struct VfBeanHandle VfBeanHandle;
+
+/** Exhaustive Anker Soundcore Work (`D3200`) lifecycle phase tags (`0..=9`). */
+enum VfBeanPhaseTag {
+    VF_BEAN_PHASE_UNPAIRED = 0,
+    VF_BEAN_PHASE_SCANNING = 1,
+    VF_BEAN_PHASE_CONNECTING = 2,
+    VF_BEAN_PHASE_HANDSHAKING = 3,
+    VF_BEAN_PHASE_AWAITING_CASE_BUTTON = 4,
+    VF_BEAN_PHASE_AUTH_LOCKED = 5,
+    VF_BEAN_PHASE_READY_IDLE = 6,
+    VF_BEAN_PHASE_STARTING_STREAM = 7,
+    VF_BEAN_PHASE_STREAMING_LIVE = 8,
+    VF_BEAN_PHASE_DRAINING_TAIL = 9
+};
+
+/** Downward BLE GATT transport command tags emitted by `vf_bean_poll_transport_cmd`. */
+enum VfBeanTransportCmdTag {
+    VF_BEAN_CMD_NONE = 0,
+    VF_BEAN_CMD_START_SCAN = 1,
+    VF_BEAN_CMD_STOP_SCAN = 2,
+    VF_BEAN_CMD_CONNECT = 3,
+    VF_BEAN_CMD_DISCONNECT = 4,
+    VF_BEAN_CMD_WRITE_GATT = 5
+};
+
+/** BLE GATT transport command polled by platform adapters (`CoreBluetooth`, `BlueZ`, `WinRT`). */
+typedef struct VfBeanTransportCmd {
+    uint32_t cmd_tag;
+    uint8_t target_mac[6];
+    char peripheral_hint[VF_BEAN_PERIPHERAL_HINT_CAP];
+    size_t payload_len;
+} VfBeanTransportCmd;
+
+/** Status and session synchronization projection returned by `vf_bean_drive_session` and `vf_bean_get_status`. */
+typedef struct VfBeanDriveOutcome {
+    uint32_t phase_tag;
+    int32_t bean_battery_pct;
+    int32_t case_battery_pct;
+    bool bean_charging;
+    bool case_charging;
+    bool hot_mic_standby;
+    bool bean_capturing_audio;
+    bool button_start_requested;
+    bool button_commit_requested;
+    bool stream_lost;
+    char paired_mac_utf8[VF_BEAN_MAC_UTF8_CAP];
+    char firmware_utf8[VF_BEAN_FIRMWARE_UTF8_CAP];
+    char status_utf8[VF_BEAN_STATUS_UTF8_CAP];
+} VfBeanDriveOutcome;
+
+/** Creates a `VfBeanHandle` backed by `bean_pairing_v1.json` in `storage_dir_utf8` (auto-default when `NULL` or empty). */
+int32_t vf_bean_create(
+    const char *storage_dir_utf8,
+    VfBeanHandle **out_handle
+);
+
+/** Destroys `handle` (`NULL`-safe). */
+void vf_bean_destroy(VfBeanHandle *handle);
+
+/** Starts an 8-second one-click BLE scan to pair with the strongest nearby Anker Soundcore Work (`D3200`). */
+int32_t vf_bean_pair_one_click(
+    VfBeanHandle *handle,
+    uint64_t now_ms
+);
+
+/** Unpairs the stored `D3200`, removes `bean_pairing_v1.json`, and disconnects any active BLE link. */
+int32_t vf_bean_unpair(
+    VfBeanHandle *handle,
+    uint64_t now_ms
+);
+
+/** Enables or disables `HotMicStandby` (`0 ms` pre-roll audio streaming while connected and idle). */
+int32_t vf_bean_set_hot_mic_standby(
+    VfBeanHandle *handle,
+    bool enabled,
+    uint64_t now_ms
+);
+
+/** Imports `d3200-auth.json` or `BeanBindingCredentials` UTF-8 JSON (`accountId` + 64-char `bindingKeyHex`). */
+int32_t vf_bean_import_credentials_json(
+    VfBeanHandle *handle,
+    const char *json_utf8,
+    size_t json_len,
+    uint64_t now_ms
+);
+
+/** Delivers a BLE scan discovery callback (`mfr_ptr` carries combined `[company_id_le_2B || payload]` bytes). */
+int32_t vf_bean_on_discovered(
+    VfBeanHandle *handle,
+    const char *peripheral_id_utf8,
+    const char *local_name_utf8,
+    int16_t rssi,
+    bool service_matched,
+    const uint8_t *mfr_ptr,
+    size_t mfr_len,
+    uint64_t now_ms
+);
+
+/** Notifies that BLE GATT characteristics (`00007777` write and `00008888` notify) are ready. */
+int32_t vf_bean_on_connected(
+    VfBeanHandle *handle,
+    const char *peripheral_id_utf8,
+    size_t max_write_len,
+    uint64_t now_ms
+);
+
+/** Updates the negotiated GATT maximum write payload length (`MTU - 3`). */
+int32_t vf_bean_on_mtu_updated(
+    VfBeanHandle *handle,
+    size_t max_write_len,
+    uint64_t now_ms
+);
+
+/** Notifies that the BLE GATT link disconnected. */
+int32_t vf_bean_on_disconnected(
+    VfBeanHandle *handle,
+    uint64_t now_ms
+);
+
+/** Feeds raw BLE GATT notification bytes received from characteristic `00008888-...`. */
+int32_t vf_bean_on_gatt_notify(
+    VfBeanHandle *handle,
+    const uint8_t *bytes_ptr,
+    size_t bytes_len,
+    uint64_t now_ms
+);
+
+/** Polls the next queued BLE transport command (`VF_BEAN_CMD_NONE` when empty). */
+int32_t vf_bean_poll_transport_cmd(
+    VfBeanHandle *handle,
+    VfBeanTransportCmd *out_cmd,
+    uint8_t *out_payload_buf,
+    size_t payload_cap
+);
+
+/** Advances `D3200` timers, synchronizes capture intent, and pumps `16 kHz` conditioned PCM into `session`. */
+int32_t vf_bean_drive_session(
+    VfBeanHandle *handle,
+    VfSessionHandle *session,
+    bool host_wants_capture,
+    uint64_t now_ms,
+    VfBeanDriveOutcome *out_outcome
+);
+
+/** Reads a non-mutating snapshot of current `D3200` pairing, battery, and phase state into `*out_outcome`. */
+int32_t vf_bean_get_status(
+    const VfBeanHandle *handle,
+    VfBeanDriveOutcome *out_outcome
 );
 
 #ifdef __cplusplus
