@@ -1,6 +1,6 @@
 import AppKit
 @preconcurrency import Carbon.HIToolbox
-import CoreML
+@preconcurrency import CoreML
 import CoreMLANEBridge
 import Foundation
 import RustCoreBridge

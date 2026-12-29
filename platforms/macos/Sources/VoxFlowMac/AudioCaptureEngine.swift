@@ -1,4 +1,5 @@
 @preconcurrency import AVFoundation
+import AppKit
 import AudioToolbox
 import CoreAudio
 import Foundation
