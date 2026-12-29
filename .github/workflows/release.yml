@@ -419,11 +419,24 @@ jobs:
 
       - name: Cache Cargo build artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       - name: Ensure XcodeGen is installed
         run: |
           if ! command -v xcodegen >/dev/null 2>&1; then
-            brew install xcodegen
+            XG_ZIP="${RUNNER_TEMP}/xcodegen.zip"
+            XG_UNPACK="${RUNNER_TEMP}/xcodegen-unpack"
+            XG_PREFIX="${RUNNER_TEMP}/xcodegen-prefix"
+            mkdir -p "${XG_UNPACK}" "${XG_PREFIX}"
+            if curl -fsSL --retry 3 -o "${XG_ZIP}" "https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip" \
+              && unzip -q "${XG_ZIP}" -d "${XG_UNPACK}" \
+              && bash "${XG_UNPACK}/xcodegen/install.sh" "${XG_PREFIX}"; then
+              echo "${XG_PREFIX}/bin" >> "${GITHUB_PATH}"
+              export PATH="${XG_PREFIX}/bin:${PATH}"
+            else
+              HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
+            fi
           fi
           xcodegen --version
           xcodebuild -version
