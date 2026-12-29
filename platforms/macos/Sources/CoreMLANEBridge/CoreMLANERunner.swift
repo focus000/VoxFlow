@@ -111,9 +111,9 @@ public struct ANERuntimeStatus: Sendable, Equatable {
         case .warmingUpCoreMLANE:
             return "Engine: \(chipGeneration.rawValue) CoreML ANE · Preparing Neural Engine…"
         case .coremlANE:
-            return "Engine: \(chipGeneration.rawValue) CoreML ANE · SenseVoiceSmall INT8 (100% Local)"
+            return "Engine: \(chipGeneration.rawValue) CoreML ANE · SenseVoiceSmall + Qwen3-0.6B (100% Local)"
         case .ncnnSIMD:
-            return "Engine: ncnn SIMD · SenseVoiceSmall INT8 (100% Local)"
+            return "Engine: ncnn SIMD · SenseVoiceSmall + Qwen3-0.6B INT8 (100% Local)"
         case .speechFrameworkFallback:
             return "Engine: On-Device Speech · Apple Speech (100% Local)"
         }
@@ -233,7 +233,15 @@ public final class CoreMLANERunner: @unchecked Sendable {
         "silero-vad-unified-256ms-v6.2.1.mlmodelc/metadata.json",
         "silero-vad-unified-256ms-v6.2.1.mlmodelc/model.mil",
         "silero-vad-unified-256ms-v6.2.1.mlmodelc/weights/weight.bin",
-        "vocab.json"
+        "vocab.json",
+        "qwen3-0.6b-ane/vocab.json",
+        "qwen3-0.6b-ane/merges.txt",
+        "qwen3-0.6b-ane/qwen_embeddings.mlmodelc/coremldata.bin",
+        "qwen3-0.6b-ane/qwen_embeddings.mlmodelc/weights/weight.bin",
+        "qwen3-0.6b-ane/qwen_FFN_PF_lut6_chunk_01of01.mlmodelc/coremldata.bin",
+        "qwen3-0.6b-ane/qwen_FFN_PF_lut6_chunk_01of01.mlmodelc/weights/weight.bin",
+        "qwen3-0.6b-ane/qwen_lm_head_lut6.mlmodelc/coremldata.bin",
+        "qwen3-0.6b-ane/qwen_lm_head_lut6.mlmodelc/weights/weight.bin"
     ]
 
     public let hardwareProfile: ANEHardwareProfile
@@ -285,6 +293,8 @@ public final class CoreMLANERunner: @unchecked Sendable {
     private var finalASRModels: [FinalASRWindowBucket: MLModel] = [:]
     private var editTaggerModels: [PolishTokenBucket: MLModel] = [:]
     private var polishSLMModels: [PolishTokenBucket: MLModel] = [:]
+    private var qwenANEEngineBox: AnyObject?
+    private var qwenANELoadFailed: Bool = false
     private var multilingualASRHandle: OpaquePointer?
     private var cachedHotwordsJSON: String = ""
     private var fallbackSpeechRecognizer: SFSpeechRecognizer?
@@ -451,21 +461,22 @@ public final class CoreMLANERunner: @unchecked Sendable {
             contentsOf: compiledModelURL,
             configuration: configuration
         )
+        let fnName = configuration.functionName ?? "main"
         guard case let .program(program) = computePlan.modelStructure,
-              let mainFunction = program.functions["main"]
+              let targetFunction = program.functions[fnName] ?? program.functions["main"] ?? program.functions.values.first
         else {
             return (0, 0)
         }
         var aneOpCount = 0
         var scheduledOpCount = 0
-        for op in mainFunction.block.operations {
+        for op in targetFunction.block.operations {
             guard let usage = computePlan.deviceUsage(for: op) else { continue }
             scheduledOpCount += 1
             if case .neuralEngine = usage.preferred {
                 aneOpCount += 1
             }
         }
-        let totalOpCount = scheduledOpCount > 0 ? scheduledOpCount : mainFunction.block.operations.count
+        let totalOpCount = scheduledOpCount > 0 ? scheduledOpCount : targetFunction.block.operations.count
         return (aneOpCount, totalOpCount)
     }
 
@@ -957,7 +968,38 @@ public final class CoreMLANERunner: @unchecked Sendable {
         guard !trimmedRaw.isEmpty, !isSecureField else { return "" }
 
         let profile = ANEPolishProfile(rawValue: profileTag) ?? .proseDocument
+        let shouldRunSLM = Array(trimmedRaw.utf8).withUnsafeBufferPointer { buf -> Bool in
+            guard let base = buf.baseAddress else { return false }
+            return base.withMemoryRebound(to: CChar.self, capacity: buf.count) { ptr in
+                vf_should_invoke_slm_polish(ptr, buf.count, profileTag, isSecureField)
+            }
+        }
         return aneSerialQueue.sync {
+            #if arch(arm64)
+            if #available(macOS 15.0, *),
+               shouldRunSLM,
+               hardwareProfile.supportsTier3SpeculativeSLM,
+               Self.hostHasNeuralEngineComputeDevice
+            {
+                if let qwenEngine = ensureQwenANEEngineLocked() {
+                    let maxTokens = (profile == .selectedTextCommand) ? 128 : 96
+                    let budgetMs: UInt64 = (profile == .selectedTextCommand) ? 3_500 : 2_000
+                    if let result = try? qwenEngine.rewrite(
+                        rawText: trimmedRaw,
+                        profile: profile,
+                        selectedText: selectedText,
+                        maxNewTokens: maxTokens,
+                        budgetMillis: budgetMs,
+                        useFrozenProfileState: true
+                    ),
+                    !result.text.isEmpty
+                    {
+                        return result.text
+                    }
+                }
+            }
+            #endif
+
             let approxTokenCount = max(1, trimmedRaw.utf8.count / 3)
             let bucket = PolishTokenBucket.select(forTokenCount: min(approxTokenCount, PolishTokenBucket.tokens256.rawValue))
 
@@ -993,6 +1035,36 @@ public final class CoreMLANERunner: @unchecked Sendable {
             }
 
             return ""
+        }
+    }
+
+    @available(macOS 15.0, *)
+    private func ensureQwenANEEngineLocked() -> CoreMLQwenANEEngine? {
+        guard speechOverride == nil else {
+            return nil
+        }
+        if let existing = qwenANEEngineBox as? CoreMLQwenANEEngine {
+            return existing
+        }
+        guard !qwenANELoadFailed else {
+            return nil
+        }
+        let dir = activeModelDirectoryLocked()
+        guard CoreMLQwenANEEngine.hasCompleteBundle(at: dir) else {
+            return nil
+        }
+        do {
+            let loaded = try CoreMLQwenANEEngine(
+                coremlRootDirectory: dir,
+                computeUnits: hardwareProfile.mlComputeUnits
+            )
+            qwenANEEngineBox = loaded
+            logger.info("Loaded CoreML ANE Qwen3-0.6B-LUT6 SLM engine")
+            return loaded
+        } catch {
+            qwenANELoadFailed = true
+            logger.error("Failed loading CoreML ANE Qwen3-0.6B-LUT6: \(error.localizedDescription, privacy: .public)")
+            return nil
         }
     }
 
@@ -1653,6 +1725,15 @@ public final class CoreMLANERunner: @unchecked Sendable {
                     tryLoadPolishSLMBucketLocked(bucket)
                 }
             }
+            #if arch(arm64)
+            if #available(macOS 15.0, *),
+               speechOverride == nil,
+               hardwareProfile.supportsTier3SpeculativeSLM,
+               Self.hostHasNeuralEngineComputeDevice
+            {
+                _ = ensureQwenANEEngineLocked()
+            }
+            #endif
 
             warmupPhaseBox.withLock { $0 = .finished }
 
@@ -2208,6 +2289,11 @@ public final class CoreMLANERunner: @unchecked Sendable {
         finalASRModels.removeAll()
         editTaggerModels.removeAll()
         polishSLMModels.removeAll()
+        if #available(macOS 15.0, *), let qwen = qwenANEEngineBox as? CoreMLQwenANEEngine {
+            qwen.evictStates()
+        }
+        qwenANEEngineBox = nil
+        qwenANELoadFailed = false
         pingPongPools.removeAll()
         warmupPhaseBox.withLock { $0 = .notStarted }
         if let handle = multilingualASRHandle {

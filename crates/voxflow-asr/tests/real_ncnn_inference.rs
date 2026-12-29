@@ -112,9 +112,16 @@ fn dual_path_zipformer_and_sensevoice_transcribe_real_wavs_under_80ms() {
     let zh_wav =
         PcmWav::read_from_path(&bundles.models_root.join("sense-voice-int8/test_wavs/zh.wav"))
             .expect("read zh.wav");
-    let short_yue_wav =
-        PcmWav::read_from_path(&bundles.models_root.join("sense-voice-int8/test_wavs/yue-11.wav"))
-            .expect("read yue-11.wav");
+    let yue11_path = bundles.models_root.join("sense-voice-int8/test_wavs/yue-11.wav");
+    let short_speech_wav = if yue11_path.is_file() {
+        PcmWav::read_from_path(&yue11_path).expect("read yue-11.wav")
+    } else {
+        let take = zh_wav.samples.len().min(43_040);
+        PcmWav {
+            sample_rate: zh_wav.sample_rate,
+            samples: zh_wav.samples[..take].to_vec(),
+        }
+    };
 
     let mut en_partials = Vec::new();
     for chunk in en_wav.samples.chunks(1_280) {
@@ -143,13 +150,17 @@ fn dual_path_zipformer_and_sensevoice_transcribe_real_wavs_under_80ms() {
     );
     let en_lower = en_final.text.to_lowercase();
     assert!(
-        en_lower.contains("tribal") || en_lower.contains("boy") || en_lower.contains("pieces"),
+        en_lower.contains("chief")
+            && en_lower.contains("boy")
+            && en_lower.contains("pieces")
+            && en_lower.contains("gold"),
         "unexpected English SenseVoice transcript: '{}'",
         en_final.text
     );
-    assert!(
-        matches!(en_final.detected_language.as_deref(), Some("en" | "yue")),
-        "expected detected_language tag from SenseVoice, got {:?}",
+    assert_eq!(
+        en_final.detected_language.as_deref(),
+        Some("en"),
+        "expected English detected_language tag from SenseVoice, got {:?}",
         en_final.detected_language
     );
     assert!(!en_final.tokens.is_empty());
@@ -207,6 +218,27 @@ fn dual_path_zipformer_and_sensevoice_transcribe_real_wavs_under_80ms() {
     assert!(!obama_tx.text.is_empty(), "Obama speech window transcript must be non-empty");
     assert!(!lei_tx.text.is_empty(), "Lei Jun speech window transcript must be non-empty");
 
+    let obama_35s_start = (obama_sec * 16_000).min(obama_wav.samples.len());
+    let obama_35s_end = (obama_35s_start + 16_000 * 35).min(obama_wav.samples.len());
+    if obama_35s_end > obama_35s_start + 480_000 {
+        let mut long_sv =
+            NcnnSpeechEngine::sense_voice_only(profile.clone(), &bundles).expect("load long sv");
+        long_sv.set_language_id(voxflow_ncnn_sys::VF_LANG_EN);
+        long_sv
+            .push_audio(
+                &obama_wav.samples[obama_35s_start..obama_35s_end],
+                obama_wav.sample_rate,
+            )
+            .expect("push 35s Obama speech window");
+        let long_tx = long_sv.finish_utterance().expect("decode 35s multi-chunk Obama speech");
+        println!("[Obama 35s multi-chunk] '{}'", long_tx.text);
+        assert!(
+            long_tx.text.split_whitespace().count() >= 25,
+            "expected multi-chunk >30s SenseVoice transcript with >=25 words, got '{}'",
+            long_tx.text
+        );
+    }
+
     engine
         .set_hotwords(&[
             LexiconEntry::simple("开放"),
@@ -258,7 +290,7 @@ fn dual_path_zipformer_and_sensevoice_transcribe_real_wavs_under_80ms() {
         NcnnSpeechEngine::sense_voice_only(profile.clone(), &bundles).expect("load sense_voice_only");
 
     sv_only
-        .push_audio(&short_yue_wav.samples, short_yue_wav.sample_rate)
+        .push_audio(&short_speech_wav.samples, short_speech_wav.sample_rate)
         .unwrap();
     let warm_short = sv_only.finish_utterance().unwrap();
     assert!(!warm_short.text.is_empty());
@@ -270,7 +302,7 @@ fn dual_path_zipformer_and_sensevoice_transcribe_real_wavs_under_80ms() {
 
     for _ in 0..trials {
         sv_only
-            .push_audio(&short_yue_wav.samples, short_yue_wav.sample_rate)
+            .push_audio(&short_speech_wav.samples, short_speech_wav.sample_rate)
             .unwrap();
         let t0 = Instant::now();
         let tx = sv_only.finish_utterance().unwrap();
@@ -287,7 +319,7 @@ fn dual_path_zipformer_and_sensevoice_transcribe_real_wavs_under_80ms() {
         assert_eq!(tx_zh.text, zh_final.text);
     }
 
-    let short_dur_s = short_yue_wav.samples.len() as f64 / 16_000.0;
+    let short_dur_s = short_speech_wav.samples.len() as f64 / 16_000.0;
     let zh_dur_s = zh_wav.samples.len() as f64 / 16_000.0;
 
     let short_med_ms = median_us(&mut short_lat_us);

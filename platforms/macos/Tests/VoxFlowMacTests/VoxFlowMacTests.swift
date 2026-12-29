@@ -844,7 +844,7 @@ struct MacMultilingualASRTests {
         #expect(runner.isMultilingualASRActive)
         #expect(!runner.isCoreMLANEActive)
         #expect(runner.runtimeStatus.backendKind == .ncnnSIMD)
-        #expect(runner.runtimeStatus.menuBarSummary == "Engine: ncnn SIMD · SenseVoiceSmall INT8 (100% Local)")
+        #expect(runner.runtimeStatus.menuBarSummary == "Engine: ncnn SIMD · SenseVoiceSmall + Qwen3-0.6B INT8 (100% Local)")
 
         let probe = ReentrantCallbackProbe()
         let session = try VoxCoreSession(aneRunner: runner, clientSink: probe)
@@ -1115,14 +1115,14 @@ struct MacCoreMLANESenseVoiceTests {
             chipGeneration: .m3
         )
         #expect(aneStatus.isCoreMLANEActive)
-        #expect(aneStatus.menuBarSummary == "Engine: M3 CoreML ANE · SenseVoiceSmall INT8 (100% Local)")
+        #expect(aneStatus.menuBarSummary == "Engine: M3 CoreML ANE · SenseVoiceSmall + Qwen3-0.6B (100% Local)")
 
         let ncnnStatus = ANERuntimeStatus(
             backendKind: .ncnnSIMD,
             chipGeneration: .intelX86_64
         )
         #expect(!ncnnStatus.isCoreMLANEActive)
-        #expect(ncnnStatus.menuBarSummary == "Engine: ncnn SIMD · SenseVoiceSmall INT8 (100% Local)")
+        #expect(ncnnStatus.menuBarSummary == "Engine: ncnn SIMD · SenseVoiceSmall + Qwen3-0.6B INT8 (100% Local)")
 
         let speechStatus = ANERuntimeStatus(
             backendKind: .speechFrameworkFallback,
@@ -1391,7 +1391,7 @@ struct MacCoreMLANESenseVoiceTests {
             #expect(runner.isCoreMLANEActive)
             #expect(!runner.isCoreMLANEUnavailableOnHost)
             #expect(runner.runtimeStatus.backendKind == .coremlANE)
-            #expect(runner.runtimeStatus.menuBarSummary.contains("CoreML ANE · SenseVoiceSmall INT8 (100% Local)"))
+            #expect(runner.runtimeStatus.menuBarSummary.contains("CoreML ANE · SenseVoiceSmall + Qwen3-0.6B (100% Local)"))
 
             let modelsRoot = Self.resolveTestModelsRoot()
             let zhURL = modelsRoot.appendingPathComponent("sense-voice-int8/test_wavs/zh.wav")
@@ -2095,5 +2095,141 @@ struct MacV017LiveRegressionTests {
         #expect(coordinator.hudSnapshot.state == .notice)
         #expect(coordinator.hudSnapshot.visible)
         #expect(pasteboard.string(forType: .string) == "Ship local macOS and Linux builds.")
+    }
+
+    @Test("Real CoreML ANE Qwen3-0.6B-LUT6: MLComputePlan ANE verification, frozen 64-token MLState parity, SelectedTextCommand translation, and N=5 benchmark")
+    func realCoreMLQwen3ANERewritingComputePlanAndFrozenStateBenchmark() async throws {
+        #if arch(arm64)
+        guard #available(macOS 15.0, *),
+              CoreMLANERunner.hostHasNeuralEngineComputeDevice,
+              let coremlRoot = Self.resolveCoreMLRoot(),
+              CoreMLQwenANEEngine.hasCompleteBundle(at: coremlRoot)
+        else {
+            return
+        }
+
+        let qwenDir = coremlRoot.appendingPathComponent(CoreMLQwenANEEngine.subdirectoryName, isDirectory: true)
+        let ffnURL = qwenDir.appendingPathComponent("qwen_FFN_PF_lut6_chunk_01of01.mlmodelc", isDirectory: true)
+        let lmHeadURL = qwenDir.appendingPathComponent("qwen_lm_head_lut6.mlmodelc", isDirectory: true)
+
+        let inferPlanCfg = MLModelConfiguration()
+        inferPlanCfg.computeUnits = .cpuAndNeuralEngine
+        inferPlanCfg.functionName = "infer"
+        let ffnPlan = try await CoreMLANERunner.inspectANEComputePlan(
+            contentsOf: ffnURL,
+            configuration: inferPlanCfg
+        )
+        let lmPlan = try await CoreMLANERunner.inspectANEComputePlan(
+            contentsOf: lmHeadURL,
+            computeUnits: .cpuAndNeuralEngine
+        )
+        print("[QWEN3-ANE-PLAN] ffn_infer_ane=\(ffnPlan.aneOpCount)/\(ffnPlan.totalOpCount) lm_head_ane=\(lmPlan.aneOpCount)/\(lmPlan.totalOpCount)")
+        #expect(ffnPlan.aneOpCount > 0)
+        #expect(lmPlan.aneOpCount > 0)
+
+        let loadStart = DispatchTime.now().uptimeNanoseconds
+        let engine = try CoreMLQwenANEEngine(coremlRootDirectory: coremlRoot, computeUnits: .cpuAndNeuralEngine)
+        let loadMs = Double(DispatchTime.now().uptimeNanoseconds - loadStart) / 1_000_000.0
+
+        let freshOut = try engine.rewrite(
+            rawText: "把这句话翻译成自然流畅的中文",
+            profile: .selectedTextCommand,
+            selectedText: "Please ship the release binary before Friday noon so the QA team can verify Wayland focus behavior.",
+            maxNewTokens: 64,
+            budgetMillis: 4_000,
+            useFrozenProfileState: false
+        )
+        let frozenFirst = try engine.rewrite(
+            rawText: "把这句话翻译成自然流畅的中文",
+            profile: .selectedTextCommand,
+            selectedText: "Please ship the release binary before Friday noon so the QA team can verify Wayland focus behavior.",
+            maxNewTokens: 64,
+            budgetMillis: 4_000,
+            useFrozenProfileState: true
+        )
+        let frozenSecond = try engine.rewrite(
+            rawText: "把这句话翻译成自然流畅的中文",
+            profile: .selectedTextCommand,
+            selectedText: "Please ship the release binary before Friday noon so the QA team can verify Wayland focus behavior.",
+            maxNewTokens: 64,
+            budgetMillis: 4_000,
+            useFrozenProfileState: true
+        )
+        print("[QWEN3-ANE-PARITY | load=\(String(format: "%.1f", loadMs))ms] fresh='\(freshOut.text)' (prefill=\(Double(freshOut.prefillMicros)/1000.0)ms) | frozen='\(frozenSecond.text)' (prefill=\(Double(frozenSecond.prefillMicros)/1000.0)ms, decode=\(Double(frozenSecond.decodeMicros)/1000.0)ms, gen=\(frozenSecond.generatedTokens))")
+        #expect(!freshOut.text.isEmpty)
+        #expect(Self.containsChineseHanzi(freshOut.text))
+        #expect(freshOut.text == frozenFirst.text)
+        #expect(freshOut.text == frozenSecond.text)
+
+        let bulletsOut = try engine.rewrite(
+            rawText: "Translate this into three concise English bullet points",
+            profile: .selectedTextCommand,
+            selectedText: "我们这套语音输入法完全在本地运行，不需要配置任何大模型服务器。在苹果芯片上我们调用神经网络引擎加速，在 Linux 和 Windows 上我们用 ncnn 驱动显卡推理。",
+            maxNewTokens: 96,
+            budgetMillis: 4_000,
+            useFrozenProfileState: true
+        )
+        print("[QWEN3-ANE-BULLETS] gen=\(bulletsOut.generatedTokens) prefill=\(String(format: "%.1f", Double(bulletsOut.prefillMicros)/1000.0))ms decode=\(String(format: "%.1f", Double(bulletsOut.decodeMicros)/1000.0))ms:\n\(bulletsOut.text)")
+        let lowBullets = bulletsOut.text.lowercased()
+        #expect(lowBullets.contains("local"))
+        #expect(lowBullets.contains("ncnn"))
+        #expect(!bulletsOut.text.contains("<think>"))
+
+        var latenciesMs: [Double] = []
+        var lastRepair = QwenANEGenerationResult(text: "", promptTokens: 0, generatedTokens: 0, prefillMicros: 0, decodeMicros: 0)
+        for _ in 0..<5 {
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            lastRepair = try engine.rewrite(
+                rawText: "呃我们明天下午三点开会吧，不对改成周四上午十点在305会议室",
+                profile: .chatMessaging,
+                selectedText: "",
+                maxNewTokens: 48,
+                budgetMillis: 3_000,
+                useFrozenProfileState: true
+            )
+            latenciesMs.append(Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0)
+        }
+        latenciesMs.sort()
+        let decodeTps = lastRepair.decodeMicros > 0
+            ? Double(max(1, lastRepair.generatedTokens - 1)) / (Double(lastRepair.decodeMicros) / 1_000_000.0)
+            : 0.0
+        print("[QWEN3-ANE-BENCH N=5] implicit_repair median=\(String(format: "%.2f", latenciesMs[2]))ms (range \(String(format: "%.2f", latenciesMs[0]))..\(String(format: "%.2f", latenciesMs[4]))ms, prefill=\(String(format: "%.2f", Double(lastRepair.prefillMicros)/1000.0))ms, decode=\(String(format: "%.2f", Double(lastRepair.decodeMicros)/1000.0))ms, gen=\(lastRepair.generatedTokens), decode_tps=\(String(format: "%.1f", decodeTps))) out='\(lastRepair.text)'")
+        #expect(lastRepair.text.contains("305"))
+
+        let runner = CoreMLANERunner(modelDirectory: coremlRoot)
+        let fastStartNs = DispatchTime.now().uptimeNanoseconds
+        let fastBypass = runner.polishTranscript(
+            rawText: "今天下午三点在305会议室开会",
+            profileTag: ANEPolishProfile.proseDocument.rawValue,
+            selectedText: "",
+            isSecureField: false
+        )
+        let fastBypassMs = Double(DispatchTime.now().uptimeNanoseconds - fastStartNs) / 1_000_000.0
+        #expect(fastBypass.isEmpty)
+        #expect(fastBypassMs < 5.0)
+
+        let politeEmail = runner.polishTranscript(
+            rawText: "把这段话改得礼貌专业一点但意思要明确要求今天内更新",
+            profileTag: ANEPolishProfile.selectedTextCommand.rawValue,
+            selectedText: "你们给的接口文档全是错的，今天不修好我们没法联调。",
+            isSecureField: false
+        )
+        print("[QWEN3-ANE-EVAL23] '\(politeEmail)'")
+        #expect(politeEmail.contains("接口文档"))
+        #expect(politeEmail.contains("今天") || politeEmail.contains("今日") || politeEmail.contains("本日") || politeEmail.contains("当天"))
+        #expect(!politeEmail.contains("全是错的"))
+
+        let mdBullets = runner.polishTranscript(
+            rawText: "translate this into english and format it as three concise markdown bullet points",
+            profileTag: ANEPolishProfile.selectedTextCommand.rawValue,
+            selectedText: "VoxFlow 完全在本地运行，不需要配置任何大模型服务器，并且在苹果芯片上使用神经网络引擎加速，在 Linux 和 Windows 上通过 ncnn 调用显卡加速。",
+            isSecureField: false
+        )
+        print("[QWEN3-ANE-EVAL24]\n\(mdBullets)")
+        let mdLow = mdBullets.lowercased()
+        #expect(mdBullets.contains("- "))
+        #expect(mdLow.contains("local"))
+        #expect(mdLow.contains("ncnn"))
+        #endif
     }
 }

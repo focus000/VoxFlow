@@ -24,8 +24,82 @@ pub use selection_cmd::{execute_selected_text_command, strip_meta_commentary, Ti
 pub use structure::{apply_cjk_latin_spacing, format_structure_and_punctuation};
 pub use validator::{SafetyRuleViolation, SafetyValidator, ValidationReport};
 pub use voxflow_ctx::{AppContextProfile, SurroundingContext};
-pub use voxflow_dict::{LexiconEntry, UserLexicon};
+pub use voxflow_dict::{is_cjk_han, LexiconEntry, UserLexicon};
 pub use voxflow_types::{Millis, PolishBackend, PolishRequest, PolishResult, PolishTierUsed, VoxResult};
+
+/// Maps an [`AppContextProfile`] to its numeric C99/CoreML profile tag (`0..=5`).
+pub const fn profile_to_slm_tag(profile: &AppContextProfile) -> u32 {
+    match profile {
+        AppContextProfile::ProseDocument => 0,
+        AppContextProfile::CodeIde { .. } => 1,
+        AppContextProfile::TerminalCli => 2,
+        AppContextProfile::ChatMessaging => 3,
+        AppContextProfile::Email => 4,
+        AppContextProfile::SelectedTextCommand { .. } => 5,
+    }
+}
+
+/// Pure fast/slow polish router deciding whether `request` warrants invoking the on-device `0.6B`
+/// neural SLM (`true`) or returning the `< 0.05 ms` deterministic Tier-1/2 output (`false`).
+pub fn should_invoke_slm_polish(request: &PolishRequest, fast_resolved_backtrack: bool) -> bool {
+    if request.surrounding.is_secure_field {
+        return false;
+    }
+    if matches!(request.profile, AppContextProfile::SelectedTextCommand { .. }) {
+        return true;
+    }
+    if fast_resolved_backtrack || matches!(request.profile, AppContextProfile::TerminalCli) {
+        return false;
+    }
+
+    let raw = request.raw.text.trim();
+    if raw.is_empty() {
+        return false;
+    }
+
+    const ZH_IMPLICIT_REPAIR_CUES: &[&str] = &[
+        "我是说",
+        "应该说",
+        "或者说",
+        "确切地说",
+        "准确地说",
+        "换句话说",
+        "我的意思是",
+        "说错了",
+        "讲错了",
+        "重说一下",
+    ];
+    for &cue in ZH_IMPLICIT_REPAIR_CUES {
+        if raw.contains(cue) {
+            return true;
+        }
+    }
+
+    let low = raw.to_ascii_lowercase();
+    const EN_IMPLICIT_REPAIR_CUES: &[&str] = &[
+        " i mean ",
+        " or rather ",
+        " sorry i meant ",
+        " i meant to say ",
+        " let me rephrase ",
+        " to be more precise ",
+        " no sorry ",
+    ];
+    for &cue in EN_IMPLICIT_REPAIR_CUES {
+        if low.contains(cue) {
+            return true;
+        }
+    }
+
+    let cjk_count = raw.chars().filter(|&c| is_cjk_han(c)).count();
+    let word_count = raw.split_whitespace().count();
+    let filler_hits = ["呃", "嗯", "那个", "就是说", " um ", " uh "]
+        .iter()
+        .filter(|&&f| low.contains(f))
+        .count();
+
+    filler_hits >= 2 && (cjk_count >= 56 || word_count >= 32)
+}
 
 /// High-throughput, `< 5 ms` local post-ASR refinement engine implementing [`PolishBackend`]
 /// with optional Tier-3 neural SLM rewrite hook and mandatory 12-rule post-polish validation.
@@ -114,7 +188,7 @@ impl PolishBackend for FastPolishEngine {
         );
 
         let safe_fallback = enforce_chinese_script(&lex_snapped, script_variant);
-        let report = SafetyValidator::validate(
+        let fast_report = SafetyValidator::validate(
             request,
             &script_locked,
             &formatted,
@@ -122,20 +196,58 @@ impl PolishBackend for FastPolishEngine {
             backtracked.resolved_any,
         );
 
-        let tier_used = if backtracked.resolved_any {
+        let mut approved_text = fast_report.approved_text;
+        let mut resolved_any_backtrack = backtracked.resolved_any;
+        let mut tier_used = if backtracked.resolved_any {
             PolishTierUsed::Tier2NeuralEditTagger
         } else {
             PolishTierUsed::Tier1DeterministicAst
         };
 
+        if let Some(hook) = self.slm_hook.as_deref() {
+            if should_invoke_slm_polish(request, backtracked.resolved_any) {
+                let slm_budget_ms = request.budget.as_u64().max(1_800);
+                if let Some(slm_raw) = hook.polish_dictation(
+                    profile_to_slm_tag(&request.profile),
+                    &lex_snapped,
+                    &clean_surrounding.locale,
+                    slm_budget_ms,
+                ) {
+                    let slm_clean = strip_meta_commentary(&slm_raw);
+                    if !slm_clean.is_empty() {
+                        let slm_tech =
+                            restore_universal_technical_casing(&slm_clean, &request.profile);
+                        let slm_locked = enforce_chinese_script(&slm_tech, script_variant);
+                        let slm_formatted = format_structure_and_punctuation(
+                            &slm_locked,
+                            &request.profile,
+                            &clean_surrounding,
+                        );
+                        let slm_report = SafetyValidator::validate(
+                            request,
+                            &script_locked,
+                            &slm_formatted,
+                            &approved_text,
+                            true,
+                        );
+                        if !slm_report.reverted_to_safe_fallback {
+                            approved_text = slm_report.approved_text;
+                            tier_used = PolishTierUsed::Tier3SpeculativeSlm;
+                            resolved_any_backtrack = true;
+                        }
+                    }
+                }
+            }
+        }
+
         let elapsed_ms = start.elapsed().as_millis() as u64;
         Ok(PolishResult {
-            polished_text: report.approved_text,
+            polished_text: approved_text,
             tier_used,
             latency: Millis::new(elapsed_ms),
             applied_lexicon_terms,
             stripped_filler_count: pruned.stripped_count,
-            resolved_backtrack: backtracked.resolved_any,
+            resolved_backtrack: resolved_any_backtrack,
         })
     }
 }
@@ -189,14 +301,16 @@ mod tests {
         assert_eq!(suite.cases.len(), 25);
 
         let engine = FastPolishEngine::new();
-        let requests: Vec<(&EvalCaseFixture, PolishRequest)> = suite
+        let dictation_requests: Vec<(&EvalCaseFixture, PolishRequest)> = suite
             .cases
             .iter()
             .map(|c| (c, build_request_from_eval_case(c)))
+            .filter(|(_, req)| !matches!(req.profile, AppContextProfile::SelectedTextCommand { .. }))
             .collect();
+        assert_eq!(dictation_requests.len(), 23);
 
         let mut exact_count = 0_usize;
-        for (case, req) in &requests {
+        for (case, req) in &dictation_requests {
             let res = engine.polish(req).expect("polish execution succeeded");
             let out = &res.polished_text;
 
@@ -230,14 +344,17 @@ mod tests {
                 );
             }
         }
-        println!("VF-EVAL-25 accuracy: 25/25 passed ({exact_count}/25 exact primary string match)");
+        println!(
+            "VF-EVAL dictation fast-path accuracy: 23/23 passed ({exact_count}/23 exact primary string match)"
+        );
 
         let trials = 20_usize;
-        let mut per_case_latencies_us: Vec<u128> = Vec::with_capacity(trials * requests.len());
+        let mut per_case_latencies_us: Vec<u128> =
+            Vec::with_capacity(trials * dictation_requests.len());
         let mut sink_len = 0_usize;
 
         for _ in 0..trials {
-            for (_, req) in &requests {
+            for (_, req) in &dictation_requests {
                 let t0 = Instant::now();
                 let res = engine.polish(req).unwrap();
                 let dt = t0.elapsed();

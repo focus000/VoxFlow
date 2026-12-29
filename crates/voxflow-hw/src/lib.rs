@@ -328,7 +328,7 @@ pub fn select_runtime_profile_with_options(
             enable_tier3_slm: true,
             streaming_model_id: "streaming-zipformer-small".to_owned(),
             final_model_id: "sense-voice-int8".to_owned(),
-            slm_model_id: Some("minicpm4-0.5b-int8".to_owned()),
+            slm_model_id: Some("qwen3-0.6b-int8".to_owned()),
         };
     }
 
@@ -356,7 +356,7 @@ pub fn select_runtime_profile_with_options(
                 enable_tier3_slm: true,
                 streaming_model_id: "streaming-zipformer-small".to_owned(),
                 final_model_id: "sense-voice-int8".to_owned(),
-                slm_model_id: Some("minicpm4-0.5b-int8".to_owned()),
+                slm_model_id: Some("qwen3-0.6b-int8".to_owned()),
             };
         }
     }
@@ -389,6 +389,7 @@ pub fn select_runtime_profile_with_options(
         caps.simd.has_high_throughput_int8_or_fp16() || (p_cores >= 6 && caps.simd.avx_vnni);
     if is_tier_c_simd {
         let has_native_fp16 = caps.simd.avx512_fp16 || caps.simd.neon_fp16;
+        let allow_slm = caps.total_ram_mb >= 7_500;
         return RuntimeProfile {
             tier: HardwareTier::CHighSimdCpu,
             backend: ComputeBackend::NcnnCpuSimd,
@@ -401,10 +402,10 @@ pub fn select_runtime_profile_with_options(
             use_cooperative_matrix: false,
             use_mapped_model_loading: true,
             enable_tier2_tagger: true,
-            enable_tier3_slm: true,
+            enable_tier3_slm: allow_slm,
             streaming_model_id: "streaming-zipformer-small".to_owned(),
             final_model_id: "sense-voice-int8".to_owned(),
-            slm_model_id: Some("minicpm4-0.5b-int8".to_owned()),
+            slm_model_id: allow_slm.then(|| "qwen3-0.6b-int8".to_owned()),
         };
     }
 
@@ -634,7 +635,7 @@ pub fn discover_models_dir() -> VoxResult<PathBuf> {
     })
 }
 
-/// Resolved file paths for Stage-0 Silero VAD, Path-A Streaming Zipformer, and Path-B SenseVoice.
+/// Resolved file paths for Stage-0 Silero VAD, Path-A Streaming Zipformer, Path-B SenseVoice, and Tier-3 Qwen3-0.6B-INT8 SLM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelBundlePaths {
     pub models_root: PathBuf,
@@ -650,6 +651,7 @@ pub struct ModelBundlePaths {
     pub zipformer_joiner_param: PathBuf,
     pub zipformer_joiner_bin: PathBuf,
     pub zipformer_tokens: PathBuf,
+    pub qwen3_slm_dir: PathBuf,
 }
 
 impl ModelBundlePaths {
@@ -675,6 +677,13 @@ impl ModelBundlePaths {
             models_root.join("streaming-zipformer-small")
         };
 
+        let qwen3_slm_dir = profile
+            .slm_model_id
+            .as_deref()
+            .map(|id| models_root.join(id))
+            .filter(|dir| dir.join("qwen3_decoder.ncnn.bin").is_file())
+            .unwrap_or_else(|| models_root.join("qwen3-0.6b-int8"));
+
         Self {
             models_root: models_root.to_path_buf(),
             silero_vad_param: silero_dir.join("silero.ncnn.param"),
@@ -689,7 +698,17 @@ impl ModelBundlePaths {
             zipformer_joiner_param: zf_dir.join("joiner_jit_trace-pnnx.ncnn.param"),
             zipformer_joiner_bin: zf_dir.join("joiner_jit_trace-pnnx.ncnn.bin"),
             zipformer_tokens: zf_dir.join("tokens.txt"),
+            qwen3_slm_dir,
         }
+    }
+
+    /// Returns `true` when all required `Qwen3-0.6B-INT8` `ncnn` files exist on disk.
+    pub fn has_qwen3_slm(&self) -> bool {
+        self.qwen3_slm_dir.join("qwen3_decoder.ncnn.param").is_file()
+            && self.qwen3_slm_dir.join("qwen3_decoder.ncnn.bin").is_file()
+            && self.qwen3_slm_dir.join("qwen3_embed_token.ncnn.bin").is_file()
+            && self.qwen3_slm_dir.join("vocab.txt").is_file()
+            && self.qwen3_slm_dir.join("merges.txt").is_file()
     }
 
     /// Auto-discovers `models/` and resolves all model files for `profile`.

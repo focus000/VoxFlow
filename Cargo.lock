@@ -738,16 +738,17 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "voxflow-asr"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "voxflow-hw",
  "voxflow-ncnn-sys",
+ "voxflow-polish",
  "voxflow-types",
 ]
 
 [[package]]
 name = "voxflow-audio"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "cpal",
  "voxflow-types",
@@ -755,7 +756,7 @@ dependencies = [
 
 [[package]]
 name = "voxflow-bench"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "serde",
  "serde_json",
@@ -772,7 +773,7 @@ dependencies = [
 
 [[package]]
 name = "voxflow-core"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "serde",
  "voxflow-types",
@@ -780,14 +781,14 @@ dependencies = [
 
 [[package]]
 name = "voxflow-ctx"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "voxflow-types",
 ]
 
 [[package]]
 name = "voxflow-dict"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "serde",
  "serde_json",
@@ -796,7 +797,7 @@ dependencies = [
 
 [[package]]
 name = "voxflow-ffi"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "serde_json",
  "voxflow-asr",
@@ -810,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "voxflow-hw"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "voxflow-ncnn-sys",
  "voxflow-types",
@@ -818,7 +819,7 @@ dependencies = [
 
 [[package]]
 name = "voxflow-linux-daemon"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "cc",
  "libc",
@@ -838,14 +839,14 @@ dependencies = [
 
 [[package]]
 name = "voxflow-ncnn-sys"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "voxflow-types",
 ]
 
 [[package]]
 name = "voxflow-polish"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "serde",
  "serde_json",
@@ -856,7 +857,7 @@ dependencies = [
 
 [[package]]
 name = "voxflow-types"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "serde",
  "serde_json",

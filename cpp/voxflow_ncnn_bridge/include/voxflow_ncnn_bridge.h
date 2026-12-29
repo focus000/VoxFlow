@@ -23,6 +23,13 @@ extern "C" {
 #define VF_LANG_JA 11
 #define VF_LANG_KO 12
 
+#define VF_SLM_PROFILE_PROSE_DOCUMENT 0u
+#define VF_SLM_PROFILE_CODE_IDE 1u
+#define VF_SLM_PROFILE_TERMINAL_CLI 2u
+#define VF_SLM_PROFILE_CHAT_MESSAGING 3u
+#define VF_SLM_PROFILE_EMAIL 4u
+#define VF_SLM_PROFILE_SELECTED_TEXT_COMMAND 5u
+
 /// Returns the thread-local UTF-8 error message from the most recent failed FFI call.
 const char* vf_ncnn_last_error(void);
 
@@ -234,6 +241,43 @@ int32_t vf_zipformer_decode_full(
     uint32_t sample_rate_hz,
     uint8_t apply_hotwords,
     vf_transcript_view_t* out_view
+);
+
+typedef struct vf_slm_handle vf_slm_handle_t;
+
+/// Model directory and execution options for local `Qwen3-0.6B-INT8` `ncnn` SLM polishing and rewriting.
+typedef struct vf_slm_config_t {
+    const char* model_dir;
+    vf_ncnn_exec_options_t opt;
+} vf_slm_config_t;
+
+/// Borrowed UTF-8 generation view and micro-stage timing telemetry owned by `vf_slm_handle_t`.
+typedef struct vf_slm_view_t {
+    const char* text_utf8;
+    size_t text_len;
+    uint32_t prompt_tokens;
+    uint32_t generated_tokens;
+    uint64_t prefill_us;
+    uint64_t decode_us;
+} vf_slm_view_t;
+
+/// Loads `Qwen3-0.6B-INT8` decoder weights, memory-mapped BF16 shared embeddings, and Byte-Level BPE tables.
+int32_t vf_slm_create(const vf_slm_config_t* config, vf_slm_handle_t** out_handle);
+
+/// Releases all resources owned by a `vf_slm_handle_t`.
+void vf_slm_destroy(vf_slm_handle_t* handle);
+
+/// Executes deterministic non-thinking `Qwen3-0.6B-INT8` polish or `SelectedTextCommand` transformation using frozen per-profile KV snapshots.
+int32_t vf_slm_rewrite(
+    vf_slm_handle_t* handle,
+    uint32_t profile_tag,
+    const char* raw_text_utf8,
+    size_t raw_text_len,
+    const char* selected_text_utf8,
+    size_t selected_text_len,
+    uint32_t max_new_tokens,
+    uint64_t budget_ms,
+    vf_slm_view_t* out_view
 );
 
 #ifdef __cplusplus

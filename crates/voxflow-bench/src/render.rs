@@ -176,6 +176,8 @@ pub fn render_eval_25(report: &Eval25Report) -> String {
         let range = format!("{:.3}..{:.3}", c.latency.min_ms, c.latency.max_ms);
         let status = if c.exact_match && c.semantic_match {
             "EXACT"
+        } else if c.semantic_match {
+            "SEMANTIC"
         } else {
             "FAIL"
         };

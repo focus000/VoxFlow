@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -92,28 +92,35 @@ pub fn run_hw_probe(probe_trials: usize) -> VoxResult<HwProbeReport> {
     };
 
     let bundle = ModelBundlePaths::auto_discover(&production_profile)?;
-    let audited_specs: [(&str, &Path); 12] = [
-        ("silero_vad.param", &bundle.silero_vad_param),
-        ("silero_vad.bin", &bundle.silero_vad_bin),
-        ("zipformer_encoder.param", &bundle.zipformer_encoder_param),
-        ("zipformer_encoder.bin", &bundle.zipformer_encoder_bin),
-        ("zipformer_decoder.param", &bundle.zipformer_decoder_param),
-        ("zipformer_decoder.bin", &bundle.zipformer_decoder_bin),
-        ("zipformer_joiner.param", &bundle.zipformer_joiner_param),
-        ("zipformer_joiner.bin", &bundle.zipformer_joiner_bin),
-        ("zipformer_tokens.txt", &bundle.zipformer_tokens),
-        ("sense_voice_int8.param", &bundle.sense_voice_param),
-        ("sense_voice_int8.bin", &bundle.sense_voice_bin),
-        ("sense_voice_tokens.txt", &bundle.sense_voice_tokens),
+    let mut audited_specs: Vec<(&str, PathBuf)> = vec![
+        ("silero_vad.param", bundle.silero_vad_param.clone()),
+        ("silero_vad.bin", bundle.silero_vad_bin.clone()),
+        ("zipformer_encoder.param", bundle.zipformer_encoder_param.clone()),
+        ("zipformer_encoder.bin", bundle.zipformer_encoder_bin.clone()),
+        ("zipformer_decoder.param", bundle.zipformer_decoder_param.clone()),
+        ("zipformer_decoder.bin", bundle.zipformer_decoder_bin.clone()),
+        ("zipformer_joiner.param", bundle.zipformer_joiner_param.clone()),
+        ("zipformer_joiner.bin", bundle.zipformer_joiner_bin.clone()),
+        ("zipformer_tokens.txt", bundle.zipformer_tokens.clone()),
+        ("sense_voice_int8.param", bundle.sense_voice_param.clone()),
+        ("sense_voice_int8.bin", bundle.sense_voice_bin.clone()),
+        ("sense_voice_tokens.txt", bundle.sense_voice_tokens.clone()),
     ];
+    if bundle.has_qwen3_slm() {
+        audited_specs.push(("qwen3_decoder.param", bundle.qwen3_slm_dir.join("qwen3_decoder.ncnn.param")));
+        audited_specs.push(("qwen3_decoder.bin", bundle.qwen3_slm_dir.join("qwen3_decoder.ncnn.bin")));
+        audited_specs.push(("qwen3_embed_token.bin", bundle.qwen3_slm_dir.join("qwen3_embed_token.ncnn.bin")));
+        audited_specs.push(("qwen3_vocab.txt", bundle.qwen3_slm_dir.join("vocab.txt")));
+        audited_specs.push(("qwen3_merges.txt", bundle.qwen3_slm_dir.join("merges.txt")));
+    }
 
     let mut model_files = Vec::with_capacity(audited_specs.len());
     let mut total_model_bytes = 0_u64;
-    for (role, path) in audited_specs {
+    for (role, path) in &audited_specs {
         let (size_bytes, sha256) = sha256_file(path)?;
         total_model_bytes = total_model_bytes.saturating_add(size_bytes);
         model_files.push(ModelFileAudit {
-            role: role.to_owned(),
+            role: (*role).to_owned(),
             path: path.display().to_string(),
             size_bytes,
             sha256,

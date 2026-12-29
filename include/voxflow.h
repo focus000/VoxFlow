@@ -256,6 +256,14 @@ size_t vf_last_error_copy(char *out_buf, size_t buf_cap);
 /** Clears the calling thread's last recorded FFI error message. */
 void vf_clear_last_error(void);
 
+/** Returns `true` iff `raw_utf8` and `profile_tag` require Tier-3 neural SLM polish rather than `< 0.05ms` deterministic Tier-1/2 rules. */
+bool vf_should_invoke_slm_polish(
+    const char *raw_utf8,
+    size_t raw_len,
+    uint32_t profile_tag,
+    bool is_secure_field
+);
+
 /** Creates a new `VfSessionHandle` wired to optional `VfNeuralBackendVTable` and `VfClientCallbacks`. */
 int32_t vf_session_create(
     const VfNeuralBackendVTable *neural_vtable,

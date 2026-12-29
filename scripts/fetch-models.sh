@@ -6,12 +6,26 @@ CACHE_DIR="${ROOT_DIR}/third_party/cache"
 THIRD_PARTY_DIR="${ROOT_DIR}/third_party"
 MODELS_DIR="${ROOT_DIR}/models"
 
+SDK_ONLY=0
+for arg in "$@"; do
+  case "${arg}" in
+    --sdk-only)
+      SDK_ONLY=1
+      ;;
+    *)
+      echo "Usage: $0 [--sdk-only]" >&2
+      exit 2
+      ;;
+  esac
+done
+
 mkdir -p \
   "${CACHE_DIR}" \
   "${THIRD_PARTY_DIR}" \
   "${MODELS_DIR}/silero-vad" \
   "${MODELS_DIR}/sense-voice-int8" \
   "${MODELS_DIR}/streaming-zipformer-small" \
+  "${MODELS_DIR}/qwen3-0.6b-int8" \
   "${MODELS_DIR}/test-wavs"
 
 file_size_bytes() {
@@ -39,7 +53,12 @@ fetch_file() {
   mkdir -p "$(dirname "${dest}")"
   local tmp="${dest}.part.$$"
   echo "[fetch] ${url} -> ${dest}"
-  curl -fL --retry 4 --retry-delay 2 --connect-timeout 20 -o "${tmp}" "${url}"
+  if command -v aria2c >/dev/null 2>&1 && (( min_bytes >= 20000000 )); then
+    aria2c -x 16 -s 16 -k 1M --continue=true --allow-overwrite=true --auto-file-renaming=false \
+      --max-tries=6 --retry-wait=2 -d "$(dirname "${tmp}")" -o "$(basename "${tmp}")" "${url}"
+  else
+    curl -fL --retry 5 --retry-delay 2 --connect-timeout 20 -o "${tmp}" "${url}"
+  fi
   local downloaded_size
   downloaded_size="$(file_size_bytes "${tmp}")"
   if (( downloaded_size < min_bytes )); then
@@ -54,10 +73,21 @@ extract_archive_flat() {
   local archive="$1"
   local target_dir="$2"
   local sentinel="$3"
+  local expected_sha="${4:-}"
 
   if [[ -f "${target_dir}/${sentinel}" && -s "${target_dir}/${sentinel}" ]]; then
-    echo "[ok] unpacked ${target_dir} (${sentinel} present)"
-    return 0
+    if [[ -z "${expected_sha}" ]]; then
+      echo "[ok] unpacked ${target_dir} (${sentinel} present)"
+      return 0
+    fi
+    local actual_sha
+    actual_sha="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "${target_dir}/${sentinel}")"
+    if [[ "${actual_sha}" == "${expected_sha}" ]]; then
+      echo "[ok] unpacked ${target_dir} (${sentinel} sha256 verified)"
+      return 0
+    fi
+    echo "[upgrade] ${target_dir}/${sentinel} sha256 changed (${actual_sha:0:12} -> ${expected_sha:0:12}); refreshing ${target_dir}"
+    rm -rf "${target_dir}"
   fi
 
   echo "[unpack] ${archive} -> ${target_dir}"
@@ -163,15 +193,20 @@ KNF_TAR="${CACHE_DIR}/kaldi-native-fbank-1.22.3.tar.gz"
 fetch_file "${KNF_URL}" "${KNF_TAR}" 50000
 extract_archive_flat "${KNF_TAR}" "${THIRD_PARTY_DIR}/kaldi-native-fbank-src" "CMakeLists.txt"
 
+if [[ "${SDK_ONLY}" -eq 1 ]]; then
+  echo "[ok] third-party C++ SDK sources ready (--sdk-only)"
+  exit 0
+fi
+
 SILERO_URL="https://github.com/k2-fsa/sherpa-ncnn/releases/download/models/sherpa-ncnn-silero-vad.tar.bz2"
 SILERO_TAR="${CACHE_DIR}/sherpa-ncnn-silero-vad.tar.bz2"
 fetch_file "${SILERO_URL}" "${SILERO_TAR}" 100000
 extract_archive_flat "${SILERO_TAR}" "${MODELS_DIR}/silero-vad" "silero.ncnn.bin"
 
-SENSEVOICE_URL="https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2"
-SENSEVOICE_TAR="${CACHE_DIR}/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2"
+SENSEVOICE_URL="https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2"
+SENSEVOICE_TAR="${CACHE_DIR}/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2"
 fetch_file "${SENSEVOICE_URL}" "${SENSEVOICE_TAR}" 150000000
-extract_archive_flat "${SENSEVOICE_TAR}" "${MODELS_DIR}/sense-voice-int8" "model.ncnn.bin"
+extract_archive_flat "${SENSEVOICE_TAR}" "${MODELS_DIR}/sense-voice-int8" "model.ncnn.bin" "e3f4f1059cfb94785cea3cff45a5119d02505ed0159ec23232c0be77de9023d0"
 
 ZIPFORMER_BASE="https://huggingface.co/csukuangfj/sherpa-ncnn-streaming-zipformer-small-bilingual-zh-en-2023-02-16/resolve/main"
 ZIPFORMER_DIR="${MODELS_DIR}/streaming-zipformer-small"
@@ -187,6 +222,17 @@ WAV_DIR="${MODELS_DIR}/test-wavs"
 fetch_file "https://github.com/k2-fsa/sherpa-ncnn/releases/download/models/lei-jun-test.wav" "${WAV_DIR}/lei-jun-test.wav" 1000000
 fetch_file "https://github.com/k2-fsa/sherpa-ncnn/releases/download/models/Obama.wav"        "${WAV_DIR}/Obama.wav"        1000000
 
+QWEN3_BASE="${VOXFLOW_QWEN3_NCNN_BASE:-https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3_0.6b_int8}"
+QWEN3_DIR="${MODELS_DIR}/qwen3-0.6b-int8"
+fetch_file "${QWEN3_BASE}/model.json"                    "${QWEN3_DIR}/model.json"                    1000
+fetch_file "${QWEN3_BASE}/vocab.txt"                     "${QWEN3_DIR}/vocab.txt"                     1400000
+fetch_file "${QWEN3_BASE}/merges.txt"                    "${QWEN3_DIR}/merges.txt"                    1500000
+fetch_file "${QWEN3_BASE}/qwen3_embed_token.ncnn.param"  "${QWEN3_DIR}/qwen3_embed_token.ncnn.param"  100
+fetch_file "${QWEN3_BASE}/qwen3_embed_token.ncnn.bin"    "${QWEN3_DIR}/qwen3_embed_token.ncnn.bin"    300000000
+fetch_file "${QWEN3_BASE}/qwen3_proj_out.ncnn.param"     "${QWEN3_DIR}/qwen3_proj_out.ncnn.param"     100
+fetch_file "${QWEN3_BASE}/qwen3_decoder.ncnn.param"      "${QWEN3_DIR}/qwen3_decoder.ncnn.param"      50000
+fetch_file "${QWEN3_BASE}/qwen3_decoder.ncnn.bin"        "${QWEN3_DIR}/qwen3_decoder.ncnn.bin"        450000000
+
 python3 - "${ROOT_DIR}" <<'PY'
 import hashlib
 import json
@@ -199,8 +245,9 @@ cache_dir = os.path.join(root_dir, "third_party", "cache")
 
 sources = {
     "silero-vad": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/models/sherpa-ncnn-silero-vad.tar.bz2",
-    "sense-voice-int8": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2",
+    "sense-voice-int8": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2",
     "streaming-zipformer-small": "https://huggingface.co/csukuangfj/sherpa-ncnn-streaming-zipformer-small-bilingual-zh-en-2023-02-16",
+    "qwen3-0.6b-int8": "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3_0.6b_int8",
     "test-wavs/lei-jun-test.wav": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/models/lei-jun-test.wav",
     "test-wavs/Obama.wav": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/models/Obama.wav",
 }
@@ -246,6 +293,14 @@ required_files = [
     "streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.param",
     "streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.bin",
     "streaming-zipformer-small/tokens.txt",
+    "qwen3-0.6b-int8/model.json",
+    "qwen3-0.6b-int8/vocab.txt",
+    "qwen3-0.6b-int8/merges.txt",
+    "qwen3-0.6b-int8/qwen3_embed_token.ncnn.param",
+    "qwen3-0.6b-int8/qwen3_embed_token.ncnn.bin",
+    "qwen3-0.6b-int8/qwen3_proj_out.ncnn.param",
+    "qwen3-0.6b-int8/qwen3_decoder.ncnn.param",
+    "qwen3-0.6b-int8/qwen3_decoder.ncnn.bin",
     "test-wavs/lei-jun-test.wav",
     "test-wavs/Obama.wav",
 ]
@@ -280,7 +335,7 @@ for archive_name, url in sorted([
     ("kaldi-native-fbank-1.22.3.tar.gz", "https://github.com/csukuangfj/kaldi-native-fbank/archive/refs/tags/v1.22.3.tar.gz"),
     ("ncnn-20261020-ubuntu-2404.zip", "https://github.com/Tencent/ncnn/releases/download/20261020/ncnn-20261020-ubuntu-2404.zip"),
     ("sherpa-ncnn-silero-vad.tar.bz2", sources["silero-vad"]),
-    ("sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2", sources["sense-voice-int8"]),
+    ("sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2", sources["sense-voice-int8"]),
 ]):
     archive_full = os.path.join(cache_dir, archive_name)
     if os.path.isfile(archive_full):

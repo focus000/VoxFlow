@@ -226,6 +226,7 @@ fn main() {
         "src/hw_probe.cpp",
         "src/vad_runner.cpp",
         "src/asr_runner.cpp",
+        "src/slm_runner.cpp",
     ] {
         println!("cargo:rerun-if-changed={}", bridge_dir.join(src).display());
     }

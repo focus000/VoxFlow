@@ -15,7 +15,15 @@ streaming-zipformer-small/decoder_jit_trace-pnnx.ncnn.param
 streaming-zipformer-small/decoder_jit_trace-pnnx.ncnn.bin
 streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.param
 streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.bin
-streaming-zipformer-small/tokens.txt"
+streaming-zipformer-small/tokens.txt
+qwen3-0.6b-int8/model.json
+qwen3-0.6b-int8/vocab.txt
+qwen3-0.6b-int8/merges.txt
+qwen3-0.6b-int8/qwen3_embed_token.ncnn.param
+qwen3-0.6b-int8/qwen3_embed_token.ncnn.bin
+qwen3-0.6b-int8/qwen3_proj_out.ncnn.param
+qwen3-0.6b-int8/qwen3_decoder.ncnn.param
+qwen3-0.6b-int8/qwen3_decoder.ncnn.bin"
 COREML_MODEL_FILES="SenseVoiceSmall_int8.mlmodelc/coremldata.bin
 SenseVoiceSmall_int8.mlmodelc/model.mil
 SenseVoiceSmall_int8.mlmodelc/weights/weight.bin
@@ -26,7 +34,12 @@ silero-vad-unified-256ms-v6.2.1.mlmodelc/coremldata.bin
 silero-vad-unified-256ms-v6.2.1.mlmodelc/metadata.json
 silero-vad-unified-256ms-v6.2.1.mlmodelc/model.mil
 silero-vad-unified-256ms-v6.2.1.mlmodelc/weights/weight.bin
-vocab.json"
+vocab.json
+qwen3-0.6b-ane/vocab.json
+qwen3-0.6b-ane/merges.txt
+qwen3-0.6b-ane/qwen_embeddings.mlmodelc/weights/weight.bin
+qwen3-0.6b-ane/qwen_FFN_PF_lut6_chunk_01of01.mlmodelc/weights/weight.bin
+qwen3-0.6b-ane/qwen_lm_head_lut6.mlmodelc/weights/weight.bin"
 
 say() {
     printf 'voxflow-install: %s\n' "$*"
@@ -51,7 +64,7 @@ Installs the latest VoxFlow GitHub release for this machine.
   Linux x86_64 without apt    voxflow-<tag>-linux-x86_64.tar.gz into ~/.local
 
 Environment:
-  VOXFLOW_VERSION         install this tag instead of the latest release (v0.1.8 or 0.1.8)
+  VOXFLOW_VERSION         install this tag instead of the latest release (v0.1.9 or 0.1.9)
   VOXFLOW_INSTALL_MODE    system or user (default: auto)
   VOXFLOW_INSTALL_METHOD  Linux only: deb or tarball (default: deb when dpkg and apt-get exist)
 EOF

@@ -1278,6 +1278,244 @@ void vf_sensevoice_destroy(vf_sensevoice_handle_t* handle) {
     delete handle;
 }
 
+size_t select_sensevoice_chunk_end(const std::vector<float>& pcm, size_t offset) {
+    constexpr size_t kMaxWindowSamples = 480000;
+    constexpr size_t kSearchStartSamples = 320000;
+    constexpr size_t kSearchEndSamples = 464000;
+    constexpr size_t kProbeFrameSamples = 320;
+
+    const size_t remaining = pcm.size() - offset;
+    if (remaining <= kMaxWindowSamples) {
+        return pcm.size();
+    }
+
+    const size_t search_begin = offset + kSearchStartSamples;
+    const size_t search_end = std::min(pcm.size(), offset + kSearchEndSamples);
+    if (search_begin + kProbeFrameSamples >= search_end) {
+        return std::min(pcm.size(), offset + kMaxWindowSamples);
+    }
+
+    size_t best_split = search_end;
+    double best_energy = std::numeric_limits<double>::infinity();
+    for (size_t pos = search_begin; pos + kProbeFrameSamples <= search_end; pos += kProbeFrameSamples) {
+        double sum_sq = 0.0;
+        for (size_t i = 0; i < kProbeFrameSamples; ++i) {
+            const double v = static_cast<double>(pcm[pos + i]);
+            sum_sq += v * v;
+        }
+        if (sum_sq < best_energy) {
+            best_energy = sum_sq;
+            best_split = pos + (kProbeFrameSamples / 2);
+        }
+    }
+    return best_split;
+}
+
+int32_t decode_sensevoice_window(
+    vf_sensevoice_handle_t* handle,
+    const float* window_pcm,
+    size_t window_count,
+    uint64_t time_offset_ms,
+    int32_t language_id,
+    uint8_t use_itn
+) {
+    if (window_count == 0) {
+        return VF_NCNN_OK;
+    }
+
+    std::vector<float> slice_vec;
+    const std::vector<float>* pcm_ref = nullptr;
+    if (window_count < 400) {
+        slice_vec.assign(400, 0.0f);
+        std::memcpy(slice_vec.data(), window_pcm, window_count * sizeof(float));
+        pcm_ref = &slice_vec;
+    } else {
+        slice_vec.assign(window_pcm, window_pcm + window_count);
+        pcm_ref = &slice_vec;
+    }
+
+    const int32_t raw_frames =
+        knf::NumFrames(static_cast<int64_t>(pcm_ref->size()), handle->fbank_opts.frame_opts, true);
+    if (raw_frames <= 0) {
+        return VF_NCNN_OK;
+    }
+
+    constexpr int32_t kFeatDim = 80;
+    constexpr int32_t kLfrWindow = 7;
+    constexpr int32_t kLfrShift = 6;
+    constexpr int32_t kLfrDim = kFeatDim * kLfrWindow;
+
+    const int32_t padded_frames = std::max<int32_t>(raw_frames, kLfrWindow);
+    std::vector<float>& raw_buf = handle->raw_fbank_scratch;
+    raw_buf.resize(static_cast<size_t>(padded_frames * kFeatDim));
+    const int32_t omp_threads = std::max<int32_t>(1, handle->net.opt.num_threads);
+    #pragma omp parallel num_threads(omp_threads)
+    {
+        std::vector<float> local_window(
+            static_cast<size_t>(handle->fbank_opts.frame_opts.PaddedWindowSize()),
+            0.0f
+        );
+        #pragma omp for schedule(static)
+        for (int32_t f = 0; f < raw_frames; ++f) {
+            std::fill(local_window.begin(), local_window.end(), 0.0f);
+            knf::ExtractWindow(
+                0,
+                *pcm_ref,
+                f,
+                handle->fbank_opts.frame_opts,
+                handle->fbank_window,
+                &local_window,
+                nullptr
+            );
+            handle->fbank_computer.Compute(
+                0.0f,
+                1.0f,
+                &local_window,
+                raw_buf.data() + static_cast<size_t>(f * kFeatDim)
+            );
+        }
+    }
+    for (int32_t f = raw_frames; f < padded_frames; ++f) {
+        std::memcpy(
+            raw_buf.data() + static_cast<size_t>(f * kFeatDim),
+            raw_buf.data() + static_cast<size_t>((raw_frames - 1) * kFeatDim),
+            static_cast<size_t>(kFeatDim) * sizeof(float)
+        );
+    }
+
+    const int32_t lfr_frames = (padded_frames - kLfrWindow) / kLfrShift + 1;
+    ncnn::Mat lfr(kLfrDim, lfr_frames);
+    for (int32_t i = 0; i < lfr_frames; ++i) {
+        const float* src = raw_buf.data() + static_cast<size_t>(i * kLfrShift * kFeatDim);
+        std::memcpy(lfr.row(i), src, static_cast<size_t>(kLfrDim) * sizeof(float));
+    }
+
+    ncnn::Mat prompt(4);
+    int32_t* p_prompt = prompt;
+    p_prompt[0] = language_id;
+    p_prompt[1] = 1;
+    p_prompt[2] = 2;
+    p_prompt[3] = (use_itn != 0) ? 14 : 15;
+
+    ncnn::Mat pos = handle->pos_encoder.encode(lfr.h + 4);
+
+    ncnn::Extractor ex = handle->net.create_extractor();
+    if (ex.input("in0", lfr) != 0 || ex.input("in1", prompt) != 0 || ex.input("in2", pos) != 0) {
+        voxflow_bridge::set_last_error("SenseVoice extractor input failed");
+        return VF_NCNN_ERR_INFERENCE;
+    }
+
+    ncnn::Mat logits;
+    if (ex.extract("out0", logits) != 0 || logits.empty()) {
+        voxflow_bridge::set_last_error("SenseVoice extractor output failed");
+        return VF_NCNN_ERR_INFERENCE;
+    }
+
+    struct RawCtcEmit {
+        int32_t token_id;
+        int32_t frame;
+        float confidence;
+    };
+    const int32_t num_t = logits.h;
+    const int32_t vocab_size = logits.w;
+    std::vector<int32_t> frame_argmax(static_cast<size_t>(num_t), 0);
+    std::vector<float> frame_maxval(static_cast<size_t>(num_t), 0.0f);
+
+    #pragma omp parallel for schedule(static) num_threads(omp_threads)
+    for (int32_t t = 0; t < num_t; ++t) {
+        const float* row = logits.row(t);
+        const float* max_it = std::max_element(row, row + vocab_size);
+        frame_argmax[static_cast<size_t>(t)] = static_cast<int32_t>(std::distance(row, max_it));
+        frame_maxval[static_cast<size_t>(t)] = *max_it;
+    }
+
+    std::vector<RawCtcEmit> emits;
+    int32_t prev_id = -1;
+    for (int32_t t = 0; t < num_t; ++t) {
+        const int32_t y = frame_argmax[static_cast<size_t>(t)];
+        if (y != 0 && y != prev_id) {
+            const float* row = logits.row(t);
+            const float max_v = frame_maxval[static_cast<size_t>(t)];
+            const float cutoff = max_v - 12.0f;
+            float sum_exp = 0.0f;
+            for (int32_t v = 0; v < vocab_size; ++v) {
+                const float rv = row[v];
+                if (rv > cutoff) {
+                    sum_exp += std::exp(rv - max_v);
+                }
+            }
+            const float conf = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 1.0f;
+            emits.push_back(RawCtcEmit{y, t, conf});
+        }
+        prev_id = y;
+    }
+
+    std::vector<size_t> content_indices;
+    content_indices.reserve(emits.size());
+    for (size_t i = 0; i < emits.size(); ++i) {
+        const std::string* sym = handle->symbols.find_sym(emits[i].token_id);
+        if (sym == nullptr || sym->empty()) {
+            continue;
+        }
+        if (*sym == "<unk>" || *sym == "<s>" || *sym == "</s>") {
+            continue;
+        }
+        if (is_control_tag(*sym)) {
+            if (handle->arena.lang.empty() && emits[i].token_id >= 24884 &&
+                emits[i].token_id <= 24983) {
+                handle->arena.lang = sym->substr(2, sym->size() - 4);
+            }
+            continue;
+        }
+        content_indices.push_back(i);
+    }
+
+    bool first_in_chunk = true;
+    for (size_t idx = 0; idx < content_indices.size(); ++idx) {
+        const RawCtcEmit& cur = emits[content_indices[idx]];
+        const std::string* sym = handle->symbols.find_sym(cur.token_id);
+        if (sym == nullptr) {
+            continue;
+        }
+        std::string piece = *sym;
+        if (first_in_chunk && !handle->arena.text.empty()) {
+            const auto prev_byte = static_cast<unsigned char>(handle->arena.text.back());
+            const auto next_byte = piece.empty() ? 0u : static_cast<unsigned char>(piece.front());
+            if (prev_byte != ' ' && next_byte != ' ' && prev_byte < 0x80 && next_byte < 0x80) {
+                piece.insert(piece.begin(), ' ');
+            }
+        } else if (handle->arena.text.empty() && !piece.empty() && piece[0] == ' ') {
+            piece.erase(0, 1);
+        }
+        if (piece.empty()) {
+            continue;
+        }
+        first_in_chunk = false;
+        handle->arena.text.append(piece);
+
+        const int32_t acoustic_frame = std::max<int32_t>(0, cur.frame - 4);
+        const uint64_t start_ms = time_offset_ms + static_cast<uint64_t>(acoustic_frame) * 60ull;
+        uint64_t end_ms = start_ms + 60ull;
+        if (idx + 1 < content_indices.size()) {
+            const int32_t next_frame =
+                std::max<int32_t>(0, emits[content_indices[idx + 1]].frame - 4);
+            const uint64_t next_ms = time_offset_ms + static_cast<uint64_t>(next_frame) * 60ull;
+            if (next_ms > start_ms) {
+                end_ms = std::min<uint64_t>(next_ms, start_ms + 240ull);
+            }
+        }
+
+        handle->arena.token_texts.push_back(std::move(piece));
+        vf_token_span_c_t span{};
+        span.start_ms = start_ms;
+        span.end_ms = end_ms;
+        span.confidence = cur.confidence;
+        handle->arena.token_spans.push_back(span);
+    }
+
+    return VF_NCNN_OK;
+}
+
 int32_t vf_sensevoice_decode(
     vf_sensevoice_handle_t* handle,
     const float* pcm_samples,
@@ -1318,176 +1556,22 @@ int32_t vf_sensevoice_decode(
             }
         }
 
-        const int32_t raw_frames =
-            knf::NumFrames(static_cast<int64_t>(pcm.size()), handle->fbank_opts.frame_opts, true);
-        if (raw_frames <= 0) {
-            handle->arena.export_view(out_view);
-            return VF_NCNN_OK;
-        }
-
-        constexpr int32_t kFeatDim = 80;
-        constexpr int32_t kLfrWindow = 7;
-        constexpr int32_t kLfrShift = 6;
-        constexpr int32_t kLfrDim = kFeatDim * kLfrWindow;
-
-        const int32_t padded_frames = std::max<int32_t>(raw_frames, kLfrWindow);
-        std::vector<float>& raw_buf = handle->raw_fbank_scratch;
-        raw_buf.resize(static_cast<size_t>(padded_frames * kFeatDim));
-        const int32_t omp_threads = std::max<int32_t>(1, handle->net.opt.num_threads);
-        #pragma omp parallel num_threads(omp_threads)
-        {
-            std::vector<float> local_window(
-                static_cast<size_t>(handle->fbank_opts.frame_opts.PaddedWindowSize()),
-                0.0f
+        size_t offset = 0;
+        while (offset < pcm.size()) {
+            const size_t end = select_sensevoice_chunk_end(pcm, offset);
+            const uint64_t offset_ms = (static_cast<uint64_t>(offset) * 1000ull) / 16000ull;
+            const int32_t status = decode_sensevoice_window(
+                handle,
+                pcm.data() + offset,
+                end - offset,
+                offset_ms,
+                language_id,
+                use_itn
             );
-            #pragma omp for schedule(static)
-            for (int32_t f = 0; f < raw_frames; ++f) {
-                std::fill(local_window.begin(), local_window.end(), 0.0f);
-                knf::ExtractWindow(
-                    0,
-                    pcm,
-                    f,
-                    handle->fbank_opts.frame_opts,
-                    handle->fbank_window,
-                    &local_window,
-                    nullptr
-                );
-                handle->fbank_computer.Compute(
-                    0.0f,
-                    1.0f,
-                    &local_window,
-                    raw_buf.data() + static_cast<size_t>(f * kFeatDim)
-                );
+            if (status != VF_NCNN_OK) {
+                return status;
             }
-        }
-        for (int32_t f = raw_frames; f < padded_frames; ++f) {
-            std::memcpy(
-                raw_buf.data() + static_cast<size_t>(f * kFeatDim),
-                raw_buf.data() + static_cast<size_t>((raw_frames - 1) * kFeatDim),
-                static_cast<size_t>(kFeatDim) * sizeof(float)
-            );
-        }
-
-        const int32_t lfr_frames = (padded_frames - kLfrWindow) / kLfrShift + 1;
-        ncnn::Mat lfr(kLfrDim, lfr_frames);
-        for (int32_t i = 0; i < lfr_frames; ++i) {
-            const float* src = raw_buf.data() + static_cast<size_t>(i * kLfrShift * kFeatDim);
-            std::memcpy(lfr.row(i), src, static_cast<size_t>(kLfrDim) * sizeof(float));
-        }
-
-        ncnn::Mat prompt(4);
-        int32_t* p_prompt = prompt;
-        p_prompt[0] = language_id;
-        p_prompt[1] = 1;
-        p_prompt[2] = 2;
-        p_prompt[3] = (use_itn != 0) ? 14 : 15;
-
-        ncnn::Mat pos = handle->pos_encoder.encode(lfr.h + 4);
-
-        ncnn::Extractor ex = handle->net.create_extractor();
-        if (ex.input("in0", lfr) != 0 || ex.input("in1", prompt) != 0 || ex.input("in2", pos) != 0) {
-            voxflow_bridge::set_last_error("SenseVoice extractor input failed");
-            return VF_NCNN_ERR_INFERENCE;
-        }
-
-        ncnn::Mat logits;
-        if (ex.extract("out0", logits) != 0 || logits.empty()) {
-            voxflow_bridge::set_last_error("SenseVoice extractor output failed");
-            return VF_NCNN_ERR_INFERENCE;
-        }
-
-        struct RawCtcEmit {
-            int32_t token_id;
-            int32_t frame;
-            float confidence;
-        };
-        const int32_t num_t = logits.h;
-        const int32_t vocab_size = logits.w;
-        std::vector<int32_t> frame_argmax(static_cast<size_t>(num_t), 0);
-        std::vector<float> frame_maxval(static_cast<size_t>(num_t), 0.0f);
-
-        #pragma omp parallel for schedule(static) num_threads(omp_threads)
-        for (int32_t t = 0; t < num_t; ++t) {
-            const float* row = logits.row(t);
-            const float* max_it = std::max_element(row, row + vocab_size);
-            frame_argmax[static_cast<size_t>(t)] = static_cast<int32_t>(std::distance(row, max_it));
-            frame_maxval[static_cast<size_t>(t)] = *max_it;
-        }
-
-        std::vector<RawCtcEmit> emits;
-        int32_t prev_id = -1;
-        for (int32_t t = 0; t < num_t; ++t) {
-            const int32_t y = frame_argmax[static_cast<size_t>(t)];
-            if (y != 0 && y != prev_id) {
-                const float* row = logits.row(t);
-                const float max_v = frame_maxval[static_cast<size_t>(t)];
-                const float cutoff = max_v - 12.0f;
-                float sum_exp = 0.0f;
-                for (int32_t v = 0; v < vocab_size; ++v) {
-                    const float rv = row[v];
-                    if (rv > cutoff) {
-                        sum_exp += std::exp(rv - max_v);
-                    }
-                }
-                const float conf = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 1.0f;
-                emits.push_back(RawCtcEmit{y, t, conf});
-            }
-            prev_id = y;
-        }
-
-        std::vector<size_t> content_indices;
-        content_indices.reserve(emits.size());
-        for (size_t i = 0; i < emits.size(); ++i) {
-            const std::string* sym = handle->symbols.find_sym(emits[i].token_id);
-            if (sym == nullptr || sym->empty()) {
-                continue;
-            }
-            if (is_control_tag(*sym)) {
-                if (handle->arena.lang.empty() && emits[i].token_id >= 24884 &&
-                    emits[i].token_id <= 24983) {
-                    handle->arena.lang = sym->substr(2, sym->size() - 4);
-                }
-                continue;
-            }
-            content_indices.push_back(i);
-        }
-
-        handle->arena.token_texts.reserve(content_indices.size());
-        handle->arena.token_spans.reserve(content_indices.size());
-
-        for (size_t idx = 0; idx < content_indices.size(); ++idx) {
-            const RawCtcEmit& cur = emits[content_indices[idx]];
-            const std::string* sym = handle->symbols.find_sym(cur.token_id);
-            if (sym == nullptr) {
-                continue;
-            }
-            std::string piece = *sym;
-            if (handle->arena.text.empty() && !piece.empty() && piece[0] == ' ') {
-                piece.erase(0, 1);
-            }
-            if (piece.empty()) {
-                continue;
-            }
-            handle->arena.text.append(piece);
-
-            const int32_t acoustic_frame = std::max<int32_t>(0, cur.frame - 4);
-            const uint64_t start_ms = static_cast<uint64_t>(acoustic_frame) * 60ull;
-            uint64_t end_ms = start_ms + 60ull;
-            if (idx + 1 < content_indices.size()) {
-                const int32_t next_frame =
-                    std::max<int32_t>(0, emits[content_indices[idx + 1]].frame - 4);
-                const uint64_t next_ms = static_cast<uint64_t>(next_frame) * 60ull;
-                if (next_ms > start_ms) {
-                    end_ms = std::min<uint64_t>(next_ms, start_ms + 240ull);
-                }
-            }
-
-            handle->arena.token_texts.push_back(std::move(piece));
-            vf_token_span_c_t span{};
-            span.start_ms = start_ms;
-            span.end_ms = end_ms;
-            span.confidence = cur.confidence;
-            handle->arena.token_spans.push_back(span);
+            offset = end;
         }
 
         handle->arena.export_view(out_view);

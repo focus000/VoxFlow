@@ -28,6 +28,19 @@ pub const VF_LANG_JA: i32 = 11;
 /// SenseVoice Korean prompt ID.
 pub const VF_LANG_KO: i32 = 12;
 
+/// Prose document SLM cleanup profile tag (`0`).
+pub const VF_SLM_PROFILE_PROSE_DOCUMENT: u32 = 0;
+/// Code IDE SLM cleanup profile tag (`1`).
+pub const VF_SLM_PROFILE_CODE_IDE: u32 = 1;
+/// Terminal CLI SLM cleanup profile tag (`2`).
+pub const VF_SLM_PROFILE_TERMINAL_CLI: u32 = 2;
+/// Chat messaging SLM cleanup profile tag (`3`).
+pub const VF_SLM_PROFILE_CHAT_MESSAGING: u32 = 3;
+/// Email SLM cleanup profile tag (`4`).
+pub const VF_SLM_PROFILE_EMAIL: u32 = 4;
+/// Selected-text voice command transformation profile tag (`5`).
+pub const VF_SLM_PROFILE_SELECTED_TEXT_COMMAND: u32 = 5;
+
 /// Converts a [`VoxError`] into its negative C99 status code.
 pub const fn error_to_status(err: &VoxError) -> i32 {
     err.to_ffi_code()
@@ -226,6 +239,41 @@ pub mod ffi {
         pub boost_score: f32,
     }
 
+    #[repr(C)]
+    pub struct VfSlmHandle {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    pub struct VfSlmConfig {
+        pub model_dir: *const c_char,
+        pub opt: VfNcnnExecOptions,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct VfSlmView {
+        pub text_utf8: *const c_char,
+        pub text_len: usize,
+        pub prompt_tokens: u32,
+        pub generated_tokens: u32,
+        pub prefill_us: u64,
+        pub decode_us: u64,
+    }
+
+    impl Default for VfSlmView {
+        fn default() -> Self {
+            Self {
+                text_utf8: std::ptr::null(),
+                text_len: 0,
+                prompt_tokens: 0,
+                generated_tokens: 0,
+                prefill_us: 0,
+                decode_us: 0,
+            }
+        }
+    }
+
     #[cfg(not(target_os = "ios"))]
     extern "C" {
         pub fn vf_ncnn_last_error() -> *const c_char;
@@ -287,6 +335,23 @@ pub mod ffi {
             sample_rate_hz: u32,
             apply_hotwords: u8,
             out_view: *mut VfTranscriptView,
+        ) -> i32;
+
+        pub fn vf_slm_create(
+            config: *const VfSlmConfig,
+            out_handle: *mut *mut VfSlmHandle,
+        ) -> i32;
+        pub fn vf_slm_destroy(handle: *mut VfSlmHandle);
+        pub fn vf_slm_rewrite(
+            handle: *mut VfSlmHandle,
+            profile_tag: u32,
+            raw_text_utf8: *const c_char,
+            raw_text_len: usize,
+            selected_text_utf8: *const c_char,
+            selected_text_len: usize,
+            max_new_tokens: u32,
+            budget_ms: u64,
+            out_view: *mut VfSlmView,
         ) -> i32;
     }
 }
@@ -996,6 +1061,141 @@ impl Drop for SafeZipformer {
     }
 }
 
+/// Owned generation output and timing telemetry returned by [`SafeSlmEngine::rewrite`].
+#[derive(Debug, Clone, Default)]
+pub struct SlmGenerationOutput {
+    pub text: String,
+    pub prompt_tokens: u32,
+    pub generated_tokens: u32,
+    pub prefill_us: u64,
+    pub decode_us: u64,
+}
+
+struct RawSlmPtr(NonNull<ffi::VfSlmHandle>);
+
+unsafe impl Send for RawSlmPtr {}
+
+impl Drop for RawSlmPtr {
+    fn drop(&mut self) {
+        #[cfg(not(target_os = "ios"))]
+        unsafe {
+            ffi::vf_slm_destroy(self.0.as_ptr());
+        }
+    }
+}
+
+/// Thread-safe RAII wrapper around `vf_slm_handle_t` (`Qwen3-0.6B-INT8` on `ncnn`).
+pub struct SafeSlmEngine {
+    inner: std::sync::Mutex<RawSlmPtr>,
+}
+
+impl SafeSlmEngine {
+    /// Loads `Qwen3-0.6B-INT8` from `model_dir` (`qwen3_decoder.ncnn.{param,bin}`, `qwen3_embed_token.ncnn.bin`, `vocab.txt`, `merges.txt`).
+    pub fn load(model_dir: &Path, opt: ExecOptions) -> VoxResult<Self> {
+        let c_dir = path_to_cstring(model_dir, "qwen3_model_dir")?;
+        #[cfg(not(target_os = "ios"))]
+        {
+            let cfg = ffi::VfSlmConfig {
+                model_dir: c_dir.as_ptr(),
+                opt: opt.to_ffi(),
+            };
+            let mut handle: *mut ffi::VfSlmHandle = std::ptr::null_mut();
+            let rc = unsafe { ffi::vf_slm_create(&cfg, &mut handle) };
+            if rc != VF_NCNN_STATUS_OK {
+                return Err(VoxError::ModelLoad {
+                    model_id: "qwen3-0.6b-int8".to_owned(),
+                    detail: last_bridge_error(),
+                });
+            }
+            let ptr = NonNull::new(handle).ok_or_else(|| VoxError::ModelLoad {
+                model_id: "qwen3-0.6b-int8".to_owned(),
+                detail: "vf_slm_create returned null handle".to_owned(),
+            })?;
+            Ok(Self {
+                inner: std::sync::Mutex::new(RawSlmPtr(ptr)),
+            })
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let _ = (c_dir, opt);
+            Err(VoxError::ModelLoad {
+                model_id: "qwen3-0.6b-int8".to_owned(),
+                detail: last_bridge_error(),
+            })
+        }
+    }
+
+    /// Runs non-thinking `Qwen3-0.6B-INT8` polish or `SelectedTextCommand` rewriting using frozen per-profile KV snapshots.
+    pub fn rewrite(
+        &self,
+        profile_tag: u32,
+        raw_text: &str,
+        selected_text: &str,
+        max_new_tokens: u32,
+        budget_ms: u64,
+    ) -> VoxResult<SlmGenerationOutput> {
+        #[cfg(not(target_os = "ios"))]
+        {
+            let guard = self.inner.lock().map_err(|_| VoxError::Inference {
+                stage: "slm_rewrite_lock",
+                detail: "SafeSlmEngine mutex poisoned".to_owned(),
+            })?;
+            let mut view = ffi::VfSlmView::default();
+            let raw_ptr = if raw_text.is_empty() {
+                std::ptr::null()
+            } else {
+                raw_text.as_ptr() as *const c_char
+            };
+            let sel_ptr = if selected_text.is_empty() {
+                std::ptr::null()
+            } else {
+                selected_text.as_ptr() as *const c_char
+            };
+            let rc = unsafe {
+                ffi::vf_slm_rewrite(
+                    guard.0.as_ptr(),
+                    profile_tag,
+                    raw_ptr,
+                    raw_text.len(),
+                    sel_ptr,
+                    selected_text.len(),
+                    max_new_tokens,
+                    budget_ms,
+                    &mut view,
+                )
+            };
+            if rc != VF_NCNN_STATUS_OK {
+                return Err(VoxError::Inference {
+                    stage: "slm_rewrite",
+                    detail: last_bridge_error(),
+                });
+            }
+            let text = if view.text_utf8.is_null() || view.text_len == 0 {
+                String::new()
+            } else {
+                let bytes =
+                    unsafe { slice::from_raw_parts(view.text_utf8 as *const u8, view.text_len) };
+                String::from_utf8_lossy(bytes).trim().to_owned()
+            };
+            Ok(SlmGenerationOutput {
+                text,
+                prompt_tokens: view.prompt_tokens,
+                generated_tokens: view.generated_tokens,
+                prefill_us: view.prefill_us,
+                decode_us: view.decode_us,
+            })
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let _ = (profile_tag, raw_text, selected_text, max_new_tokens, budget_ms);
+            Err(VoxError::Inference {
+                stage: "slm_rewrite",
+                detail: last_bridge_error(),
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1007,5 +1207,107 @@ mod tests {
         assert!(hw.logical_cores >= hw.physical_big_cores);
         assert!(hw.total_ram_mb >= 512);
         assert!(!hw.cpu_brand.is_empty());
+    }
+
+    #[test]
+    fn qwen3_0_6b_int8_rewrites_selection_and_cleans_implicit_dictation_repairs() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let slm_dir = manifest_dir.join("../../models/qwen3-0.6b-int8");
+        if !slm_dir.join("qwen3_decoder.ncnn.bin").is_file() {
+            return;
+        }
+
+        let hw = probe_ncnn_hardware().expect("probe hardware");
+        let opt = ExecOptions {
+            num_threads: hw.physical_big_cores.clamp(2, 8),
+            use_vulkan_compute: false,
+            vulkan_device_index: -1,
+            use_fp16_packed: false,
+            use_fp16_storage: false,
+            use_fp16_arithmetic: false,
+            use_int8_inference: true,
+            use_cooperative_matrix: false,
+            use_mapped_model_loading: true,
+        };
+
+        let t_load = std::time::Instant::now();
+        let engine = SafeSlmEngine::load(&slm_dir, opt).expect("load Qwen3-0.6B-INT8");
+        let load_ms = t_load.elapsed().as_secs_f64() * 1_000.0;
+
+        let out_bullets = engine
+            .rewrite(
+                VF_SLM_PROFILE_SELECTED_TEXT_COMMAND,
+                "Translate this into three concise English bullet points",
+                "我们这套语音输入法完全在本地运行，不需要配置任何大模型服务器。在苹果芯片上我们调用神经网络引擎加速，在 Linux 和 Windows 上我们用 ncnn 驱动显卡推理。",
+                96,
+                4_000,
+            )
+            .expect("rewrite zh to en bullets");
+        println!(
+            "[Qwen3 ncnn | load={load_ms:.1}ms] bullets (prompt={} gen={} prefill={:.1}ms decode={:.1}ms):\n{}",
+            out_bullets.prompt_tokens,
+            out_bullets.generated_tokens,
+            out_bullets.prefill_us as f64 / 1_000.0,
+            out_bullets.decode_us as f64 / 1_000.0,
+            out_bullets.text
+        );
+        let bullets_low = out_bullets.text.to_lowercase();
+        assert!(bullets_low.contains("local"));
+        assert!(bullets_low.contains("ncnn"));
+        assert!(!out_bullets.text.contains("<think>"));
+
+        let out_unseen = engine
+            .rewrite(
+                VF_SLM_PROFILE_SELECTED_TEXT_COMMAND,
+                "把这句话翻译成自然流畅的中文",
+                "Please ship the release binary before Friday noon so the QA team can verify Wayland focus behavior.",
+                64,
+                4_000,
+            )
+            .expect("translate unseen English sentence to Chinese");
+        println!(
+            "[Qwen3 ncnn] unseen EN->ZH (gen={} prefill={:.1}ms decode={:.1}ms): {}",
+            out_unseen.generated_tokens,
+            out_unseen.prefill_us as f64 / 1_000.0,
+            out_unseen.decode_us as f64 / 1_000.0,
+            out_unseen.text
+        );
+        assert!(
+            out_unseen.text.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+            "expected Chinese translation, got {:?}",
+            out_unseen.text
+        );
+
+        let mut repair_lat_ms = Vec::with_capacity(5);
+        let mut last_repair = SlmGenerationOutput::default();
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            last_repair = engine
+                .rewrite(
+                    VF_SLM_PROFILE_CHAT_MESSAGING,
+                    "呃我们明天下午三点开会吧，不对改成周四上午十点在305会议室",
+                    "",
+                    48,
+                    3_000,
+                )
+                .expect("clean implicit repair");
+            repair_lat_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
+        }
+        repair_lat_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "[Qwen3 ncnn N=5] implicit repair median={:.1}ms (range {:.1}..{:.1}ms, gen={}, decode_tps={:.1}): {}",
+            repair_lat_ms[2],
+            repair_lat_ms[0],
+            repair_lat_ms[4],
+            last_repair.generated_tokens,
+            if last_repair.decode_us > 0 {
+                (last_repair.generated_tokens.saturating_sub(1) as f64)
+                    / (last_repair.decode_us as f64 / 1_000_000.0)
+            } else {
+                0.0
+            },
+            last_repair.text
+        );
+        assert!(last_repair.text.contains("305"));
     }
 }

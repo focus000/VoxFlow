@@ -9,4 +9,5 @@ description = "Dual-path streaming Zipformer + final SenseVoice/ANE speech recog
 [dependencies]
 voxflow-hw.workspace = true
 voxflow-ncnn-sys.workspace = true
+voxflow-polish.workspace = true
 voxflow-types.workspace = true

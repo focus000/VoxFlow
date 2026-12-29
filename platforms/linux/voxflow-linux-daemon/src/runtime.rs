@@ -24,7 +24,6 @@ use voxflow_core::{
 };
 use voxflow_dict::UserLexicon;
 use voxflow_hw::auto_profile;
-use voxflow_polish::FastPolishEngine;
 
 use crate::fallback::{
     copy_to_system_clipboard, ensure_wayland_compositor_env, inject_fallback_text,
@@ -396,7 +395,7 @@ pub fn transcribe_wav_file(wav_path: &Path, app_id: Option<&str>) -> VoxResult<W
 
     let vad = NcnnSileroVad::from_profile(&profile)?;
     let speech = NcnnSpeechEngine::from_profile(profile.clone())?;
-    let polish = FastPolishEngine::new();
+    let polish = voxflow_asr::build_local_polish_engine(&profile);
 
     let shared_sink = Arc::new(Mutex::new(CaptureSinkState::default()));
     let injector = InMemoryCaptureSink {
@@ -765,7 +764,7 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
 
     let vad = NcnnSileroVad::from_profile(&profile)?;
     let speech = NcnnSpeechEngine::from_profile(profile.clone())?;
-    let polish = FastPolishEngine::new();
+    let polish = voxflow_asr::build_local_polish_engine(&profile);
 
     let router = Arc::new(Mutex::new(RouterShared::default()));
     let injector = DaemonImeAdapter {

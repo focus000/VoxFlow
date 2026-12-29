@@ -63,6 +63,38 @@ fn format_terminal_shell_command(text: &str) -> String {
     joined.trim_end_matches('.').to_owned()
 }
 
+fn split_fused_english_preposition_digits(raw_tokens: Vec<&str>) -> Vec<String> {
+    const PREPOSITIONS: &[&str] = &[
+        "with", "without", "within", "for", "from", "in", "into", "at", "to", "of", "by", "on",
+        "over", "under", "after", "before", "about", "around", "between", "through", "than",
+        "and", "or", "has", "have", "had", "only", "just", "every",
+    ];
+    let mut out = Vec::with_capacity(raw_tokens.len() + 2);
+    for tok in raw_tokens {
+        let (lead, core, trail) = split_punct(tok);
+        if let Some(digit_pos) = core.find(|c: char| c.is_ascii_digit()) {
+            if digit_pos >= 2 {
+                let head = &core[..digit_pos];
+                let tail = &core[digit_pos..];
+                if head.chars().all(|c| c.is_ascii_alphabetic())
+                    && tail
+                        .chars()
+                        .next()
+                        .map(|c| c.is_ascii_digit())
+                        .unwrap_or(false)
+                    && PREPOSITIONS.iter().any(|&p| p.eq_ignore_ascii_case(head))
+                {
+                    out.push(format!("{lead}{head}"));
+                    out.push(format!("{tail}{trail}"));
+                    continue;
+                }
+            }
+        }
+        out.push(tok.to_owned());
+    }
+    out
+}
+
 fn format_english_structure(
     text: &str,
     profile: &AppContextProfile,
@@ -74,7 +106,8 @@ fn format_english_structure(
         }
     }
 
-    let mut tokens: Vec<String> = text.split_whitespace().map(str::to_owned).collect();
+    let mut tokens: Vec<String> =
+        split_fused_english_preposition_digits(text.split_whitespace().collect());
     normalize_english_pronouns_and_names(&mut tokens);
     insert_english_conversational_commas(&mut tokens);
 

@@ -1069,3 +1069,152 @@ fn ffi_multilingual_asr_transcribes_real_mandarin_and_english_wavs() {
         vf_multilingual_asr_destroy(asr);
     }
 }
+
+#[cfg(not(target_os = "ios"))]
+#[test]
+fn ffi_slm_polish_router_gates_clean_speech_and_runs_real_qwen3_selection_command() {
+    use voxflow_ffi::vf_should_invoke_slm_polish;
+    use voxflow_hw::{auto_profile, ModelBundlePaths};
+
+    let clean = "今天下午三点在305会议室开会";
+    assert!(!unsafe {
+        vf_should_invoke_slm_polish(
+            clean.as_ptr().cast::<c_char>(),
+            clean.len(),
+            VF_CONTEXT_PROSE_DOCUMENT,
+            false,
+        )
+    });
+
+    let explicit_backtrack = "uh send vox flow tomorrow at 3 wait no 4pm";
+    assert!(!unsafe {
+        vf_should_invoke_slm_polish(
+            explicit_backtrack.as_ptr().cast::<c_char>(),
+            explicit_backtrack.len(),
+            VF_CONTEXT_CHAT_MESSAGING,
+            false,
+        )
+    });
+
+    let implicit_repair = "呃我们下午三点开会吧，我是说四点在305会议室";
+    assert!(unsafe {
+        vf_should_invoke_slm_polish(
+            implicit_repair.as_ptr().cast::<c_char>(),
+            implicit_repair.len(),
+            VF_CONTEXT_PROSE_DOCUMENT,
+            false,
+        )
+    });
+    assert!(!unsafe {
+        vf_should_invoke_slm_polish(
+            implicit_repair.as_ptr().cast::<c_char>(),
+            implicit_repair.len(),
+            VF_CONTEXT_PROSE_DOCUMENT,
+            true,
+        )
+    });
+
+    let cmd = "translate this into Chinese";
+    assert!(unsafe {
+        vf_should_invoke_slm_polish(
+            cmd.as_ptr().cast::<c_char>(),
+            cmd.len(),
+            VF_CONTEXT_SELECTED_TEXT_COMMAND,
+            false,
+        )
+    });
+
+    let (_, profile) = auto_profile().expect("auto_profile");
+    let Ok(bundles) = ModelBundlePaths::auto_discover(&profile) else {
+        return;
+    };
+    if !bundles.has_qwen3_slm() {
+        return;
+    }
+
+    struct CmdTranscriptCtx {
+        spoken: String,
+    }
+    unsafe extern "C" fn cmd_final_transcribe(
+        user_data: *mut c_void,
+        out_final_utf8: *mut c_char,
+        out_cap: usize,
+        out_written: *mut usize,
+    ) -> i32 {
+        let ctx = unsafe { &*user_data.cast::<CmdTranscriptCtx>() };
+        let bytes = ctx.spoken.as_bytes();
+        unsafe {
+            *out_written = bytes.len();
+        }
+        if bytes.len() >= out_cap {
+            return VF_ERR_BUFFER_TOO_SMALL;
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), out_final_utf8.cast::<u8>(), bytes.len());
+            *out_final_utf8.add(bytes.len()) = 0;
+        }
+        VF_OK
+    }
+
+    let client_destroys = AtomicUsize::new(0);
+    let mut cmd_ctx = CmdTranscriptCtx {
+        spoken: "translate this into Simplified Chinese".to_owned(),
+    };
+    let mut host = Box::new(MockHostClient {
+        preedit: String::new(),
+        editor: String::new(),
+        clipboard: String::new(),
+        reject_commit: false,
+        commits: Vec::new(),
+        replacements: Vec::new(),
+        hud_snapshots: Vec::new(),
+        destroy_counter: &client_destroys as *const AtomicUsize,
+    });
+    let vtable = VfNeuralBackendVTable {
+        user_data: (&mut cmd_ctx as *mut CmdTranscriptCtx).cast::<c_void>(),
+        vad_frame_samples: 512,
+        vad_sample_rate_hz: 16_000,
+        vad_prob: Some(mock_ane_vad_prob),
+        stream_push_pcm: None,
+        stream_reset: None,
+        final_transcribe: Some(cmd_final_transcribe),
+        neural_polish: None,
+        destroy: None,
+    };
+    let callbacks = make_client_callbacks(&mut *host as *mut MockHostClient);
+    let mut handle: *mut VfSessionHandle = ptr::null_mut();
+    assert_eq!(
+        unsafe { vf_session_create(&vtable, &callbacks, &mut handle) },
+        VF_OK
+    );
+
+    let selected = CString::new("Zero-configuration local voice input keeps every word private.").unwrap();
+    let locale = CString::new("zh-CN").unwrap();
+    let snap = VfContextSnapshot {
+        profile_tag: VF_CONTEXT_SELECTED_TEXT_COMMAND,
+        selected_text: selected.as_ptr(),
+        locale: locale.as_ptr(),
+        ..VfContextSnapshot::default()
+    };
+    let pcm = vec![0.2f32; 1_024];
+    assert_eq!(unsafe { vf_session_trigger_down(handle, 100, &snap) }, VF_OK);
+    assert_eq!(
+        unsafe { vf_session_push_audio(handle, pcm.as_ptr(), pcm.len(), 16_000, 150) },
+        VF_OK
+    );
+    assert_eq!(unsafe { vf_session_trigger_up(handle, 400) }, VF_OK);
+    println!("[FFI-SLM-SELECTION] '{}'", host.editor);
+    assert!(
+        host.editor.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+        "expected Chinese translation from Qwen3-0.6B fallback, got '{}'",
+        host.editor
+    );
+    assert_eq!(
+        host.commits.last().map(|(_, replace_sel)| *replace_sel),
+        Some(true)
+    );
+
+    unsafe {
+        vf_session_destroy(handle);
+    }
+}

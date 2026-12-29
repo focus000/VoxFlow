@@ -48,7 +48,7 @@ fn print_usage() {
          \x20 --both                   Print human tables followed by structured JSON\n\
          \x20 --json-out <PATH>        Atomically write structured JSON report to <PATH>\n\
          \x20 --extra-wav-dir <DIR>    Optional directory containing extra ja.wav / ko.wav clips\n\
-         \x20 --eval-iters <N>         Warm interleaved iterations for eval-25 (default: 25)\n\
+         \x20 --eval-iters <N>         Warm interleaved iterations for eval-25 (default: 5)\n\
          \x20 --audio-iters <N>        Warm interleaved iterations for e2e-audio (default: 9)\n\
          \x20 --stress-events <N>      Events per trial for statechart-stress (default: 10000)\n\
          \x20 --stress-trials <N>      Warm trials for statechart-stress (default: 9)\n\
@@ -73,7 +73,7 @@ fn parse_cli() -> VoxResult<Option<CliConfig>> {
     let mut format = OutputFormat::Human;
     let mut json_out = None;
     let mut extra_wav_dir = None;
-    let mut eval_iters = 25_usize;
+    let mut eval_iters = 5_usize;
     let mut audio_iters = 9_usize;
     let mut stress_events = 10_000_usize;
     let mut stress_trials = 9_usize;

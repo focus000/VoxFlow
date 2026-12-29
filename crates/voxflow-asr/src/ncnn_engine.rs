@@ -372,8 +372,8 @@ impl SpeechEngine for NcnnSpeechEngine {
             if let Some(zf) = &mut self.zipformer {
                 zf.reset()?;
             }
-            let onset_pad_samples = 4_800usize;
-            let offset_pad_samples = 3_200usize;
+            let onset_pad_samples = 6_400usize;
+            let offset_pad_samples = 8_000usize;
             let trim_start = self
                 .first_speech_sample
                 .unwrap_or(0)

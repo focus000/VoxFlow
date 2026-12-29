@@ -603,7 +603,22 @@ impl SpeechEngine for VTableSpeechAdapter {
 
 struct VTablePolishAdapter {
     shared: Option<Arc<SharedNeuralVTable>>,
-    fast_engine: FastPolishEngine,
+    fast_only_engine: FastPolishEngine,
+    ncnn_fallback_engine: FastPolishEngine,
+}
+
+impl VTablePolishAdapter {
+    fn new(shared: Option<Arc<SharedNeuralVTable>>) -> Self {
+        #[cfg(not(target_os = "ios"))]
+        let ncnn_fallback_engine = voxflow_asr::build_local_polish_engine_auto();
+        #[cfg(target_os = "ios")]
+        let ncnn_fallback_engine = FastPolishEngine::new();
+        Self {
+            shared,
+            fast_only_engine: FastPolishEngine::new(),
+            ncnn_fallback_engine,
+        }
+    }
 }
 
 impl PolishBackend for VTablePolishAdapter {
@@ -612,12 +627,24 @@ impl PolishBackend for VTablePolishAdapter {
             return PassthroughPolishBackend.polish(request);
         }
 
-        let fast_result = self.fast_engine.polish(request)?;
+        let start = std::time::Instant::now();
+        let fast_result = self.fast_only_engine.polish(request)?;
+        let slm_needed =
+            voxflow_polish::should_invoke_slm_polish(request, fast_result.resolved_backtrack);
+
         let Some(shared) = self.shared.as_ref() else {
-            return Ok(fast_result);
+            return if slm_needed {
+                self.ncnn_fallback_engine.polish(request)
+            } else {
+                Ok(fast_result)
+            };
         };
         let Some(polish_fn) = shared.0.neural_polish else {
-            return Ok(fast_result);
+            return if slm_needed {
+                self.ncnn_fallback_engine.polish(request)
+            } else {
+                Ok(fast_result)
+            };
         };
 
         let (raw_buf, raw_len) = make_nul_terminated_utf8(&request.raw.text);
@@ -653,38 +680,56 @@ impl PolishBackend for VTablePolishAdapter {
 
         let neural_trimmed = neural_text.trim();
         let raw_trimmed = request.raw.text.trim();
-        if neural_trimmed.is_empty() || neural_trimmed == raw_trimmed {
+        if neural_trimmed.is_empty() {
+            return if slm_needed {
+                self.ncnn_fallback_engine.polish(request)
+            } else {
+                Ok(fast_result)
+            };
+        }
+        if neural_trimmed == raw_trimmed
+            && !matches!(request.profile, AppContextProfile::SelectedTextCommand { .. })
+        {
             return Ok(fast_result);
         }
 
+        let clean_surr = voxflow_ctx::sanitize_surrounding_context(&request.surrounding);
+        let script_variant =
+            voxflow_ctx::infer_chinese_script(&clean_surr.locale, clean_surr.chinese_script);
+        let stripped = strip_meta_commentary(neural_trimmed);
+        let locked = enforce_chinese_script(stripped.trim(), script_variant);
+
         if matches!(request.profile, AppContextProfile::SelectedTextCommand { .. }) {
-            let clean_surr = voxflow_ctx::sanitize_surrounding_context(&request.surrounding);
-            let script_variant =
-                voxflow_ctx::infer_chinese_script(&clean_surr.locale, clean_surr.chinese_script);
-            let stripped = strip_meta_commentary(neural_trimmed);
-            let locked = enforce_chinese_script(stripped.trim(), script_variant);
             if locked.is_empty() {
-                return Ok(fast_result);
+                return if slm_needed {
+                    self.ncnn_fallback_engine.polish(request)
+                } else {
+                    Ok(fast_result)
+                };
             }
             return Ok(PolishResult {
                 polished_text: locked,
                 tier_used: PolishTierUsed::Tier3SpeculativeSlm,
-                latency: fast_result.latency,
+                latency: Millis::new(start.elapsed().as_millis() as u64),
                 applied_lexicon_terms: fast_result.applied_lexicon_terms,
                 stripped_filler_count: fast_result.stripped_filler_count,
                 resolved_backtrack: fast_result.resolved_backtrack,
             });
         }
 
-        let pruned = prune_fillers_and_stutters(&request.raw.text, &request.surrounding.locale);
+        if locked.is_empty() {
+            return Ok(fast_result);
+        }
+
+        let pruned = prune_fillers_and_stutters(&request.raw.text, &clean_surr.locale);
         let itn_applied = apply_inverse_text_normalization(&pruned.text);
         let backtracked = resolve_self_corrections(&itn_applied);
         let report = SafetyValidator::validate(
             request,
             &backtracked.text,
-            neural_trimmed,
+            &locked,
             &fast_result.polished_text,
-            backtracked.resolved_any,
+            true,
         );
         if report.reverted_to_safe_fallback {
             return Ok(fast_result);
@@ -692,11 +737,15 @@ impl PolishBackend for VTablePolishAdapter {
 
         Ok(PolishResult {
             polished_text: report.approved_text,
-            tier_used: PolishTierUsed::Tier2NeuralEditTagger,
-            latency: fast_result.latency,
+            tier_used: if slm_needed {
+                PolishTierUsed::Tier3SpeculativeSlm
+            } else {
+                PolishTierUsed::Tier2NeuralEditTagger
+            },
+            latency: Millis::new(start.elapsed().as_millis() as u64),
             applied_lexicon_terms: fast_result.applied_lexicon_terms,
             stripped_filler_count: fast_result.stripped_filler_count,
-            resolved_backtrack: fast_result.resolved_backtrack,
+            resolved_backtrack: fast_result.resolved_backtrack || slm_needed,
         })
     }
 }
@@ -1064,6 +1113,55 @@ pub extern "C" fn vf_clear_last_error() {
     ffi_guard_value((), clear_last_error_internal);
 }
 
+/// Returns `true` iff `raw_utf8` and `profile_tag` require Tier-3 neural SLM polish rather than `< 0.05ms` deterministic Tier-1/2 rules.
+#[no_mangle]
+pub unsafe extern "C" fn vf_should_invoke_slm_polish(
+    raw_utf8: *const c_char,
+    raw_len: usize,
+    profile_tag: u32,
+    is_secure_field: bool,
+) -> bool {
+    ffi_guard_value(false, || {
+        if is_secure_field || raw_utf8.is_null() || raw_len == 0 {
+            return false;
+        }
+        if profile_tag == VF_CONTEXT_SELECTED_TEXT_COMMAND {
+            return true;
+        }
+        let bytes = unsafe { slice::from_raw_parts(raw_utf8.cast::<u8>(), raw_len) };
+        let Ok(raw_text) = core::str::from_utf8(bytes) else {
+            return false;
+        };
+        let profile = match profile_tag {
+            VF_CONTEXT_CODE_IDE => AppContextProfile::CodeIde {
+                language_hint: None,
+            },
+            VF_CONTEXT_TERMINAL_CLI => AppContextProfile::TerminalCli,
+            VF_CONTEXT_CHAT_MESSAGING => AppContextProfile::ChatMessaging,
+            VF_CONTEXT_EMAIL => AppContextProfile::Email,
+            VF_CONTEXT_SELECTED_TEXT_COMMAND => AppContextProfile::SelectedTextCommand {
+                selected_text: String::new(),
+            },
+            _ => AppContextProfile::ProseDocument,
+        };
+        let pruned = prune_fillers_and_stutters(raw_text, "");
+        let itn = apply_inverse_text_normalization(&pruned.text);
+        let backtracked = resolve_self_corrections(&itn);
+        let req = PolishRequest {
+            session_id: voxflow_core::SessionId::INITIAL,
+            raw: RawTranscript::from_plain_text(raw_text, true),
+            profile,
+            surrounding: SurroundingContext {
+                is_secure_field,
+                ..SurroundingContext::default()
+            },
+            lexicon: Vec::new(),
+            budget: Millis::FAST_POLISH_BUDGET,
+        };
+        voxflow_polish::should_invoke_slm_polish(&req, backtracked.resolved_any)
+    })
+}
+
 /// Creates a new [`VfSessionHandle`] wired to optional [`VfNeuralBackendVTable`] and [`VfClientCallbacks`].
 #[no_mangle]
 pub unsafe extern "C" fn vf_session_create(
@@ -1110,15 +1208,9 @@ pub unsafe extern "C" fn vf_session_create(
                     last_partial: String::new(),
                 }));
             }
-            builder = builder.polish_backend(Box::new(VTablePolishAdapter {
-                shared: Some(shared),
-                fast_engine: FastPolishEngine::new(),
-            }));
+            builder = builder.polish_backend(Box::new(VTablePolishAdapter::new(Some(shared))));
         } else {
-            builder = builder.polish_backend(Box::new(VTablePolishAdapter {
-                shared: None,
-                fast_engine: FastPolishEngine::new(),
-            }));
+            builder = builder.polish_backend(Box::new(VTablePolishAdapter::new(None)));
         }
 
         if !client_callbacks.is_null() {
@@ -1554,6 +1646,7 @@ fn resample_ffi_pcm_to_16k(pcm: &[f32], src_hz: u32) -> Vec<f32> {
     out
 }
 
+#[cfg(not(target_os = "ios"))]
 fn write_ffi_utf8_output(
     text: &str,
     out_buf: *mut c_char,

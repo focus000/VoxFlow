@@ -10,7 +10,6 @@ use voxflow_hw::{
     HardwareCapabilities, HardwareCapabilitiesExt, ModelBundlePaths, RuntimeProfile,
     RuntimeProfileExt,
 };
-use voxflow_polish::FastPolishEngine;
 use voxflow_types::{
     Millis, PolishBackend, PolishRequest, RawTranscript, SampleRateHz, SessionId, SpeechEngine,
     SurroundingContext, VoxResult,
@@ -136,7 +135,7 @@ pub fn transcribe_and_polish_wav_file(
     let lex_path = resolve_lexicon_json_path();
     let lexicon = load_or_default_lexicon(&lex_path);
 
-    let mut speech = NcnnSpeechEngine::from_profile(profile)?;
+    let mut speech = NcnnSpeechEngine::from_profile(profile.clone())?;
     if !lexicon.entries().is_empty() {
         speech.set_hotwords(lexicon.entries())?;
     }
@@ -159,7 +158,7 @@ pub fn transcribe_and_polish_wav_file(
     };
     let ctx_profile = classify_context(&signals, &surrounding);
 
-    let polisher = FastPolishEngine::new();
+    let polisher = voxflow_asr::build_local_polish_engine(&profile);
     let t_pol = std::time::Instant::now();
     let polish_res = polisher.polish(&PolishRequest {
         session_id: SessionId::INITIAL,
@@ -360,7 +359,7 @@ pub mod win32_app {
         let mut builder = VoxOrchestrator::builder()
             .sample_rate(SampleRateHz::PCM_16KHZ)
             .pre_roll_window(Millis::new(600))
-            .polish_backend(Box::new(FastPolishEngine::new()))
+            .polish_backend(Box::new(voxflow_asr::build_local_polish_engine(&profile)))
             .context_provider(Box::new(ctx_provider))
             .text_injector(Box::new(injector))
             .observer(Box::new(Win32ObserverSink {

@@ -70,10 +70,15 @@ if [[ "${HOST_ARCH}" == "arm64" ]]; then
         "silero-vad-unified-256ms-v6.2.1.mlmodelc/model.mil"
         "silero-vad-unified-256ms-v6.2.1.mlmodelc/weights/weight.bin"
         "vocab.json"
+        "qwen3-0.6b-ane/vocab.json"
+        "qwen3-0.6b-ane/merges.txt"
+        "qwen3-0.6b-ane/qwen_embeddings.mlmodelc/weights/weight.bin"
+        "qwen3-0.6b-ane/qwen_FFN_PF_lut6_chunk_01of01.mlmodelc/weights/weight.bin"
+        "qwen3-0.6b-ane/qwen_lm_head_lut6.mlmodelc/weights/weight.bin"
     )
     MODELS_NAME="voxflow-models-coreml-ane-${VERSION}.tar.gz"
     MODELS_SUBDIR="CoreMLModels"
-    MODELS_LABEL="CoreML ANE speech models"
+    MODELS_LABEL="CoreML ANE speech and Qwen3-0.6B models"
 else
     MODEL_FILES=(
         "silero-vad/silero.ncnn.param"
@@ -88,10 +93,18 @@ else
         "streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.param"
         "streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.bin"
         "streaming-zipformer-small/tokens.txt"
+        "qwen3-0.6b-int8/model.json"
+        "qwen3-0.6b-int8/vocab.txt"
+        "qwen3-0.6b-int8/merges.txt"
+        "qwen3-0.6b-int8/qwen3_embed_token.ncnn.param"
+        "qwen3-0.6b-int8/qwen3_embed_token.ncnn.bin"
+        "qwen3-0.6b-int8/qwen3_proj_out.ncnn.param"
+        "qwen3-0.6b-int8/qwen3_decoder.ncnn.param"
+        "qwen3-0.6b-int8/qwen3_decoder.ncnn.bin"
     )
     MODELS_NAME="voxflow-models-ncnn-${VERSION}.tar.gz"
     MODELS_SUBDIR="models"
-    MODELS_LABEL="Multilingual ncnn speech models"
+    MODELS_LABEL="Multilingual ncnn speech and Qwen3-0.6B models"
 fi
 
 models_complete() {

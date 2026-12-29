@@ -158,19 +158,22 @@ if [[ "${INSTALL_IMK}" -eq 1 ]]; then
     mv "${TMP_LAUNCHER}" "${USER_LAUNCHER_APP}"
 
     USER_SUPPORT_DIR="${HOME}/Library/Application Support/VoxFlow"
-    if [[ "$(uname -m)" == "arm64" && -d "${REPO_ROOT}/models/coreml-ane/SenseVoiceSmall_int8.mlmodelc" && ! -d "${USER_SUPPORT_DIR}/CoreMLModels/SenseVoiceSmall_int8.mlmodelc" ]]; then
+    if [[ "$(uname -m)" == "arm64" && -d "${REPO_ROOT}/models/coreml-ane/SenseVoiceSmall_int8.mlmodelc" && ( ! -d "${USER_SUPPORT_DIR}/CoreMLModels/SenseVoiceSmall_int8.mlmodelc" || ! -d "${USER_SUPPORT_DIR}/CoreMLModels/qwen3-0.6b-ane/qwen_FFN_PF_lut6_chunk_01of01.mlmodelc" ) ]]; then
         mkdir -p "${USER_SUPPORT_DIR}"
         TMP_COREML="${USER_SUPPORT_DIR}/.CoreMLModels.install.$$"
         rm -rf "${TMP_COREML}"
         cp -R "${REPO_ROOT}/models/coreml-ane" "${TMP_COREML}"
         rm -rf "${USER_SUPPORT_DIR}/CoreMLModels"
         mv "${TMP_COREML}" "${USER_SUPPORT_DIR}/CoreMLModels"
-    elif [[ "$(uname -m)" == "x86_64" && -d "${REPO_ROOT}/models/sense-voice-int8" && ! -d "${USER_SUPPORT_DIR}/models/sense-voice-int8" ]]; then
+    elif [[ "$(uname -m)" == "x86_64" && -d "${REPO_ROOT}/models/sense-voice-int8" && ( ! -d "${USER_SUPPORT_DIR}/models/sense-voice-int8" || ! -f "${USER_SUPPORT_DIR}/models/qwen3-0.6b-int8/qwen3_decoder.ncnn.bin" ) ]]; then
         mkdir -p "${USER_SUPPORT_DIR}"
         TMP_NCNN="${USER_SUPPORT_DIR}/.models.install.$$"
         rm -rf "${TMP_NCNN}"
         mkdir -p "${TMP_NCNN}"
         cp -R "${REPO_ROOT}/models/silero-vad" "${REPO_ROOT}/models/sense-voice-int8" "${REPO_ROOT}/models/streaming-zipformer-small" "${TMP_NCNN}/"
+        if [[ -d "${REPO_ROOT}/models/qwen3-0.6b-int8" ]]; then
+            cp -R "${REPO_ROOT}/models/qwen3-0.6b-int8" "${TMP_NCNN}/"
+        fi
         rm -rf "${USER_SUPPORT_DIR}/models"
         mv "${TMP_NCNN}" "${USER_SUPPORT_DIR}/models"
     fi

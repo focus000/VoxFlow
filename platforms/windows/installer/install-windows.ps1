@@ -66,7 +66,7 @@ $RequiredModelHashes = [ordered]@{
     "silero-vad/silero.ncnn.param"                                 = "63f6ae6da5fd9a7667bd0ae545bdea9ede7ac8d64862cea4c7358283da31ae69"
     "silero-vad/silero.ncnn.bin"                                   = "f5e25dca6a759781caf9922cffffdb3124655a951237d1928d93224433cbd8ee"
     "sense-voice-int8/model.ncnn.param"                            = "5360612cabac83b51426b036bf93aa5806e0d5ec15de20b57ae024e7b6a25bb7"
-    "sense-voice-int8/model.ncnn.bin"                              = "21f6a09a6864175f09a8bb8d420d4a455ea492566d2f10404d6131cd3dab8f3c"
+    "sense-voice-int8/model.ncnn.bin"                              = "e3f4f1059cfb94785cea3cff45a5119d02505ed0159ec23232c0be77de9023d0"
     "sense-voice-int8/tokens.txt"                                  = "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc"
     "streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.param"  = "8025162b7d5042a4b06f3794fcd6bda7533eec65ce50533df7d8b0d91ff70887"
     "streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.bin"    = "0d3678d99dbb821d127511552c5c8451319a24469c5e5fbd9da1f7084254240f"
@@ -75,6 +75,14 @@ $RequiredModelHashes = [ordered]@{
     "streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.param"   = "75f733e68e479904181fdcf48a6a717b2b0fecbd364413e73bd44f25828922ce"
     "streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.bin"     = "2ee60ac939e61494ef3cacf2768e0d786ed7461e636664f078dd6829877b6377"
     "streaming-zipformer-small/tokens.txt"                         = "a8e0e4ec53810e433789b54a5c0134a7eaa2ffca595a6334d54c00da858841d3"
+    "qwen3-0.6b-int8/model.json"                                   = "33e433565ba3fb4982c8bf854e64f62952a6193ce94c26154f82bc1ae1ed6ee5"
+    "qwen3-0.6b-int8/vocab.txt"                                    = "36c3749fd3c87e2402f612459b45ae4e6ce5488a3ecde47a8a3ea3ed3d5dda5a"
+    "qwen3-0.6b-int8/merges.txt"                                   = "599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3"
+    "qwen3-0.6b-int8/qwen3_embed_token.ncnn.param"                 = "f8d8741ea4dec2e2e0a43dcbd0d9993cfa59d2a729bbabeb75bba9101f8a91ab"
+    "qwen3-0.6b-int8/qwen3_embed_token.ncnn.bin"                   = "297c38d88b9a0196016090f18ac0b84b8975566233bdafc2f610048d8c64cb5b"
+    "qwen3-0.6b-int8/qwen3_proj_out.ncnn.param"                    = "f541d86b9c837bc2718edfacca1ae5e21607f8bf5fdf0f20612386654cb86ca8"
+    "qwen3-0.6b-int8/qwen3_decoder.ncnn.param"                     = "c71fac81c6afc3250cd88611dd2ab6c1aabe60a015a086a634b0f9ff0cd6b22d"
+    "qwen3-0.6b-int8/qwen3_decoder.ncnn.bin"                       = "d625e72d8d4bc2d0557e3f96ccc85720e31b44a3cd78b74d01041e5492fd4c54"
 }
 
 if ($Uninstall) {
@@ -209,15 +217,16 @@ function Install-UpstreamModelsFallback {
     New-Item -ItemType Directory -Path (Join-Path $StageDir "silero-vad") -Force | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $StageDir "sense-voice-int8") -Force | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $StageDir "streaming-zipformer-small") -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $StageDir "qwen3-0.6b-int8") -Force | Out-Null
 
-    Write-Host "Fetching quantized ncnn models from upstream sherpa-ncnn and HuggingFace mirrors..."
+    Write-Host "Fetching quantized ncnn models from upstream sherpa-ncnn, HuggingFace, and ncnn modelzoo mirrors..."
     $sileroTar = Join-Path $dlTmp "silero.tar.bz2"
     Invoke-FileDownload -Url "https://github.com/k2-fsa/sherpa-ncnn/releases/download/models/sherpa-ncnn-silero-vad.tar.bz2" -Destination $sileroTar
     & tar.exe -xjf $sileroTar --strip-components=1 -C (Join-Path $StageDir "silero-vad")
     if ($LASTEXITCODE -ne 0) { throw "tar.exe failed unpacking silero.tar.bz2" }
 
     $svTar = Join-Path $dlTmp "sense-voice.tar.bz2"
-    Invoke-FileDownload -Url "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2" -Destination $svTar
+    Invoke-FileDownload -Url "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2" -Destination $svTar
     & tar.exe -xjf $svTar --strip-components=1 -C (Join-Path $StageDir "sense-voice-int8")
     if ($LASTEXITCODE -ne 0) { throw "tar.exe failed unpacking sense-voice.tar.bz2" }
     $svTestWavs = Join-Path $StageDir "sense-voice-int8\test_wavs"
@@ -237,6 +246,21 @@ function Install-UpstreamModelsFallback {
     )
     foreach ($f in $zfFiles) {
         Invoke-FileDownload -Url "$zfBase/$f" -Destination (Join-Path $StageDir "streaming-zipformer-small\$f")
+    }
+
+    $qwenBase = "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3_0.6b_int8"
+    $qwenFiles = @(
+        "model.json",
+        "vocab.txt",
+        "merges.txt",
+        "qwen3_embed_token.ncnn.param",
+        "qwen3_embed_token.ncnn.bin",
+        "qwen3_proj_out.ncnn.param",
+        "qwen3_decoder.ncnn.param",
+        "qwen3_decoder.ncnn.bin"
+    )
+    foreach ($f in $qwenFiles) {
+        Invoke-FileDownload -Url "$qwenBase/$f" -Destination (Join-Path $StageDir "qwen3-0.6b-int8\$f")
     }
 
     Remove-Item -Recurse -Force $dlTmp

@@ -394,17 +394,46 @@ fn prepare_clip_corpus(
     let mut clips = Vec::with_capacity(8);
     let mut scan_vad = NcnnSileroVad::auto_new()?;
 
-    let fixed_files: [(&str, &str, PathBuf, &str, &str, &str, &str, i32); 4] = [
-        (
-            "yue-11",
-            "Short Cantonese conversational utterance (2.69 s)",
-            bundle.models_root.join("sense-voice-int8/test_wavs/yue-11.wav"),
-            "WeChat",
-            "com.tencent.xinWeChat",
-            "Chat (WeChat)",
-            "zh-HK",
-            VF_LANG_AUTO,
-        ),
+    let yue11_path = bundle.models_root.join("sense-voice-int8/test_wavs/yue-11.wav");
+    if yue11_path.is_file() {
+        let (source_bytes, source_sha256) = sha256_file(&yue11_path)?;
+        let samples_16k = read_wav_16khz_mono(&yue11_path)?;
+        clips.push(PreparedClip {
+            clip_id: "short-2.7s".to_owned(),
+            description: "Short Cantonese conversational utterance (2.69 s)".to_owned(),
+            source_path: yue11_path.display().to_string(),
+            source_bytes,
+            source_sha256,
+            samples_16k,
+            app_name: "WeChat".to_owned(),
+            app_id: "com.tencent.xinWeChat".to_owned(),
+            profile_label: "Chat (WeChat)".to_owned(),
+            locale: "zh-HK".to_owned(),
+            language_id: VF_LANG_AUTO,
+            is_silence_guard_clip: false,
+        });
+    } else {
+        let zh_short_src = bundle.models_root.join("sense-voice-int8/test_wavs/zh.wav");
+        let (_, zh_sha) = sha256_file(&zh_short_src)?;
+        let mut samples_16k = read_wav_16khz_mono(&zh_short_src)?;
+        samples_16k.truncate(43_040);
+        clips.push(PreparedClip {
+            clip_id: "short-2.7s".to_owned(),
+            description: "Short Mandarin announcement prefix (2.69 s)".to_owned(),
+            source_path: format!("{} [0.00s..2.69s]", zh_short_src.display()),
+            source_bytes: (samples_16k.len() * 4) as u64,
+            source_sha256: zh_sha,
+            samples_16k,
+            app_name: "WeChat".to_owned(),
+            app_id: "com.tencent.xinWeChat".to_owned(),
+            profile_label: "Chat (WeChat)".to_owned(),
+            locale: "zh-CN".to_owned(),
+            language_id: VF_LANG_AUTO,
+            is_silence_guard_clip: false,
+        });
+    }
+
+    let fixed_files: [(&str, &str, PathBuf, &str, &str, &str, &str, i32); 3] = [
         (
             "yue",
             "Cantonese narrative speech utterance (5.15 s)",
@@ -627,7 +656,7 @@ fn measure_cold_startup(
     let t_full = Instant::now();
     let vad = NcnnSileroVad::from_profile(profile)?;
     let speech = NcnnSpeechEngine::from_bundle(profile.clone(), bundle)?;
-    let polish = FastPolishEngine::new();
+    let polish = voxflow_asr::build_local_polish_engine(profile);
 
     struct LangAwareSpeech {
         inner: InstrumentedSpeech,
@@ -1126,7 +1155,7 @@ pub fn run_e2e_audio(
 
     let short_utterance_stop_to_commit_median_ms = clip_reports
         .iter()
-        .find(|c| c.clip_id == "yue-11")
+        .find(|c| c.clip_id == "short-2.7s")
         .map(|c| c.stop_to_commit_ms.median_ms)
         .unwrap_or(0.0);
 

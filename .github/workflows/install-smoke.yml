@@ -56,6 +56,7 @@ jobs:
           test -s "${HOME}/Library/Application Support/VoxFlow/models/sense-voice-int8/model.ncnn.bin"
           test -s "${HOME}/Library/Application Support/VoxFlow/models/silero-vad/silero.ncnn.bin"
           test -s "${HOME}/Library/Application Support/VoxFlow/models/streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.bin"
+          test -s "${HOME}/Library/Application Support/VoxFlow/models/qwen3-0.6b-int8/qwen3_decoder.ncnn.bin"
           test ! -d "${HOME}/Library/Application Support/VoxFlow/CoreMLModels"
           INSTALLED="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "/Library/Input Methods/VoxFlow.app/Contents/Info.plist")"
           printf 'Installed CFBundleShortVersionString: %s\n' "${INSTALLED}"
@@ -84,6 +85,7 @@ jobs:
           test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/silero-vad-unified-256ms-v6.2.1.mlmodelc/weights/weight.bin"
           test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/silero-vad-unified-256ms-v6.2.1.mlmodelc/metadata.json"
           test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/vocab.json"
+          test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/qwen3-0.6b-ane/qwen_FFN_PF_lut6_chunk_01of01.mlmodelc/weights/weight.bin"
           test -s "${HOME}/Library/Application Support/VoxFlow/CoreMLModels/ATTRIBUTION.txt"
 
           VOXFLOW_HOST_ARCH=arm64 sh install.sh | tee /tmp/vf-install-sh-arm64-idempotent.log
@@ -179,6 +181,7 @@ jobs:
           grep -F "VoxFlow Linux Daemon ${VOXFLOW_TAG}" /tmp/vf-status.txt
           test -s "${HOME}/.local/share/voxflow/models/sense-voice-int8/model.ncnn.bin"
           test -s "${HOME}/.local/share/voxflow/models/streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.bin"
+          test -s "${HOME}/.local/share/voxflow/models/qwen3-0.6b-int8/qwen3_decoder.ncnn.bin"
 
       - name: Rerun .deb install in place
         run: sh install.sh
@@ -245,7 +248,8 @@ jobs:
             "bin\voxflow_tsf.dll",
             "models\silero-vad\silero.ncnn.bin",
             "models\sense-voice-int8\model.ncnn.bin",
-            "models\streaming-zipformer-small\encoder_jit_trace-pnnx.ncnn.bin"
+            "models\streaming-zipformer-small\encoder_jit_trace-pnnx.ncnn.bin",
+            "models\qwen3-0.6b-int8\qwen3_decoder.ncnn.bin"
           )) {
             $p = Join-Path $root $rel
             if (-not (Test-Path $p)) { throw "missing $p" }

@@ -18,10 +18,9 @@ fi
 mkdir -p "${BUILD_OUT}"
 
 if [[ "${UNAME_S}" == "Darwin" ]]; then
-    export IPHONEOS_DEPLOYMENT_TARGET="18.0"
     export MACOSX_DEPLOYMENT_TARGET="15.0"
     mkdir -p "${BUILD_OUT}/rust-ffi"
-    cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" -p voxflow-ffi --release --target aarch64-apple-ios
+    IPHONEOS_DEPLOYMENT_TARGET="18.0" cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" -p voxflow-ffi --release --target aarch64-apple-ios
     cp "${REPO_ROOT}/target/aarch64-apple-ios/release/libvoxflow_ffi.a" "${BUILD_OUT}/rust-ffi/libvoxflow_ffi.a.tmp"
     mv "${BUILD_OUT}/rust-ffi/libvoxflow_ffi.a.tmp" "${BUILD_OUT}/rust-ffi/libvoxflow_ffi.a"
 

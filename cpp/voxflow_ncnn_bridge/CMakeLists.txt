@@ -18,6 +18,7 @@ set(BRIDGE_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/src/hw_probe.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/vad_runner.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/asr_runner.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/slm_runner.cpp"
     "${KNF_ROOT_DIR}/kaldi-native-fbank/csrc/feature-fbank.cc"
     "${KNF_ROOT_DIR}/kaldi-native-fbank/csrc/feature-functions.cc"
     "${KNF_ROOT_DIR}/kaldi-native-fbank/csrc/feature-mfcc.cc"

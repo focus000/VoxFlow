@@ -323,6 +323,11 @@ struct VerifyCoreMLANEBundleCLI {
             "\(vadBundleName)/metadata.json",
             "\(vadBundleName)/model.mil",
             "\(vadBundleName)/weights/weight.bin",
+            "qwen3-0.6b-ane/vocab.json",
+            "qwen3-0.6b-ane/merges.txt",
+            "qwen3-0.6b-ane/qwen_embeddings.mlmodelc/weights/weight.bin",
+            "qwen3-0.6b-ane/qwen_FFN_PF_lut6_chunk_01of01.mlmodelc/weights/weight.bin",
+            "qwen3-0.6b-ane/qwen_lm_head_lut6.mlmodelc/weights/weight.bin",
             "vocab.json",
             "ATTRIBUTION.txt"
         ]

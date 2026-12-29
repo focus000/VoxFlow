@@ -267,7 +267,15 @@ public final class VoxFlowCoordinator {
         "streaming-zipformer-small/decoder_jit_trace-pnnx.ncnn.bin",
         "streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.param",
         "streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.bin",
-        "streaming-zipformer-small/tokens.txt"
+        "streaming-zipformer-small/tokens.txt",
+        "qwen3-0.6b-int8/model.json",
+        "qwen3-0.6b-int8/vocab.txt",
+        "qwen3-0.6b-int8/merges.txt",
+        "qwen3-0.6b-int8/qwen3_embed_token.ncnn.param",
+        "qwen3-0.6b-int8/qwen3_embed_token.ncnn.bin",
+        "qwen3-0.6b-int8/qwen3_proj_out.ncnn.param",
+        "qwen3-0.6b-int8/qwen3_decoder.ncnn.param",
+        "qwen3-0.6b-int8/qwen3_decoder.ncnn.bin"
     ]
 
     public let aneRunner: CoreMLANERunner

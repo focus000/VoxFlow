@@ -36,7 +36,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build pkg-config curl git zip file python3 clang dpkg-dev \
+            aria2 build-essential cmake ninja-build pkg-config curl git zip file python3 clang dpkg-dev \
             libasound2-dev libgtk-3-dev libwayland-dev libxtst-dev \
             libx11-dev libxfixes-dev libxext-dev libibus-1.0-dev libfcitx5core-dev \
             libfcitx5utils-dev libvulkan1 mesa-vulkan-drivers
@@ -110,12 +110,12 @@ jobs:
 
           LC_ALL=C tar -C models --exclude='sense-voice-int8/test_wavs' \
             --sort=name --mtime='UTC 2026-01-01' --owner=0 --group=0 --numeric-owner \
-            -cf - MANIFEST.json silero-vad streaming-zipformer-small sense-voice-int8 \
+            -cf - MANIFEST.json silero-vad streaming-zipformer-small sense-voice-int8 qwen3-0.6b-int8 \
             | gzip -n -6 > "${OUT_DIR}/voxflow-models-ncnn-${VERSION}.tar.gz"
 
           LC_ALL=C tar -C models/coreml-ane \
             --sort=name --mtime='UTC 2026-01-01' --owner=0 --group=0 --numeric-owner \
-            -cf - ATTRIBUTION.txt vocab.json silero-vad-unified-256ms-v6.2.1.mlmodelc SenseVoicePreprocessor.mlmodelc SenseVoiceSmall_int8.mlmodelc \
+            -cf - ATTRIBUTION.txt vocab.json silero-vad-unified-256ms-v6.2.1.mlmodelc SenseVoicePreprocessor.mlmodelc SenseVoiceSmall_int8.mlmodelc qwen3-0.6b-ane \
             | gzip -n -6 > "${OUT_DIR}/voxflow-models-coreml-ane-${VERSION}.tar.gz"
 
           cp ui/simulator/index.html "${OUT_DIR}/voxflow-${VERSION}-workbench-simulator.html"
@@ -167,7 +167,7 @@ jobs:
             mingw-w64 gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix
 
       - name: Fetch third-party C++ sources for static ncnn SimpleVK build
-        run: ./scripts/fetch-models.sh
+        run: ./scripts/fetch-models.sh --sdk-only
 
       - name: Cross-build and audit Windows TSF DLL and Win32 daemon
         run: |
@@ -278,8 +278,11 @@ jobs:
             echo "VOXFLOW_CODESIGN_IDENTITY=-" >> "${GITHUB_ENV}"
           fi
 
-      - name: Fetch C++ third-party sources and multilingual speech models
+      - name: Fetch C++ third-party sources and multilingual speech & SLM models
         run: |
+          if ! command -v aria2c >/dev/null 2>&1; then
+            brew install aria2
+          fi
           ./scripts/fetch-models.sh
           ./scripts/fetch-coreml-models.sh
 
@@ -501,7 +504,7 @@ jobs:
             printf -- '- Pin this release with `VOXFLOW_VERSION=%s` (sh) or `$env:VOXFLOW_VERSION=%s` (PowerShell).\n\n' "${TAG}" "'${TAG}'"
             printf '### Direct Native Installers\n\n'
             printf -- '- **macOS 15+ Universal (`arm64` CoreML ANE + `x86_64` ncnn SIMD)**:\n'
-            printf -- '  - One-click `.pkg` installer (installs `/Applications/VoxFlow.app` in Launchpad, installs `/Library/Input Methods/VoxFlow.app`, auto-registers in macOS Input Sources, runs `SenseVoiceSmall_int8.mlmodelc + silero-vad-unified-256ms-v6.2.1.mlmodelc` on the Apple Neural Engine on M1–M5 Macs with automatic `ncnn` SIMD fallback on Intel Macs, and polishes transcripts via Rust `FastPolishEngine`): [`VoxFlow-%s-macos-universal.pkg`](%s/VoxFlow-%s-macos-universal.pkg)\n' "${TAG}" "${BASE_DL}" "${TAG}"
+            printf -- '  - One-click `.pkg` installer (installs `/Applications/VoxFlow.app` in Launchpad, installs `/Library/Input Methods/VoxFlow.app`, auto-registers in macOS Input Sources, runs `SenseVoiceSmall_int8.mlmodelc + silero-vad-unified-256ms-v6.2.1.mlmodelc + Qwen3-0.6B-LUT6` on the Apple Neural Engine on M1–M5 Macs with automatic `ncnn` `SenseVoiceSmall + Qwen3-0.6B-INT8` SIMD fallback on Intel Macs, and gates neural rewrites via `< 0.05 ms` Tier-1/2 `FastPolishEngine` + 12-rule `SafetyValidator`): [`VoxFlow-%s-macos-universal.pkg`](%s/VoxFlow-%s-macos-universal.pkg)\n' "${TAG}" "${BASE_DL}" "${TAG}"
             printf -- '  - Disk image (`.dmg` with `VoxFlow-Installer.pkg` + `README.txt`): [`VoxFlow-%s-macos-universal.dmg`](%s/VoxFlow-%s-macos-universal.dmg)\n' "${TAG}" "${BASE_DL}" "${TAG}"
             printf -- '  - CoreML Apple Neural Engine model bundle (`arm64` M1–M5): [`voxflow-models-coreml-ane-%s.tar.gz`](%s/voxflow-models-coreml-ane-%s.tar.gz)\n' "${TAG}" "${BASE_DL}" "${TAG}"
             printf -- '- **iOS 18+ (`arm64`, `A15..A19`, SideStore / AltStore / Feather / Sideloadly)**:\n'
