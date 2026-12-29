@@ -28,6 +28,6 @@ cask "voxflow" do
 
   caveats <<~EOS
     VoxFlow is installed in Launchpad (/Applications/VoxFlow.app) and registered in your macOS Input Sources menu.
-    Click "Allow Microphone & On-Device Speech", pick F5 or Fn (Hold) as your trigger key, and speak Chinese or English in any text field.
+    Grant Microphone and Accessibility permissions, hold Option+Space (or F5 / Fn Hold), and speak Chinese or English in any text field.
   EOS
 end
