@@ -87,11 +87,20 @@ clang -arch arm64 -arch x86_64 -mmacosx-version-min=15.0 -O2 -fobjc-arc \
 chmod 0755 "${STAGING_APP}/Contents/MacOS/voxflow-register-ime"
 lipo -info "${STAGING_APP}/Contents/MacOS/voxflow-register-ime"
 
-clang -std=c11 -arch arm64 -arch x86_64 -mmacosx-version-min=15.0 -Oz -Wl,-dead_strip \
+LAUNCHER_ARM64="${BUILD_DIR}/.VoxFlowLauncher.arm64.$$"
+LAUNCHER_X86_64="${BUILD_DIR}/.VoxFlowLauncher.x86_64.$$"
+clang -std=c11 -arch arm64 -mmacosx-version-min=15.0 -Oz -Wl,-dead_strip \
     -Wall -Wextra -Werror -framework CoreFoundation \
     "${SCRIPT_DIR}/Tools/voxflow_launcher.c" \
-    -o "${STAGING_LAUNCHER}/Contents/MacOS/VoxFlowLauncher"
-strip -Sx "${STAGING_LAUNCHER}/Contents/MacOS/VoxFlowLauncher" 2>/dev/null || true
+    -o "${LAUNCHER_ARM64}"
+clang -std=c11 -arch x86_64 -mmacosx-version-min=15.0 -Oz -Wl,-dead_strip -Wl,-segalign,0x1000 \
+    -Wall -Wextra -Werror -framework CoreFoundation \
+    "${SCRIPT_DIR}/Tools/voxflow_launcher.c" \
+    -o "${LAUNCHER_X86_64}"
+strip -Sx "${LAUNCHER_ARM64}" "${LAUNCHER_X86_64}" 2>/dev/null || true
+lipo -create -segalign x86_64 0x1000 "${LAUNCHER_X86_64}" "${LAUNCHER_ARM64}" \
+    -output "${STAGING_LAUNCHER}/Contents/MacOS/VoxFlowLauncher"
+rm -f "${LAUNCHER_ARM64}" "${LAUNCHER_X86_64}"
 chmod 0755 "${STAGING_LAUNCHER}/Contents/MacOS/VoxFlowLauncher"
 lipo -info "${STAGING_LAUNCHER}/Contents/MacOS/VoxFlowLauncher"
 

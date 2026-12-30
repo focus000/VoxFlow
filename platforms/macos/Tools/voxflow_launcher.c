@@ -33,6 +33,27 @@ static long parse_semantic_version_rank(const char *ver) {
     return strtol(ver, NULL, 10);
 }
 
+static CFStringRef lookup_info_plist_string(CFBundleRef bundle, const char *key_utf8) {
+    if (bundle == NULL || key_utf8 == NULL) {
+        return NULL;
+    }
+    CFStringRef key = CFStringCreateWithCStringNoCopy(
+        kCFAllocatorDefault,
+        key_utf8,
+        kCFStringEncodingUTF8,
+        kCFAllocatorNull
+    );
+    if (key == NULL) {
+        return NULL;
+    }
+    CFTypeRef val = CFBundleGetValueForInfoDictionaryKey(bundle, key);
+    CFRelease(key);
+    if (val != NULL && CFGetTypeID(val) == CFStringGetTypeID()) {
+        return (CFStringRef)val;
+    }
+    return NULL;
+}
+
 static long read_bundle_version_rank(const char *bundle_path) {
     if (bundle_path == NULL || bundle_path[0] == '\0') {
         return -1;
@@ -58,22 +79,16 @@ static long read_bundle_version_rank(const char *bundle_path) {
     }
 
     long rank = 0;
-    CFStringRef short_ver = (CFStringRef)CFBundleGetValueForInfoDictionaryKey(
-        bundle,
-        CFSTR("CFBundleShortVersionString")
-    );
-    if (short_ver != NULL && CFGetTypeID(short_ver) == CFStringGetTypeID()) {
+    CFStringRef short_ver = lookup_info_plist_string(bundle, "CFBundleShortVersionString");
+    if (short_ver != NULL) {
         char buf[64];
         if (CFStringGetCString(short_ver, buf, sizeof(buf), kCFStringEncodingUTF8)) {
             rank = parse_semantic_version_rank(buf);
         }
     }
     if (rank <= 0) {
-        CFStringRef build_ver = (CFStringRef)CFBundleGetValueForInfoDictionaryKey(
-            bundle,
-            CFSTR("CFBundleVersion")
-        );
-        if (build_ver != NULL && CFGetTypeID(build_ver) == CFStringGetTypeID()) {
+        CFStringRef build_ver = lookup_info_plist_string(bundle, "CFBundleVersion");
+        if (build_ver != NULL) {
             char buf[64];
             if (CFStringGetCString(build_ver, buf, sizeof(buf), kCFStringEncodingUTF8)) {
                 rank = strtol(buf, NULL, 10);
@@ -88,11 +103,8 @@ static void print_launcher_version(void) {
     char ver_buf[64] = "0.1.10";
     CFBundleRef main_bundle = CFBundleGetMainBundle();
     if (main_bundle != NULL) {
-        CFStringRef short_ver = (CFStringRef)CFBundleGetValueForInfoDictionaryKey(
-            main_bundle,
-            CFSTR("CFBundleShortVersionString")
-        );
-        if (short_ver != NULL && CFGetTypeID(short_ver) == CFStringGetTypeID()) {
+        CFStringRef short_ver = lookup_info_plist_string(main_bundle, "CFBundleShortVersionString");
+        if (short_ver != NULL) {
             (void)CFStringGetCString(short_ver, ver_buf, sizeof(ver_buf), kCFStringEncodingUTF8);
         }
     }
