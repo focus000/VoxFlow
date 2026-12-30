@@ -7,7 +7,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 SKIP_LINUX=0
 LINUX_HOST="${VOXFLOW_LINUX_HOST:-kkwinds@omarchy.local}"
-LINUX_DIR="${VOXFLOW_LINUX_DIR:-~/VoxFlow}"
+LINUX_DIR="${VOXFLOW_LINUX_DIR:-/tmp/vf-prepush-linux}"
 
 for arg in "$@"; do
     case "${arg}" in
@@ -26,9 +26,22 @@ for arg in "$@"; do
     esac
 done
 
+IOS_DD="/tmp/vf-ios-prepush.$$"
+FFI_VERIFY_BIN="/tmp/verify_macos_ffi_bridge.$$"
+OUT_DIR="/tmp/vf-prepush-macos-dist.$$"
+EXPAND_DIR="/tmp/vf-prepush-pkg-expand.$$"
+MNT_DIR="/tmp/vf-prepush-dmg-mnt.$$"
+cleanup_all() {
+    hdiutil detach "${MNT_DIR}" >/dev/null 2>&1 || true
+    rm -rf "${IOS_DD}" "${FFI_VERIFY_BIN}" "${OUT_DIR}" "${EXPAND_DIR}" "${MNT_DIR}"
+}
+trap cleanup_all EXIT
+
 cd "${REPO_ROOT}"
 
 VERSION="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+
+ruby -c Casks/voxflow.rb
 
 RUSTFLAGS="-D warnings" cargo test \
     --manifest-path platforms/windows/voxflow-win-app/Cargo.toml \
@@ -51,8 +64,6 @@ cargo run --locked --offline --release -p voxflow-bench -- statechart-stress
 python3 scripts/export_coreml_ane.py --self-test
 
 ./platforms/ios/build-ios.sh
-IOS_DD="/tmp/vf-ios-prepush.$$"
-rm -rf "${IOS_DD}"
 if command -v xcodegen >/dev/null 2>&1; then
     xcodebuild \
         -project platforms/ios/VoxFlowIOS.xcodeproj \
@@ -66,6 +77,7 @@ if command -v xcodegen >/dev/null 2>&1; then
         AD_HOC_CODE_SIGNING_ALLOWED=YES \
         build >/dev/null
 else
+    printf 'WARN verify-prepush: xcodegen not installed; verifying VoxFlowIOS-Package SwiftPM target instead of full VoxFlowApp .ipa project\n' >&2
     (
         cd platforms/ios
         xcodebuild \
@@ -80,7 +92,6 @@ rm -rf "${IOS_DD}"
 
 VOXFLOW_VERSION="${VERSION}" ./platforms/macos/build-macos.sh
 
-FFI_VERIFY_BIN="/tmp/verify_macos_ffi_bridge.$$"
 clang -std=c11 -O2 -Wall -Wextra -Werror \
     -I include \
     platforms/macos/Tests/verify_macos_ffi_bridge.c \
@@ -102,15 +113,6 @@ test "${LAUNCHER_BYTES}" -lt 131072
 
 LAUNCH_LSUI="$(/usr/libexec/PlistBuddy -c 'Print :LSUIElement' platforms/macos/build/Applications/VoxFlow.app/Contents/Info.plist)"
 test "${LAUNCH_LSUI}" = "false" || test "${LAUNCH_LSUI}" = "0"
-
-OUT_DIR="/tmp/vf-prepush-macos-dist.$$"
-EXPAND_DIR="/tmp/vf-prepush-pkg-expand.$$"
-MNT_DIR="/tmp/vf-prepush-dmg-mnt.$$"
-cleanup_pkg() {
-    hdiutil detach "${MNT_DIR}" >/dev/null 2>&1 || true
-    rm -rf "${OUT_DIR}" "${EXPAND_DIR}" "${MNT_DIR}"
-}
-trap cleanup_pkg EXIT
 
 ./platforms/macos/package-macos.sh --version "${VERSION}" --out-dir "${OUT_DIR}"
 PKG_FILE="${OUT_DIR}/VoxFlow-${VERSION}-macos-universal.pkg"
@@ -136,17 +138,47 @@ test -f "${MNT_DIR}/README.txt"
 hdiutil detach "${MNT_DIR}" >/dev/null
 
 if [[ "${SKIP_LINUX}" -eq 0 ]]; then
-    rsync -az \
+    ssh "${LINUX_HOST}" "mkdir -p ${LINUX_DIR}"
+    rsync -az --delete \
         --exclude '.git' \
         --exclude 'target' \
         --exclude 'models' \
+        --exclude 'third_party' \
         --exclude '.audit' \
         --exclude 'build' \
+        --exclude 'build.noindex' \
         --exclude 'platforms/macos/build' \
+        --exclude 'platforms/macos/build.noindex' \
         --exclude 'platforms/macos/.build' \
         --exclude 'platforms/ios/build' \
         ./ "${LINUX_HOST}:${LINUX_DIR}/"
-    ssh "${LINUX_HOST}" "export PATH=\"\$HOME/.cargo/bin:\$PATH\" CARGO_NET_OFFLINE=true && cd ${LINUX_DIR} && RUSTFLAGS=\"-D warnings\" cargo test --locked --offline --release -p voxflow-types -p voxflow-hw -p voxflow-ctx -p voxflow-dict -p voxflow-polish -p voxflow-bean -p voxflow-core -p voxflow-audio -p voxflow-asr -p voxflow-ffi -p voxflow-linux-daemon && ./platforms/linux/install-linux.sh --user --build && if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then ./scripts/cross-build-windows.sh; fi"
+    ssh "${LINUX_HOST}" "set -euo pipefail
+export PATH=\"\$HOME/.cargo/bin:\$PATH\" CARGO_NET_OFFLINE=true RUSTUP_HOME=\"\$HOME/.rustup\" CARGO_HOME=\"\$HOME/.cargo\"
+for shared_dir in models third_party; do
+    if [ -d \"\$HOME/VoxFlow/\${shared_dir}\" ] && [ ! -e \"${LINUX_DIR}/\${shared_dir}\" ]; then
+        ln -s \"\$HOME/VoxFlow/\${shared_dir}\" \"${LINUX_DIR}/\${shared_dir}\"
+    fi
+done
+cd \"${LINUX_DIR}\"
+RUSTFLAGS=\"-D warnings\" cargo test --locked --offline --release \
+    -p voxflow-types -p voxflow-hw -p voxflow-ctx -p voxflow-dict -p voxflow-polish \
+    -p voxflow-bean -p voxflow-core -p voxflow-audio -p voxflow-asr -p voxflow-ffi -p voxflow-linux-daemon
+SMOKE_HOME=\"/tmp/vf-prepush-home.\$\$\"
+trap 'rm -rf \"\${SMOKE_HOME}\"' EXIT
+mkdir -p \"\${SMOKE_HOME}/.local/share/voxflow\"
+if [ -d \"\$HOME/VoxFlow/models\" ]; then
+    ln -s \"\$HOME/VoxFlow/models\" \"\${SMOKE_HOME}/.local/share/voxflow/models\"
+fi
+HOME=\"\${SMOKE_HOME}\" ./platforms/linux/install-linux.sh --user --build --skip-systemd
+HOME=\"\${SMOKE_HOME}\" \"\${SMOKE_HOME}/.local/bin/voxflow-linux-daemon\" --status
+if [ -f \"\$HOME/VoxFlow/models/sense-voice-int8/test_wavs/zh.wav\" ]; then
+    HOME=\"\${SMOKE_HOME}\" \"\${SMOKE_HOME}/.local/bin/voxflow-linux-daemon\" --transcribe-wav \"\$HOME/VoxFlow/models/sense-voice-int8/test_wavs/zh.wav\" --app-id org.telegram.desktop
+fi
+if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+    ./scripts/cross-build-windows.sh
+else
+    printf 'WARN verify-prepush: x86_64-w64-mingw32-gcc not installed on %s; skipped cross-build-windows.sh\n' '${LINUX_HOST}' >&2
+fi"
 fi
 
-printf 'PASS verify-prepush: all local macOS + iOS + Windows-lock + Omarchy Linux gates green for %s\n' "${VERSION}"
+printf 'PASS verify-prepush: local macOS + iOS + Windows-lib + Omarchy Linux gates green for %s\n' "${VERSION}"

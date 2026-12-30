@@ -1,5 +1,6 @@
 target/
 build/
+build.noindex/
 cmake-build-*/
 .build/
 .audit/

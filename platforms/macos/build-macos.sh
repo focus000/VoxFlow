@@ -41,8 +41,13 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
     exit 1
 fi
 
+BUILD_STORAGE_DIR="${SCRIPT_DIR}/build.noindex"
+if [[ -d "${BUILD_DIR}" && ! -L "${BUILD_DIR}" ]]; then
+    rm -rf "${BUILD_DIR}"
+fi
+mkdir -p "${BUILD_STORAGE_DIR}"
+ln -sfn build.noindex "${BUILD_DIR}"
 mkdir -p "${UNIVERSAL_LIB_DIR}" "${LAUNCHER_DIR}"
-: > "${BUILD_DIR}/.metadata_never_index"
 
 export MACOSX_DEPLOYMENT_TARGET="15.0"
 
