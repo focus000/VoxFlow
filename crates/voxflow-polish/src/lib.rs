@@ -24,7 +24,10 @@ pub use selection_cmd::{execute_selected_text_command, strip_meta_commentary, Ti
 pub use structure::{apply_cjk_latin_spacing, format_structure_and_punctuation};
 pub use validator::{SafetyRuleViolation, SafetyValidator, ValidationReport};
 pub use voxflow_ctx::{AppContextProfile, SurroundingContext};
-pub use voxflow_dict::{is_cjk_han, LexiconEntry, UserLexicon};
+pub use voxflow_dict::{
+    apply_builtin_tech_homophones, is_cjk_han, LexiconEntry, UserLexicon,
+    BUILTIN_TECH_HOMOPHONE_PHRASES,
+};
 pub use voxflow_types::{
     Millis, PolishBackend, PolishRequest, PolishResult, PolishTierUsed, QwenPolishMode, VoxResult,
 };
@@ -605,6 +608,32 @@ mod tests {
             .violations
             .contains(&SafetyRuleViolation::Rule09PronounPolarityFlipped));
 
+        let r9_zh_src = "麻烦你帮我检查一下接口文档。";
+        let r9_zh = SafetyValidator::validate(
+            &req,
+            r9_zh_src,
+            "好的，我来帮你检查一下接口文档。",
+            r9_zh_src,
+            false,
+        );
+        assert!(r9_zh.reverted_to_safe_fallback);
+        assert!(r9_zh
+            .violations
+            .contains(&SafetyRuleViolation::Rule09PronounPolarityFlipped));
+
+        let r9_zh_rev_src = "我来帮你看一下识别效果。";
+        let r9_zh_rev = SafetyValidator::validate(
+            &req,
+            r9_zh_rev_src,
+            "你来帮我看一下识别效果。",
+            r9_zh_rev_src,
+            false,
+        );
+        assert!(r9_zh_rev.reverted_to_safe_fallback);
+        assert!(r9_zh_rev
+            .violations
+            .contains(&SafetyRuleViolation::Rule09PronounPolarityFlipped));
+
         let r10_req = PolishRequest {
             raw: RawTranscript::from_plain_text("send it at 3 wait no 4 pm", true),
             ..req.clone()
@@ -803,5 +832,31 @@ mod tests {
         assert_eq!(force_sel.tier_used, PolishTierUsed::Tier3SpeculativeSlm);
         assert_eq!(force_sel.polished_text, "SLM[First item. Second item.]");
         assert_eq!(slm.selection_calls.load(Ordering::SeqCst), 1);
+
+        let fast_det = FastPolishEngine::new();
+        let homo_req = PolishRequest {
+            session_id: SessionId::INITIAL,
+            raw: RawTranscript::from_plain_text(
+                "嗯帮我把借口文档推到给特哈布触发云端西埃发个瑞丽斯，切换磨型看下笑果",
+                true,
+            ),
+            profile: AppContextProfile::ChatMessaging,
+            surrounding: SurroundingContext {
+                locale: "zh-CN".to_owned(),
+                ..SurroundingContext::default()
+            },
+            lexicon: Vec::new(),
+            budget: Millis::FAST_POLISH_BUDGET,
+        };
+        let homo_res = fast_det.polish(&homo_req).unwrap();
+        assert_eq!(homo_res.tier_used, PolishTierUsed::Tier1DeterministicAst);
+        assert!(homo_res.polished_text.contains("帮我"));
+        assert!(homo_res.polished_text.contains("接口文档"));
+        assert!(homo_res.polished_text.contains("GitHub"));
+        assert!(homo_res.polished_text.contains("云端"));
+        assert!(homo_res.polished_text.contains("CI"));
+        assert!(homo_res.polished_text.contains("Release"));
+        assert!(homo_res.polished_text.contains("切换模型"));
+        assert!(homo_res.polished_text.contains("看下效果"));
     }
 }

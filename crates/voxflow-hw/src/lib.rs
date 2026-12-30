@@ -462,7 +462,9 @@ fn is_valid_models_dir(candidate: &Path) -> bool {
             || candidate.join("sense-voice-int8/model.ncnn.param").is_file()
             || candidate
                 .join("streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.param")
-                .is_file())
+                .is_file()
+            || candidate.join("qwen3-asr-0.6b-int8/model.json").is_file()
+            || candidate.join("qwen3-asr-1.7b-int8/model.json").is_file())
 }
 
 fn non_empty_env_path(key: &str) -> Option<PathBuf> {
@@ -704,11 +706,72 @@ impl ModelBundlePaths {
 
     /// Returns `true` when all required `Qwen3-0.6B-INT8` `ncnn` files exist on disk.
     pub fn has_qwen3_slm(&self) -> bool {
-        self.qwen3_slm_dir.join("qwen3_decoder.ncnn.param").is_file()
-            && self.qwen3_slm_dir.join("qwen3_decoder.ncnn.bin").is_file()
-            && self.qwen3_slm_dir.join("qwen3_embed_token.ncnn.bin").is_file()
-            && self.qwen3_slm_dir.join("vocab.txt").is_file()
-            && self.qwen3_slm_dir.join("merges.txt").is_file()
+        Self::is_valid_qwen_slm_dir(&self.qwen3_slm_dir, "qwen3")
+    }
+
+    /// Returns the `models/qwen3-asr-0.6b-int8` bundle directory path.
+    pub fn qwen3_asr_0_6b_dir(&self) -> PathBuf {
+        self.models_root.join("qwen3-asr-0.6b-int8")
+    }
+
+    /// Returns the `models/qwen3-asr-1.7b-int8` bundle directory path.
+    pub fn qwen3_asr_1_7b_dir(&self) -> PathBuf {
+        self.models_root.join("qwen3-asr-1.7b-int8")
+    }
+
+    /// Returns the `models/qwen3.5-2b-int8` bundle directory path.
+    pub fn qwen35_2b_slm_dir(&self) -> PathBuf {
+        self.models_root.join("qwen3.5-2b-int8")
+    }
+
+    /// Returns the `models/qwen3.5-4b-int8` bundle directory path.
+    pub fn qwen35_4b_slm_dir(&self) -> PathBuf {
+        self.models_root.join("qwen3.5-4b-int8")
+    }
+
+    /// Returns `true` when all required `Qwen3-ASR-0.6B-INT8` `ncnn` files exist on disk.
+    pub fn has_qwen3_asr_0_6b(&self) -> bool {
+        Self::is_valid_qwen3_asr_dir(&self.qwen3_asr_0_6b_dir())
+    }
+
+    /// Returns `true` when all required `Qwen3-ASR-1.7B-INT8` `ncnn` files exist on disk.
+    pub fn has_qwen3_asr_1_7b(&self) -> bool {
+        Self::is_valid_qwen3_asr_dir(&self.qwen3_asr_1_7b_dir())
+    }
+
+    /// Returns `true` when all required `Qwen3.5-2B-INT8` `ncnn` files exist on disk.
+    pub fn has_qwen35_2b_slm(&self) -> bool {
+        Self::is_valid_qwen_slm_dir(&self.qwen35_2b_slm_dir(), "qwen3.5_2b")
+    }
+
+    /// Returns `true` when all required `Qwen3.5-4B-INT8` `ncnn` files exist on disk.
+    pub fn has_qwen35_4b_slm(&self) -> bool {
+        Self::is_valid_qwen_slm_dir(&self.qwen35_4b_slm_dir(), "qwen3.5_4b")
+    }
+
+    /// Checks whether `dir` contains a complete `Qwen3-ASR` (`0.6B` or `1.7B`) `ncnn` bundle.
+    pub fn is_valid_qwen3_asr_dir(dir: &Path) -> bool {
+        dir.join("model.json").is_file()
+            && dir.join("vocab.txt").is_file()
+            && dir.join("merges.txt").is_file()
+            && dir.join("qwen3_asr_mel.ncnn.param").is_file()
+            && dir.join("qwen3_asr_mel.ncnn.bin").is_file()
+            && dir.join("qwen3_asr_audio_conv.ncnn.param").is_file()
+            && dir.join("qwen3_asr_audio_conv.ncnn.bin").is_file()
+            && dir.join("qwen3_asr_audio_encoder.ncnn.param").is_file()
+            && dir.join("qwen3_asr_audio_encoder.ncnn.bin").is_file()
+            && dir.join("qwen3_asr_text_embed.ncnn.bin").is_file()
+            && dir.join("qwen3_asr_decoder.ncnn.param").is_file()
+            && dir.join("qwen3_asr_decoder.ncnn.bin").is_file()
+    }
+
+    /// Checks whether `dir` contains a complete `Qwen3` / `Qwen3.5` `ncnn` SLM bundle for `stem`.
+    pub fn is_valid_qwen_slm_dir(dir: &Path, stem: &str) -> bool {
+        dir.join(format!("{stem}_decoder.ncnn.param")).is_file()
+            && dir.join(format!("{stem}_decoder.ncnn.bin")).is_file()
+            && dir.join(format!("{stem}_embed_token.ncnn.bin")).is_file()
+            && dir.join("vocab.txt").is_file()
+            && dir.join("merges.txt").is_file()
     }
 
     /// Auto-discovers `models/` and resolves all model files for `profile`.

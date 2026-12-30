@@ -243,12 +243,40 @@ int32_t vf_zipformer_decode_full(
     vf_transcript_view_t* out_view
 );
 
+typedef struct vf_qwen3_asr_handle vf_qwen3_asr_handle_t;
+
+/// Model directory and execution options for multimodal `Qwen3-ASR-0.6B-INT8` and `Qwen3-ASR-1.7B-INT8`.
+typedef struct vf_qwen3_asr_config_t {
+    const char* model_dir;
+    vf_ncnn_exec_options_t opt;
+} vf_qwen3_asr_config_t;
+
+/// Loads `Qwen3-ASR` mel, conv, audio encoder, text decoder, memory-mapped shared BF16 embeddings, and BPE tables.
+int32_t vf_qwen3_asr_create(
+    const vf_qwen3_asr_config_t* config,
+    vf_qwen3_asr_handle_t** out_handle
+);
+
+/// Releases all resources owned by a `vf_qwen3_asr_handle_t`.
+void vf_qwen3_asr_destroy(vf_qwen3_asr_handle_t* handle);
+
+/// Runs end-to-end multimodal `Qwen3-ASR` audio encoding and KV-cached greedy decoding on mono PCM samples.
+int32_t vf_qwen3_asr_decode(
+    vf_qwen3_asr_handle_t* handle,
+    const float* pcm_samples,
+    size_t sample_count,
+    uint32_t sample_rate_hz,
+    uint32_t max_new_tokens,
+    vf_transcript_view_t* out_view
+);
+
 typedef struct vf_slm_handle vf_slm_handle_t;
 
-/// Model directory and execution options for local `Qwen3-0.6B-INT8` `ncnn` SLM polishing and rewriting.
+/// Model directory and execution options for local `Qwen3-0.6B-INT8`, `Qwen3.5-2B-INT8`, and `Qwen3.5-4B-INT8` `ncnn` SLM polishing.
 typedef struct vf_slm_config_t {
     const char* model_dir;
     vf_ncnn_exec_options_t opt;
+    uint8_t enable_homophone_correction;
 } vf_slm_config_t;
 
 /// Borrowed UTF-8 generation view and micro-stage timing telemetry owned by `vf_slm_handle_t`.

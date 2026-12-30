@@ -48,8 +48,9 @@ pub const VF_POLISH_TIER_1_DETERMINISTIC: u32 = 1;
 pub const VF_POLISH_TIER_2_EDIT_TAGGER: u32 = 2;
 pub const VF_POLISH_TIER_3_SLM: u32 = 3;
 
-static PREVIEW_POLISH_ENGINES: OnceLock<Mutex<HashMap<PathBuf, FastPolishEngine>>> =
-    OnceLock::new();
+static PREVIEW_POLISH_ENGINES: OnceLock<
+    Mutex<HashMap<(PathBuf, QwenBackendSelection), FastPolishEngine>>,
+> = OnceLock::new();
 
 const fn polish_tier_to_tag(tier: PolishTierUsed) -> u32 {
     match tier {
@@ -60,19 +61,23 @@ const fn polish_tier_to_tag(tier: PolishTierUsed) -> u32 {
     }
 }
 
-fn resolve_preview_polish_engine(explicit_models_dir: Option<&str>) -> FastPolishEngine {
+fn resolve_preview_polish_engine(
+    explicit_models_dir: Option<&str>,
+    backend: QwenBackendSelection,
+) -> FastPolishEngine {
     #[cfg(target_os = "ios")]
     {
-        let _ = explicit_models_dir;
+        let _ = (explicit_models_dir, backend);
         FastPolishEngine::new()
     }
 
     #[cfg(not(target_os = "ios"))]
     {
-        let cache_key = match explicit_models_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let models_dir = match explicit_models_dir.map(str::trim).filter(|s| !s.is_empty()) {
             Some(dir) => PathBuf::from(dir),
             None => voxflow_hw::discover_models_dir().unwrap_or_default(),
         };
+        let cache_key = (models_dir.clone(), backend);
 
         let cache = PREVIEW_POLISH_ENGINES.get_or_init(|| Mutex::new(HashMap::new()));
         let mut map = cache
@@ -82,17 +87,25 @@ fn resolve_preview_polish_engine(explicit_models_dir: Option<&str>) -> FastPolis
             return cached.clone();
         }
 
-        let engine = if cache_key.as_os_str().is_empty() {
+        let engine = if models_dir.as_os_str().is_empty() {
             FastPolishEngine::new()
         } else {
             match voxflow_hw::auto_profile() {
                 Ok((caps, mut profile)) => {
-                    let min_batch_threads = caps.logical_cores.clamp(2, 4);
+                    let max_clamp = if backend.supports_homophone_correction() {
+                        8
+                    } else {
+                        4
+                    };
+                    let min_batch_threads = caps.logical_cores.clamp(2, max_clamp);
                     if profile.batch_threads < min_batch_threads {
                         profile.batch_threads = min_batch_threads;
                     }
-                    let bundles = voxflow_hw::ModelBundlePaths::resolve(&cache_key, &profile);
-                    match voxflow_asr::NcnnSlmRewriter::from_bundle(&profile, &bundles) {
+                    match voxflow_asr::NcnnSlmRewriter::from_models_dir_for_backend(
+                        &profile,
+                        &models_dir,
+                        backend,
+                    ) {
                         Some(rewriter) => FastPolishEngine::with_slm_hook(rewriter),
                         None => FastPolishEngine::new(),
                     }
@@ -403,7 +416,7 @@ pub unsafe extern "C" fn vf_ncnn_polish_preview_with_backend(
             ));
         }
         let mode = QwenPolishMode::from_u32(qwen_mode_tag).map_err(vox_err_tuple)?;
-        let _backend = QwenBackendSelection::from_u32(qwen_backend_tag).map_err(vox_err_tuple)?;
+        let backend = QwenBackendSelection::from_u32(qwen_backend_tag).map_err(vox_err_tuple)?;
         let explicit_dir = unsafe { parse_opt_cstr(models_dir_utf8, "models_dir_utf8")? };
         let raw_text = unsafe { parse_utf8_slice(raw_utf8, raw_len, "raw_utf8")? };
         let selected_text =
@@ -441,7 +454,7 @@ pub unsafe extern "C" fn vf_ncnn_polish_preview_with_backend(
             budget: Millis::FAST_POLISH_BUDGET,
         };
 
-        let engine = resolve_preview_polish_engine(explicit_dir.as_deref());
+        let engine = resolve_preview_polish_engine(explicit_dir.as_deref(), backend);
         let result = engine
             .polish_with_mode(&request, mode)
             .map_err(vox_err_tuple)?;
@@ -478,4 +491,113 @@ pub unsafe extern "C" fn vf_ncnn_polish_preview_with_backend(
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::VF_OK;
+
+    #[test]
+    fn polish_preview_with_backend_validates_tags_and_caches_per_backend() {
+        let raw = "嗯帮我把借口文档推到给特哈布看下笑果";
+        let mut buf = [0 as c_char; 512];
+        let mut written = 0usize;
+        let mut tier = 99u32;
+        let mut lat = 0u64;
+
+        let rc_det = unsafe {
+            vf_ncnn_polish_preview_with_backend(
+                ptr::null(),
+                raw.as_ptr().cast::<c_char>(),
+                raw.len(),
+                VF_CONTEXT_CHAT_MESSAGING,
+                ptr::null(),
+                0,
+                VF_QWEN_MODE_OFF_DETERMINISTIC,
+                VF_QWEN_BACKEND_NCNN_QWEN35_2B_INT8,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut written,
+                &mut tier,
+                &mut lat,
+            )
+        };
+        assert_eq!(rc_det, VF_OK);
+        assert_eq!(tier, VF_POLISH_TIER_1_DETERMINISTIC);
+        let det_str = unsafe {
+            core::str::from_utf8(core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), written))
+                .unwrap()
+        };
+        assert!(det_str.contains("接口文档"));
+        assert!(det_str.contains("GitHub"));
+        assert!(det_str.contains("看下效果"));
+
+        let rc_bad = unsafe {
+            vf_ncnn_polish_preview_with_backend(
+                ptr::null(),
+                raw.as_ptr().cast::<c_char>(),
+                raw.len(),
+                VF_CONTEXT_CHAT_MESSAGING,
+                ptr::null(),
+                0,
+                VF_QWEN_MODE_AUTO,
+                99,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut written,
+                &mut tier,
+                &mut lat,
+            )
+        };
+        assert_eq!(rc_bad, VF_ERR_INVALID_VALUE);
+
+        if let Ok(models_dir) = voxflow_hw::discover_models_dir() {
+            if models_dir
+                .join("qwen3.5-2b-int8/qwen3.5_2b_decoder.ncnn.bin")
+                .is_file()
+            {
+                let contextual_raw = "嗯帮我评估一下这个方案在嘈杂环境里的校果并同步到给特哈布";
+                let mut out_2b = [0 as c_char; 512];
+                let mut written_2b = 0usize;
+                let mut tier_2b = 0u32;
+                let mut lat_2b = 0u64;
+                let rc_2b = unsafe {
+                    vf_ncnn_polish_preview_with_backend(
+                        ptr::null(),
+                        contextual_raw.as_ptr().cast::<c_char>(),
+                        contextual_raw.len(),
+                        VF_CONTEXT_CHAT_MESSAGING,
+                        ptr::null(),
+                        0,
+                        VF_QWEN_MODE_FORCE_ON,
+                        VF_QWEN_BACKEND_NCNN_QWEN35_2B_INT8,
+                        out_2b.as_mut_ptr(),
+                        out_2b.len(),
+                        &mut written_2b,
+                        &mut tier_2b,
+                        &mut lat_2b,
+                    )
+                };
+                assert_eq!(rc_2b, VF_OK);
+                let polished_2b = unsafe {
+                    core::str::from_utf8(core::slice::from_raw_parts(
+                        out_2b.as_ptr().cast::<u8>(),
+                        written_2b,
+                    ))
+                    .unwrap()
+                };
+                println!(
+                    "[FFI Qwen3.5-2B ForceOn] tier={tier_2b} latency={lat_2b}ms text='{polished_2b}'"
+                );
+                assert_eq!(tier_2b, VF_POLISH_TIER_3_SLM);
+                assert!(polished_2b.contains("帮我") && !polished_2b.contains("帮你"));
+                assert!(
+                    polished_2b.contains("效果"),
+                    "expected Qwen3.5-2B contextual homophone fix 里的校果->效果 in '{polished_2b}'"
+                );
+                assert!(polished_2b.contains("GitHub"));
+            }
+        }
+    }
 }

@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use voxflow_hw::{auto_profile, ModelBundlePaths, RuntimeProfile};
 use voxflow_ncnn_sys::{
-    ExecOptions, SafeSenseVoice, SafeSileroVad, SafeZipformer, VF_LANG_AUTO,
+    ExecOptions, SafeQwen3Asr, SafeSenseVoice, SafeSileroVad, SafeZipformer, VF_LANG_AUTO,
 };
 use voxflow_types::{
     AsrModelSelection, LexiconEntry, Millis, RawTranscript, SampleRateHz, SpeechEngine, VoxError,
@@ -35,7 +35,7 @@ fn resample_linear_to_16k(pcm: &[f32], src_rate: SampleRateHz) -> Vec<f32> {
 /// Dual-path `Tencent/ncnn` neural speech engine combining:
 /// - **Stage 0**: `Silero VAD` pre-ASR `speechFree` hallucination filter (`< 0.15 ms/frame`).
 /// - **Path A**: `StreamingZipformer` live partial ghost-text preview + Aho-Corasick hotword biasing.
-/// - **Path B**: `SenseVoiceSmall-INT8` non-autoregressive SANM+CTC final utterance pass (`< 80 ms`).
+/// - **Path B**: `SenseVoiceSmall-INT8` non-autoregressive SANM+CTC or `Qwen3-ASR` (`0.6B`/`1.7B`) multimodal final utterance pass.
 pub struct NcnnSpeechEngine {
     profile: RuntimeProfile,
     bundle_paths: Option<ModelBundlePaths>,
@@ -43,6 +43,8 @@ pub struct NcnnSpeechEngine {
     vad_guard: SafeSileroVad,
     zipformer: Option<SafeZipformer>,
     sense_voice: Option<SafeSenseVoice>,
+    qwen3_asr_0_6b: Option<SafeQwen3Asr>,
+    qwen3_asr_1_7b: Option<SafeQwen3Asr>,
     active_lexicon: Vec<LexiconEntry>,
     utterance_pcm_16k: Vec<f32>,
     vad_cursor: usize,
@@ -79,20 +81,27 @@ impl NcnnSpeechEngine {
         let vad_guard =
             SafeSileroVad::load(&paths.silero_vad_param, &paths.silero_vad_bin, vad_opt)?;
 
-        let zipformer = Some(SafeZipformer::load(
-            &paths.zipformer_encoder_param,
-            &paths.zipformer_encoder_bin,
-            &paths.zipformer_decoder_param,
-            &paths.zipformer_decoder_bin,
-            &paths.zipformer_joiner_param,
-            &paths.zipformer_joiner_bin,
-            &paths.zipformer_tokens,
-            4,
-            stream_opt,
-        )?);
+        let zipformer = if paths.zipformer_encoder_bin.is_file()
+            && paths.zipformer_decoder_bin.is_file()
+            && paths.zipformer_joiner_bin.is_file()
+        {
+            Some(SafeZipformer::load(
+                &paths.zipformer_encoder_param,
+                &paths.zipformer_encoder_bin,
+                &paths.zipformer_decoder_param,
+                &paths.zipformer_decoder_bin,
+                &paths.zipformer_joiner_param,
+                &paths.zipformer_joiner_bin,
+                &paths.zipformer_tokens,
+                4,
+                stream_opt,
+            )?)
+        } else {
+            None
+        };
 
         let use_zipformer_as_final = profile.final_model_id.starts_with("streaming-zipformer");
-        let sense_voice = if use_zipformer_as_final {
+        let sense_voice = if use_zipformer_as_final || !paths.sense_voice_bin.is_file() {
             None
         } else {
             Some(SafeSenseVoice::load(
@@ -103,6 +112,24 @@ impl NcnnSpeechEngine {
             )?)
         };
 
+        let mut qwen3_asr_0_6b = None;
+        let mut qwen3_asr_1_7b = None;
+        if zipformer.is_none() && sense_voice.is_none() {
+            if paths.has_qwen3_asr_0_6b() {
+                qwen3_asr_0_6b = Some(SafeQwen3Asr::load(&paths.qwen3_asr_0_6b_dir(), batch_opt)?);
+            } else if paths.has_qwen3_asr_1_7b() {
+                qwen3_asr_1_7b = Some(SafeQwen3Asr::load(&paths.qwen3_asr_1_7b_dir(), batch_opt)?);
+            } else {
+                return Err(VoxError::ModelLoad {
+                    model_id: "voxflow-asr-bundle".to_owned(),
+                    detail: format!(
+                        "no ASR model bundle found under {}",
+                        paths.models_root.display()
+                    ),
+                });
+            }
+        }
+
         Ok(Self {
             profile,
             bundle_paths: Some(paths.clone()),
@@ -110,6 +137,8 @@ impl NcnnSpeechEngine {
             vad_guard,
             zipformer,
             sense_voice,
+            qwen3_asr_0_6b,
+            qwen3_asr_1_7b,
             active_lexicon: Vec::new(),
             utterance_pcm_16k: Vec::with_capacity(16_000 * 15),
             vad_cursor: 0,
@@ -145,6 +174,8 @@ impl NcnnSpeechEngine {
             vad_guard,
             zipformer: None,
             sense_voice,
+            qwen3_asr_0_6b: None,
+            qwen3_asr_1_7b: None,
             active_lexicon: Vec::new(),
             utterance_pcm_16k: Vec::with_capacity(16_000 * 15),
             vad_cursor: 0,
@@ -185,6 +216,8 @@ impl NcnnSpeechEngine {
             vad_guard,
             zipformer,
             sense_voice: None,
+            qwen3_asr_0_6b: None,
+            qwen3_asr_1_7b: None,
             active_lexicon: Vec::new(),
             utterance_pcm_16k: Vec::with_capacity(16_000 * 15),
             vad_cursor: 0,
@@ -252,14 +285,76 @@ impl NcnnSpeechEngine {
             AsrModelSelection::NcnnZipformerBilingual => {
                 self.ensure_zipformer_loaded()?;
             }
-            AsrModelSelection::NcnnQwen3Asr0_6bInt8 | AsrModelSelection::NcnnQwen3Asr1_7bInt8 => {
-                return Err(VoxError::ModelLoad {
-                    model_id: selection.ncnn_bundle_subdir().unwrap_or("qwen3-asr").to_owned(),
-                    detail: "Qwen3-ASR ncnn runner not yet loaded".to_owned(),
-                });
+            AsrModelSelection::NcnnQwen3Asr0_6bInt8 => {
+                self.ensure_qwen3_asr_0_6b_loaded()?;
+                if self.zipformer.is_none() {
+                    if let Some(paths) = &self.bundle_paths {
+                        if paths.zipformer_encoder_bin.is_file() {
+                            let _ = self.ensure_zipformer_loaded();
+                        }
+                    }
+                }
+            }
+            AsrModelSelection::NcnnQwen3Asr1_7bInt8 => {
+                self.ensure_qwen3_asr_1_7b_loaded()?;
+                if self.zipformer.is_none() {
+                    if let Some(paths) = &self.bundle_paths {
+                        if paths.zipformer_encoder_bin.is_file() {
+                            let _ = self.ensure_zipformer_loaded();
+                        }
+                    }
+                }
             }
         }
         self.model_selection = selection;
+        Ok(())
+    }
+
+    fn ensure_qwen3_asr_0_6b_loaded(&mut self) -> VoxResult<()> {
+        if self.qwen3_asr_0_6b.is_some() {
+            return Ok(());
+        }
+        let paths = self.bundle_paths.as_ref().ok_or_else(|| VoxError::ModelLoad {
+            model_id: "qwen3-asr-0.6b-int8".to_owned(),
+            detail: "no ModelBundlePaths stored for lazy Qwen3-ASR-0.6B-INT8 load".to_owned(),
+        })?;
+        let dir = paths.qwen3_asr_0_6b_dir();
+        if !ModelBundlePaths::is_valid_qwen3_asr_dir(&dir) {
+            return Err(VoxError::ModelLoad {
+                model_id: "qwen3-asr-0.6b-int8".to_owned(),
+                detail: format!(
+                    "Qwen3-ASR-0.6B-INT8 bundle missing in {} (run ./scripts/fetch-models.sh --extra qwen3-asr-0.6b-int8)",
+                    dir.display()
+                ),
+            });
+        }
+        let mut opt = ExecOptions::for_batch_final(&self.profile);
+        opt.use_vulkan_compute = false;
+        self.qwen3_asr_0_6b = Some(SafeQwen3Asr::load(&dir, opt)?);
+        Ok(())
+    }
+
+    fn ensure_qwen3_asr_1_7b_loaded(&mut self) -> VoxResult<()> {
+        if self.qwen3_asr_1_7b.is_some() {
+            return Ok(());
+        }
+        let paths = self.bundle_paths.as_ref().ok_or_else(|| VoxError::ModelLoad {
+            model_id: "qwen3-asr-1.7b-int8".to_owned(),
+            detail: "no ModelBundlePaths stored for lazy Qwen3-ASR-1.7B-INT8 load".to_owned(),
+        })?;
+        let dir = paths.qwen3_asr_1_7b_dir();
+        if !ModelBundlePaths::is_valid_qwen3_asr_dir(&dir) {
+            return Err(VoxError::ModelLoad {
+                model_id: "qwen3-asr-1.7b-int8".to_owned(),
+                detail: format!(
+                    "Qwen3-ASR-1.7B-INT8 bundle missing in {} (run ./scripts/fetch-models.sh --extra qwen3-asr-1.7b-int8)",
+                    dir.display()
+                ),
+            });
+        }
+        let mut opt = ExecOptions::for_batch_final(&self.profile);
+        opt.use_vulkan_compute = false;
+        self.qwen3_asr_1_7b = Some(SafeQwen3Asr::load(&dir, opt)?);
         Ok(())
     }
 
@@ -480,25 +575,75 @@ impl SpeechEngine for NcnnSpeechEngine {
             });
         }
 
+        let onset_pad_samples = 6_400usize;
+        let offset_pad_samples = 8_000usize;
+        let trim_start = self
+            .first_speech_sample
+            .unwrap_or(0)
+            .saturating_sub(onset_pad_samples);
+        let trim_end = if self.last_speech_end_sample > trim_start {
+            (self.last_speech_end_sample + offset_pad_samples).min(self.utterance_pcm_16k.len())
+        } else {
+            self.utterance_pcm_16k.len()
+        };
+
         let prefer_zipformer_final =
             matches!(self.model_selection, AsrModelSelection::NcnnZipformerBilingual);
+        let use_qwen3_0_6b = matches!(self.model_selection, AsrModelSelection::NcnnQwen3Asr0_6bInt8)
+            || (matches!(self.model_selection, AsrModelSelection::Auto)
+                && self.sense_voice.is_none()
+                && self.zipformer.is_none()
+                && self.qwen3_asr_0_6b.is_some());
+        let use_qwen3_1_7b = matches!(self.model_selection, AsrModelSelection::NcnnQwen3Asr1_7bInt8)
+            || (matches!(self.model_selection, AsrModelSelection::Auto)
+                && self.sense_voice.is_none()
+                && self.zipformer.is_none()
+                && self.qwen3_asr_0_6b.is_none()
+                && self.qwen3_asr_1_7b.is_some());
 
-        let mut decoded = if !prefer_zipformer_final && self.sense_voice.is_some() {
+        let mut decoded = if use_qwen3_0_6b {
+            let qa = self
+                .qwen3_asr_0_6b
+                .as_mut()
+                .ok_or_else(|| VoxError::Inference {
+                    stage: "finish_utterance",
+                    detail: "Qwen3-ASR-0.6B-INT8 selected without loaded weights".to_owned(),
+                })?;
+            if let Some(zf) = &mut self.zipformer {
+                zf.reset()?;
+            }
+            let mut tx = qa.decode(&self.utterance_pcm_16k[trim_start..trim_end], 16_000, 192)?;
+            if !self.active_lexicon.is_empty() && !tx.text.is_empty() {
+                let unbiased_confirmation = tx.text.clone();
+                tx.text = verify_and_trim_echo(&tx.text, &self.active_lexicon, || {
+                    Some(unbiased_confirmation)
+                });
+            }
+            tx
+        } else if use_qwen3_1_7b {
+            let qa = self
+                .qwen3_asr_1_7b
+                .as_mut()
+                .ok_or_else(|| VoxError::Inference {
+                    stage: "finish_utterance",
+                    detail: "Qwen3-ASR-1.7B-INT8 selected without loaded weights".to_owned(),
+                })?;
+            if let Some(zf) = &mut self.zipformer {
+                zf.reset()?;
+            }
+            let mut tx = qa.decode(&self.utterance_pcm_16k[trim_start..trim_end], 16_000, 192)?;
+            if !self.active_lexicon.is_empty() && !tx.text.is_empty() {
+                let unbiased_confirmation = tx.text.clone();
+                tx.text = verify_and_trim_echo(&tx.text, &self.active_lexicon, || {
+                    Some(unbiased_confirmation)
+                });
+            }
+            tx
+        } else if !prefer_zipformer_final && self.sense_voice.is_some() {
             let sv = self.sense_voice.as_mut().expect("checked is_some");
             if let Some(zf) = &mut self.zipformer {
                 zf.reset()?;
             }
-            let onset_pad_samples = 6_400usize;
-            let offset_pad_samples = 8_000usize;
-            let trim_start = self
-                .first_speech_sample
-                .unwrap_or(0)
-                .saturating_sub(onset_pad_samples);
-            let trim_end = if self.last_speech_end_sample > trim_start {
-                (self.last_speech_end_sample + offset_pad_samples).min(self.utterance_pcm_16k.len())
-            } else {
-                self.utterance_pcm_16k.len()
-            };
             let offset_ms = (trim_start as u64).saturating_mul(1_000) / 16_000;
             let mut tx = sv.decode(
                 &self.utterance_pcm_16k[trim_start..trim_end],

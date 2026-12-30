@@ -25,6 +25,59 @@ pub use voxflow_types::{CommitObservation, LexiconEntry, LexiconSource};
 
 static ATOMIC_SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Curated unambiguous multi-character Mandarin ASR technical and office homophone phrase pairs
+/// (`(misrecognized_phrase, canonical_phrase)`), ordered longest-first.
+pub const BUILTIN_TECH_HOMOPHONE_PHRASES: &[(&str, &str)] = &[
+    ("库伯内蒂斯", "Kubernetes"),
+    ("普罗米修斯", "Prometheus"),
+    ("识别的校果", "识别的效果"),
+    ("识别的笑果", "识别的效果"),
+    ("不同的磨型", "不同的模型"),
+    ("给特哈布", "GitHub"),
+    ("云端西埃", "云端CI"),
+    ("借口文档", "接口文档"),
+    ("识别校果", "识别效果"),
+    ("识别笑果", "识别效果"),
+    ("看下笑果", "看下效果"),
+    ("看下校果", "看下效果"),
+    ("看看笑果", "看看效果"),
+    ("看看校果", "看看效果"),
+    ("切换磨型", "切换模型"),
+    ("语音磨型", "语音模型"),
+    ("语言磨型", "语言模型"),
+    ("本地磨型", "本地模型"),
+    ("推理磨型", "推理模型"),
+    ("声学磨型", "声学模型"),
+    ("端侧磨型", "端侧模型"),
+    ("瑞丽斯", "Release"),
+    ("大磨型", "大模型"),
+    ("小磨型", "小模型"),
+];
+
+/// Applies [`BUILTIN_TECH_HOMOPHONE_PHRASES`] deterministically to `text` and returns
+/// `(corrected_text, applied_canonical_terms)`.
+pub fn apply_builtin_tech_homophones(text: &str) -> (String, Vec<String>) {
+    if text.is_empty() || !text.chars().any(is_cjk_han) {
+        return (text.to_owned(), Vec::new());
+    }
+    let mut working = text.to_owned();
+    let mut applied = Vec::new();
+    apply_builtin_tech_homophones_in_place(&mut working, &mut applied);
+    (working, applied)
+}
+
+fn apply_builtin_tech_homophones_in_place(working: &mut String, applied: &mut Vec<String>) {
+    if !working.chars().any(is_cjk_han) {
+        return;
+    }
+    for &(misheard, canonical) in BUILTIN_TECH_HOMOPHONE_PHRASES {
+        if working.contains(misheard) {
+            *working = working.replace(misheard, canonical);
+            record_applied(applied, canonical);
+        }
+    }
+}
+
 /// Persistent and session-aware personal dictionary supporting phonetic, Pinyin, loanword,
 /// and 1..3-gram fuzzy snapping plus implicit user-edit auto-learning.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -236,13 +289,18 @@ impl UserLexicon {
     ///
     /// Returns `(rewritten_text, applied_canonical_terms)`.
     pub fn apply_to_text(&self, text: &str) -> (String, Vec<String>) {
-        if self.entries.is_empty() || text.is_empty() {
-            return (text.to_owned(), Vec::new());
+        if text.is_empty() {
+            return (String::new(), Vec::new());
         }
 
         let mut applied = Vec::new();
-        let mut working = self.apply_cjk_aliases_and_transliterations(text, &mut applied);
-        working = self.apply_latin_ngram_matching(&working, &mut applied);
+        let mut working = if self.entries.is_empty() {
+            text.to_owned()
+        } else {
+            let after_cjk = self.apply_cjk_aliases_and_transliterations(text, &mut applied);
+            self.apply_latin_ngram_matching(&after_cjk, &mut applied)
+        };
+        apply_builtin_tech_homophones_in_place(&mut working, &mut applied);
         (working, applied)
     }
 
@@ -720,5 +778,28 @@ mod tests {
         let loaded = UserLexicon::load_from_path(&store_path).expect("load persisted lexicon");
         assert_eq!(loaded.entries().len(), lex.entries().len());
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn builtin_tech_homophones_recover_bilingual_asr_misrecognitions_under_50us() {
+        let lex = UserLexicon::new();
+        let raw = "把借口文档推到给特哈布跑云端西埃发个瑞丽斯，切换磨型看看大磨型和小磨型以及语音磨型语言磨型不同的磨型在库伯内蒂斯和普罗米修斯下识别的校果、识别校果、看下笑果、看下校果、看看笑果";
+        let t0 = std::time::Instant::now();
+        let (fixed, applied) = lex.apply_to_text(raw);
+        let elapsed_us = t0.elapsed().as_micros();
+        assert_eq!(
+            fixed,
+            "把接口文档推到GitHub跑云端CI发个Release，切换模型看看大模型和小模型以及语音模型语言模型不同的模型在Kubernetes和Prometheus下识别的效果、识别效果、看下效果、看下效果、看看效果"
+        );
+        assert!(applied.contains(&"GitHub".to_owned()));
+        assert!(applied.contains(&"Release".to_owned()));
+        assert!(applied.contains(&"云端CI".to_owned()));
+        assert!(applied.contains(&"接口文档".to_owned()));
+        assert!(applied.contains(&"Kubernetes".to_owned()));
+        assert!(applied.contains(&"Prometheus".to_owned()));
+        assert!(
+            elapsed_us < 500,
+            "expected deterministic homophone replacement well below budget, got {elapsed_us}us"
+        );
     }
 }

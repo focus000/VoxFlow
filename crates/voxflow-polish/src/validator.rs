@@ -367,6 +367,18 @@ fn detect_pronoun_flip(src: &str, out: &str) -> bool {
         return true;
     }
 
+    let src_bang_wo = src.contains("帮我") || src.contains("幫我");
+    let src_bang_ni =
+        src.contains("帮你") || src.contains("幫你") || src.contains("帮您") || src.contains("幫您");
+    let out_bang_wo = out.contains("帮我") || out.contains("幫我");
+    let out_bang_ni =
+        out.contains("帮你") || out.contains("幫你") || out.contains("帮您") || out.contains("幫您");
+    if (src_bang_wo && !src_bang_ni && out_bang_ni && !out_bang_wo)
+        || (src_bang_ni && !src_bang_wo && out_bang_wo && !out_bang_ni)
+    {
+        return true;
+    }
+
     let src_wo = src.contains('我');
     let src_ni = src.contains('你') || src.contains('您');
     let out_wo = out.contains('我');

@@ -221,11 +221,15 @@ fn main() {
     );
     for src in [
         "src/bridge_internal.h",
+        "src/qwen_shared.h",
+        "src/qwen35_layers.h",
         "src/error_state.cpp",
         "src/fbank_rfft.cpp",
         "src/hw_probe.cpp",
         "src/vad_runner.cpp",
         "src/asr_runner.cpp",
+        "src/qwen35_layers.cpp",
+        "src/qwen3_asr_runner.cpp",
         "src/slm_runner.cpp",
     ] {
         println!("cargo:rerun-if-changed={}", bridge_dir.join(src).display());

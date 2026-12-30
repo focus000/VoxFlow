@@ -240,6 +240,17 @@ pub mod ffi {
     }
 
     #[repr(C)]
+    pub struct VfQwen3AsrHandle {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    pub struct VfQwen3AsrConfig {
+        pub model_dir: *const c_char,
+        pub opt: VfNcnnExecOptions,
+    }
+
+    #[repr(C)]
     pub struct VfSlmHandle {
         _private: [u8; 0],
     }
@@ -248,6 +259,7 @@ pub mod ffi {
     pub struct VfSlmConfig {
         pub model_dir: *const c_char,
         pub opt: VfNcnnExecOptions,
+        pub enable_homophone_correction: u8,
     }
 
     #[repr(C)]
@@ -334,6 +346,20 @@ pub mod ffi {
             sample_count: usize,
             sample_rate_hz: u32,
             apply_hotwords: u8,
+            out_view: *mut VfTranscriptView,
+        ) -> i32;
+
+        pub fn vf_qwen3_asr_create(
+            config: *const VfQwen3AsrConfig,
+            out_handle: *mut *mut VfQwen3AsrHandle,
+        ) -> i32;
+        pub fn vf_qwen3_asr_destroy(handle: *mut VfQwen3AsrHandle);
+        pub fn vf_qwen3_asr_decode(
+            handle: *mut VfQwen3AsrHandle,
+            pcm_samples: *const f32,
+            sample_count: usize,
+            sample_rate_hz: u32,
+            max_new_tokens: u32,
             out_view: *mut VfTranscriptView,
         ) -> i32;
 
@@ -1061,6 +1087,106 @@ impl Drop for SafeZipformer {
     }
 }
 
+/// Safe RAII wrapper around `vf_qwen3_asr_handle_t` (`Qwen3-ASR-0.6B-INT8` and `Qwen3-ASR-1.7B-INT8` on `ncnn`).
+pub struct SafeQwen3Asr {
+    ptr: NonNull<ffi::VfQwen3AsrHandle>,
+}
+
+unsafe impl Send for SafeQwen3Asr {}
+
+impl SafeQwen3Asr {
+    /// Loads a multimodal `Qwen3-ASR` bundle directory containing `model.json`, `.ncnn.{param,bin}`, `vocab.txt`, and `merges.txt`.
+    pub fn load(model_dir: &Path, opt: ExecOptions) -> VoxResult<Self> {
+        let c_dir = path_to_cstring(model_dir, "qwen3_asr_model_dir")?;
+        let model_label = model_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("qwen3-asr")
+            .to_owned();
+
+        #[cfg(not(target_os = "ios"))]
+        {
+            let cfg = ffi::VfQwen3AsrConfig {
+                model_dir: c_dir.as_ptr(),
+                opt: opt.to_ffi(),
+            };
+            let mut handle: *mut ffi::VfQwen3AsrHandle = std::ptr::null_mut();
+            let rc = unsafe { ffi::vf_qwen3_asr_create(&cfg, &mut handle) };
+            if rc != VF_NCNN_STATUS_OK {
+                return Err(VoxError::ModelLoad {
+                    model_id: model_label,
+                    detail: last_bridge_error(),
+                });
+            }
+            let ptr = NonNull::new(handle).ok_or_else(|| VoxError::ModelLoad {
+                model_id: model_label,
+                detail: "vf_qwen3_asr_create returned null handle".to_owned(),
+            })?;
+            Ok(Self { ptr })
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let _ = (c_dir, opt);
+            Err(VoxError::ModelLoad {
+                model_id: model_label,
+                detail: last_bridge_error(),
+            })
+        }
+    }
+
+    /// Decodes a complete mono PCM utterance using `Qwen3-ASR` mel + conv + audio transformer + KV-cached text decoder.
+    pub fn decode(
+        &mut self,
+        pcm: &[f32],
+        sample_rate_hz: u32,
+        max_new_tokens: u32,
+    ) -> VoxResult<DecodedTranscript> {
+        #[cfg(not(target_os = "ios"))]
+        {
+            let mut view = ffi::VfTranscriptView::default();
+            let pcm_ptr = if pcm.is_empty() {
+                std::ptr::null()
+            } else {
+                pcm.as_ptr()
+            };
+            let rc = unsafe {
+                ffi::vf_qwen3_asr_decode(
+                    self.ptr.as_ptr(),
+                    pcm_ptr,
+                    pcm.len(),
+                    sample_rate_hz,
+                    max_new_tokens,
+                    &mut view,
+                )
+            };
+            if rc != VF_NCNN_STATUS_OK {
+                return Err(VoxError::Inference {
+                    stage: "qwen3_asr_decode",
+                    detail: last_bridge_error(),
+                });
+            }
+            Ok(unsafe { copy_transcript_view(&view) })
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let _ = (pcm, sample_rate_hz, max_new_tokens);
+            Err(VoxError::Inference {
+                stage: "qwen3_asr_decode",
+                detail: last_bridge_error(),
+            })
+        }
+    }
+}
+
+impl Drop for SafeQwen3Asr {
+    fn drop(&mut self) {
+        #[cfg(not(target_os = "ios"))]
+        unsafe {
+            ffi::vf_qwen3_asr_destroy(self.ptr.as_ptr());
+        }
+    }
+}
+
 /// Owned generation output and timing telemetry returned by [`SafeSlmEngine::rewrite`].
 #[derive(Debug, Clone, Default)]
 pub struct SlmGenerationOutput {
@@ -1084,31 +1210,46 @@ impl Drop for RawSlmPtr {
     }
 }
 
-/// Thread-safe RAII wrapper around `vf_slm_handle_t` (`Qwen3-0.6B-INT8` on `ncnn`).
+/// Thread-safe RAII wrapper around `vf_slm_handle_t` (`Qwen3-0.6B-INT8`, `Qwen3.5-2B-INT8`, and `Qwen3.5-4B-INT8` on `ncnn`).
 pub struct SafeSlmEngine {
     inner: std::sync::Mutex<RawSlmPtr>,
 }
 
 impl SafeSlmEngine {
-    /// Loads `Qwen3-0.6B-INT8` from `model_dir` (`qwen3_decoder.ncnn.{param,bin}`, `qwen3_embed_token.ncnn.bin`, `vocab.txt`, `merges.txt`).
+    /// Loads a `Qwen3` or `Qwen3.5` `ncnn` SLM bundle from `model_dir`, auto-enabling homophone correction on `>= 2B` models.
     pub fn load(model_dir: &Path, opt: ExecOptions) -> VoxResult<Self> {
-        let c_dir = path_to_cstring(model_dir, "qwen3_model_dir")?;
+        Self::load_with_options(model_dir, opt, false)
+    }
+
+    /// Loads a `Qwen3` or `Qwen3.5` `ncnn` SLM bundle from `model_dir` with an explicit homophone-correction prompt flag.
+    pub fn load_with_options(
+        model_dir: &Path,
+        opt: ExecOptions,
+        enable_homophone_correction: bool,
+    ) -> VoxResult<Self> {
+        let c_dir = path_to_cstring(model_dir, "qwen_slm_model_dir")?;
+        let model_label = model_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("qwen-slm")
+            .to_owned();
         #[cfg(not(target_os = "ios"))]
         {
             let cfg = ffi::VfSlmConfig {
                 model_dir: c_dir.as_ptr(),
                 opt: opt.to_ffi(),
+                enable_homophone_correction: u8::from(enable_homophone_correction),
             };
             let mut handle: *mut ffi::VfSlmHandle = std::ptr::null_mut();
             let rc = unsafe { ffi::vf_slm_create(&cfg, &mut handle) };
             if rc != VF_NCNN_STATUS_OK {
                 return Err(VoxError::ModelLoad {
-                    model_id: "qwen3-0.6b-int8".to_owned(),
+                    model_id: model_label,
                     detail: last_bridge_error(),
                 });
             }
             let ptr = NonNull::new(handle).ok_or_else(|| VoxError::ModelLoad {
-                model_id: "qwen3-0.6b-int8".to_owned(),
+                model_id: model_label,
                 detail: "vf_slm_create returned null handle".to_owned(),
             })?;
             Ok(Self {
@@ -1117,9 +1258,9 @@ impl SafeSlmEngine {
         }
         #[cfg(target_os = "ios")]
         {
-            let _ = (c_dir, opt);
+            let _ = (c_dir, opt, enable_homophone_correction);
             Err(VoxError::ModelLoad {
-                model_id: "qwen3-0.6b-int8".to_owned(),
+                model_id: model_label,
                 detail: last_bridge_error(),
             })
         }
@@ -1199,6 +1340,9 @@ impl SafeSlmEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static HEAVY_NCNN_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn probe_ncnn_hardware_succeeds_on_host() {
@@ -1211,6 +1355,9 @@ mod tests {
 
     #[test]
     fn qwen3_0_6b_int8_rewrites_selection_and_cleans_implicit_dictation_repairs() {
+        let _serial = HEAVY_NCNN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let slm_dir = manifest_dir.join("../../models/qwen3-0.6b-int8");
         if !slm_dir.join("qwen3_decoder.ncnn.bin").is_file() {
@@ -1309,5 +1456,75 @@ mod tests {
             last_repair.text
         );
         assert!(last_repair.text.contains("305"));
+    }
+
+    #[test]
+    fn qwen35_2b_int8_corrects_homophones_and_preserves_speaker_pronouns() {
+        let _serial = HEAVY_NCNN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let slm_dir = manifest_dir.join("../../models/qwen3.5-2b-int8");
+        if !slm_dir.join("qwen3.5_2b_decoder.ncnn.bin").is_file() {
+            return;
+        }
+
+        let hw = probe_ncnn_hardware().expect("probe hardware");
+        let opt = ExecOptions {
+            num_threads: hw.physical_big_cores.clamp(4, 8),
+            use_vulkan_compute: false,
+            vulkan_device_index: -1,
+            use_fp16_packed: false,
+            use_fp16_storage: false,
+            use_fp16_arithmetic: false,
+            use_int8_inference: true,
+            use_cooperative_matrix: false,
+            use_mapped_model_loading: true,
+        };
+
+        let t_load = std::time::Instant::now();
+        let engine =
+            SafeSlmEngine::load_with_options(&slm_dir, opt, true).expect("load Qwen3.5-2B-INT8");
+        let load_ms = t_load.elapsed().as_secs_f64() * 1_000.0;
+
+        let out = engine
+            .rewrite(
+                VF_SLM_PROFILE_CHAT_MESSAGING,
+                "嗯麻烦帮我测试一下不同语音磨型的识别校果，顺便把借口文档推到给特哈布上",
+                "",
+                64,
+                8_000,
+            )
+            .expect("qwen3.5-2b homophone rewrite");
+        println!(
+            "[Qwen3.5-2B ncnn | load={load_ms:.1}ms] prompt={} gen={} prefill={:.1}ms decode={:.1}ms text={}",
+            out.prompt_tokens,
+            out.generated_tokens,
+            out.prefill_us as f64 / 1_000.0,
+            out.decode_us as f64 / 1_000.0,
+            out.text
+        );
+        assert!(!out.text.is_empty());
+        assert!(!out.text.contains("<think>"));
+        assert!(
+            out.text.contains("模型"),
+            "expected 磨型->模型 in {:?}",
+            out.text
+        );
+        assert!(
+            out.text.contains("效果"),
+            "expected 校果->效果 in {:?}",
+            out.text
+        );
+        assert!(
+            out.text.contains("接口文档"),
+            "expected 借口文档->接口文档 in {:?}",
+            out.text
+        );
+        assert!(
+            out.text.contains("帮我") && !out.text.contains("帮你"),
+            "expected speaker pronoun 帮我 preserved in {:?}",
+            out.text
+        );
     }
 }

@@ -7,13 +7,38 @@ THIRD_PARTY_DIR="${ROOT_DIR}/third_party"
 MODELS_DIR="${ROOT_DIR}/models"
 
 SDK_ONLY=0
-for arg in "$@"; do
-  case "${arg}" in
+EXTRAS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
     --sdk-only)
       SDK_ONLY=1
+      shift
+      ;;
+    --extra)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "Usage: $0 [--sdk-only] [--extra <qwen3-asr-0.6b-int8|qwen3-asr-1.7b-int8|qwen3.5-2b-int8|qwen3.5-4b-int8|qwen3-4b-ane|all-extras>]" >&2
+        exit 2
+      fi
+      EXTRAS+=("$2")
+      shift 2
+      ;;
+    --extra=*)
+      EXTRAS+=("${1#--extra=}")
+      shift
       ;;
     *)
-      echo "Usage: $0 [--sdk-only]" >&2
+      echo "Usage: $0 [--sdk-only] [--extra <qwen3-asr-0.6b-int8|qwen3-asr-1.7b-int8|qwen3.5-2b-int8|qwen3.5-4b-int8|qwen3-4b-ane|all-extras>]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+for extra_name in ${EXTRAS[@]+"${EXTRAS[@]}"}; do
+  case "${extra_name}" in
+    qwen3-asr-0.6b-int8|qwen3-asr-1.7b-int8|qwen3.5-2b-int8|qwen3.5-4b-int8|qwen3-4b-ane|all-extras)
+      ;;
+    *)
+      echo "[error] unknown --extra bundle '${extra_name}' (expected qwen3-asr-0.6b-int8, qwen3-asr-1.7b-int8, qwen3.5-2b-int8, qwen3.5-4b-int8, qwen3-4b-ane, or all-extras)" >&2
       exit 2
       ;;
   esac
@@ -68,6 +93,114 @@ fetch_file() {
   fi
   mv -f "${tmp}" "${dest}"
 }
+
+fetch_qwen3_asr_bundle() {
+  local upstream_name="$1"
+  local dest_subdir="$2"
+  local embed_min="$3"
+  local decoder_min="$4"
+  local base_url="${VOXFLOW_NCNN_MODELZOO_BASE:-https://mirrors.sdu.edu.cn/ncnn_modelzoo}/${upstream_name}"
+  local target_dir="${MODELS_DIR}/${dest_subdir}"
+
+  mkdir -p "${target_dir}"
+  fetch_file "${base_url}/model.json"                            "${target_dir}/model.json"                            1000
+  fetch_file "${base_url}/vocab.txt"                             "${target_dir}/vocab.txt"                             1400000
+  fetch_file "${base_url}/merges.txt"                            "${target_dir}/merges.txt"                            1500000
+  fetch_file "${base_url}/qwen3_asr_mel.ncnn.param"              "${target_dir}/qwen3_asr_mel.ncnn.param"              100
+  fetch_file "${base_url}/qwen3_asr_mel.ncnn.bin"                "${target_dir}/qwen3_asr_mel.ncnn.bin"                40000
+  fetch_file "${base_url}/qwen3_asr_audio_conv.ncnn.param"       "${target_dir}/qwen3_asr_audio_conv.ncnn.param"       200
+  fetch_file "${base_url}/qwen3_asr_audio_conv.ncnn.bin"         "${target_dir}/qwen3_asr_audio_conv.ncnn.bin"         20000000
+  fetch_file "${base_url}/qwen3_asr_audio_encoder.ncnn.param"    "${target_dir}/qwen3_asr_audio_encoder.ncnn.param"    5000
+  fetch_file "${base_url}/qwen3_asr_audio_encoder.ncnn.bin"      "${target_dir}/qwen3_asr_audio_encoder.ncnn.bin"      300000000
+  fetch_file "${base_url}/qwen3_asr_text_embed.ncnn.param"       "${target_dir}/qwen3_asr_text_embed.ncnn.param"       100
+  fetch_file "${base_url}/qwen3_asr_text_embed.ncnn.bin"         "${target_dir}/qwen3_asr_text_embed.ncnn.bin"         "${embed_min}"
+  fetch_file "${base_url}/qwen3_asr_lm_head.ncnn.param"          "${target_dir}/qwen3_asr_lm_head.ncnn.param"          100
+  fetch_file "${base_url}/qwen3_asr_decoder.ncnn.param"          "${target_dir}/qwen3_asr_decoder.ncnn.param"          50000
+  fetch_file "${base_url}/qwen3_asr_decoder.ncnn.bin"            "${target_dir}/qwen3_asr_decoder.ncnn.bin"            "${decoder_min}"
+}
+
+fetch_qwen35_slm_bundle() {
+  local upstream_name="$1"
+  local dest_subdir="$2"
+  local stem="$3"
+  local embed_min="$4"
+  local decoder_min="$5"
+  local base_url="${VOXFLOW_NCNN_MODELZOO_BASE:-https://mirrors.sdu.edu.cn/ncnn_modelzoo}/${upstream_name}"
+  local target_dir="${MODELS_DIR}/${dest_subdir}"
+
+  mkdir -p "${target_dir}"
+  fetch_file "${base_url}/model.json"                       "${target_dir}/model.json"                       1000
+  fetch_file "${base_url}/vocab.txt"                        "${target_dir}/vocab.txt"                        2500000
+  fetch_file "${base_url}/merges.txt"                       "${target_dir}/merges.txt"                       2500000
+  fetch_file "${base_url}/${stem}_embed_token.ncnn.param"   "${target_dir}/${stem}_embed_token.ncnn.param"   100
+  fetch_file "${base_url}/${stem}_embed_token.ncnn.bin"     "${target_dir}/${stem}_embed_token.ncnn.bin"     "${embed_min}"
+  fetch_file "${base_url}/${stem}_proj_out.ncnn.param"      "${target_dir}/${stem}_proj_out.ncnn.param"      100
+  fetch_file "${base_url}/${stem}_decoder.ncnn.param"       "${target_dir}/${stem}_decoder.ncnn.param"       30000
+  fetch_file "${base_url}/${stem}_decoder.ncnn.bin"         "${target_dir}/${stem}_decoder.ncnn.bin"         "${decoder_min}"
+}
+
+fetch_qwen3_4b_ane_bundle() {
+  local base_url="${VOXFLOW_QWEN3_4B_ANE_BASE:-https://huggingface.co/anemll/anemll-Qwen3-4B-ctx1024_0.3.0/resolve/main}"
+  local target_dir="${MODELS_DIR}/coreml-ane/qwen3-4b-ane"
+
+  mkdir -p "${target_dir}"
+  fetch_file "${base_url}/meta.yaml"              "${target_dir}/meta.yaml"              200
+  fetch_file "${base_url}/tokenizer_config.json"  "${target_dir}/tokenizer_config.json"  1000
+  fetch_file "${base_url}/vocab.json"             "${target_dir}/vocab.json"             2000000
+  fetch_file "${base_url}/merges.txt"             "${target_dir}/merges.txt"             1500000
+
+  local mlmodelc_specs=(
+    "qwen_embeddings.mlmodelc:700000000"
+    "qwen_FFN_PF_lut4_chunk_01of02.mlmodelc:900000000"
+    "qwen_FFN_PF_lut4_chunk_02of02.mlmodelc:900000000"
+    "qwen_lm_head_lut8.mlmodelc:350000000"
+  )
+  local spec pkg weight_min
+  for spec in "${mlmodelc_specs[@]}"; do
+    pkg="${spec%%:*}"
+    weight_min="${spec##*:}"
+    fetch_file "${base_url}/${pkg}/coremldata.bin"           "${target_dir}/${pkg}/coremldata.bin"           100
+    fetch_file "${base_url}/${pkg}/metadata.json"            "${target_dir}/${pkg}/metadata.json"            500
+    fetch_file "${base_url}/${pkg}/model.mil"                "${target_dir}/${pkg}/model.mil"                500
+    fetch_file "${base_url}/${pkg}/analytics/coremldata.bin" "${target_dir}/${pkg}/analytics/coremldata.bin" 16
+    fetch_file "${base_url}/${pkg}/weights/weight.bin"       "${target_dir}/${pkg}/weights/weight.bin"       "${weight_min}"
+  done
+}
+
+fetch_extra_bundle() {
+  case "$1" in
+    qwen3-asr-0.6b-int8)
+      fetch_qwen3_asr_bundle "qwen3_asr_0.6b_int8" "qwen3-asr-0.6b-int8" 300000000 450000000
+      ;;
+    qwen3-asr-1.7b-int8)
+      fetch_qwen3_asr_bundle "qwen3_asr_1.7b_int8" "qwen3-asr-1.7b-int8" 600000000 1200000000
+      ;;
+    qwen3.5-2b-int8)
+      fetch_qwen35_slm_bundle "qwen3.5_2b_int8" "qwen3.5-2b-int8" "qwen3.5_2b" 900000000 1300000000
+      ;;
+    qwen3.5-4b-int8)
+      fetch_qwen35_slm_bundle "qwen3.5_4b_int8" "qwen3.5-4b-int8" "qwen3.5_4b" 1100000000 2800000000
+      ;;
+    qwen3-4b-ane)
+      fetch_qwen3_4b_ane_bundle
+      ;;
+    all-extras)
+      fetch_extra_bundle "qwen3-asr-0.6b-int8"
+      fetch_extra_bundle "qwen3-asr-1.7b-int8"
+      fetch_extra_bundle "qwen3.5-2b-int8"
+      fetch_extra_bundle "qwen3.5-4b-int8"
+      fetch_extra_bundle "qwen3-4b-ane"
+      ;;
+  esac
+}
+
+if [[ "${SDK_ONLY}" -eq 0 && "${#EXTRAS[@]}" -gt 0 ]]; then
+  for extra_name in "${EXTRAS[@]}"; do
+    fetch_extra_bundle "${extra_name}"
+  done
+  echo "[ok] extra model bundle(s) ready: ${EXTRAS[*]}"
+  exit 0
+fi
 
 extract_archive_flat() {
   local archive="$1"
@@ -248,6 +381,10 @@ sources = {
     "sense-voice-int8": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2",
     "streaming-zipformer-small": "https://huggingface.co/csukuangfj/sherpa-ncnn-streaming-zipformer-small-bilingual-zh-en-2023-02-16",
     "qwen3-0.6b-int8": "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3_0.6b_int8",
+    "qwen3-asr-0.6b-int8": "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3_asr_0.6b_int8",
+    "qwen3-asr-1.7b-int8": "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3_asr_1.7b_int8",
+    "qwen3.5-2b-int8": "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3.5_2b_int8",
+    "qwen3.5-4b-int8": "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3.5_4b_int8",
     "test-wavs/lei-jun-test.wav": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/models/lei-jun-test.wav",
     "test-wavs/Obama.wav": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/models/Obama.wav",
 }
