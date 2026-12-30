@@ -377,8 +377,10 @@ int32_t vf_slm_create(const vf_slm_config_t* config, vf_slm_handle_t** out_handl
         if (handle->sconv_cnt > 0 || handle->gdr_cnt > 0) {
             handle->decoder_net.opt.use_fp16_packed = false;
             handle->decoder_net.opt.use_fp16_storage = false;
-            handle->decoder_net.opt.use_bf16_storage = true;
         }
+        // Tencent/ncnn 20261020 src/layer/x86/gemm_x86.cpp:3537 leaves support_bf16_storage=true on
+        // weight_block_quantize (18=801) layers, feeding 16-bit BF16 blobs into FP32 forward_wq_int8.
+        handle->decoder_net.opt.use_bf16_storage = false;
 
         voxflow_qwen::register_qwen35_custom_layers(handle->decoder_net);
 

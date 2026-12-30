@@ -1,4 +1,5 @@
 #include "bridge_internal.h"
+#include "qwen35_layers.h"
 #include "qwen_shared.h"
 
 #include <algorithm>
@@ -106,14 +107,16 @@ std::string normalize_qwen3_asr_language(const std::string& raw_lang) {
     return low;
 }
 
-void configure_fp32_net(ncnn::Net& net, int32_t num_threads, bool bf16_storage) noexcept {
+void configure_fp32_net(ncnn::Net& net, int32_t num_threads) noexcept {
     net.opt.lightmode = true;
     net.opt.num_threads = num_threads;
     net.opt.use_vulkan_compute = false;
     net.opt.use_fp16_packed = false;
     net.opt.use_fp16_storage = false;
     net.opt.use_fp16_arithmetic = false;
-    net.opt.use_bf16_storage = bf16_storage;
+    // Tencent/ncnn 20261020 src/layer/x86/gemm_x86.cpp:3537 leaves support_bf16_storage=true on
+    // weight_block_quantize (18=801) layers, feeding 16-bit BF16 blobs into FP32 forward_wq_int8.
+    net.opt.use_bf16_storage = false;
 }
 
 }
@@ -492,10 +495,12 @@ int32_t vf_qwen3_asr_create(const vf_qwen3_asr_config_t* config, vf_qwen3_asr_ha
         const int32_t threads =
             (config->opt.num_threads > 0) ? config->opt.num_threads : std::min<int32_t>(big_cores, 8);
 
-        configure_fp32_net(handle->mel_net, threads, false);
-        configure_fp32_net(handle->audio_conv_net, threads, false);
-        configure_fp32_net(handle->audio_encoder_net, threads, false);
-        configure_fp32_net(handle->text_decoder_net, threads, true);
+        configure_fp32_net(handle->mel_net, threads);
+        configure_fp32_net(handle->audio_conv_net, threads);
+        configure_fp32_net(handle->audio_encoder_net, threads);
+        configure_fp32_net(handle->text_decoder_net, threads);
+        voxflow_qwen::register_safe_wq_gemm_layer(handle->audio_encoder_net);
+        voxflow_qwen::register_safe_wq_gemm_layer(handle->text_decoder_net);
 
         if (handle->mel_net.load_param(mel_param.c_str()) != 0 ||
             handle->mel_net.load_model(mel_bin.c_str()) != 0 ||

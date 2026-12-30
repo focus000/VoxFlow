@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 #if defined(__APPLE__)
@@ -551,6 +552,187 @@ public:
     }
 };
 
+// pnnx quantizes all-zero FP32 weight blocks to int8=-127 with scale=+Inf; GCC x86_64
+// -Ofast -ffast-math lowers _mm_div_ps(1.0f, +Inf) in Gemm_x86::pack_B_tile_wq_int8 to
+// vrcpps + Newton-Raphson (0 * Inf = NaN) even under -mrecip=none.
+class SanitizingInt8WqModelBin final : public ncnn::ModelBin {
+public:
+    SanitizingInt8WqModelBin(
+        const ncnn::ModelBin& inner,
+        int constant_n,
+        int constant_k,
+        int block_size
+    ) noexcept
+        : inner_(inner),
+          constant_n_(constant_n),
+          constant_k_(constant_k),
+          block_size_(block_size),
+          block_count_((constant_k + block_size - 1) / block_size) {}
+
+    ncnn::Mat load(int w, int type) const override {
+        ncnn::Mat m = inner_.load(w, type);
+        if (m.empty()) {
+            return m;
+        }
+        if (type == 8 && w == constant_k_ * constant_n_) {
+            b_data_ = m;
+        } else if (type == 1 && !scales_checked_ && w == block_count_ * constant_n_) {
+            scales_checked_ = true;
+            auto* scales = static_cast<float*>(m.data);
+            auto* weights = b_data_.empty() ? nullptr : static_cast<signed char*>(b_data_.data);
+            for (int r = 0; r < constant_n_; ++r) {
+                float* row_scales = scales + static_cast<size_t>(r) * static_cast<size_t>(block_count_);
+                for (int g = 0; g < block_count_; ++g) {
+                    if (!std::isfinite(row_scales[g]) || row_scales[g] == 0.0f) {
+                        row_scales[g] = 1.0f;
+                        if (weights != nullptr) {
+                            const int k0 = g * block_size_;
+                            const int max_kk = std::min(block_size_, constant_k_ - k0);
+                            if (max_kk > 0) {
+                                std::memset(
+                                    weights + static_cast<size_t>(r) * static_cast<size_t>(constant_k_) +
+                                        static_cast<size_t>(k0),
+                                    0,
+                                    static_cast<size_t>(max_kk)
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return m;
+    }
+
+private:
+    const ncnn::ModelBin& inner_;
+    int constant_n_ = 0;
+    int constant_k_ = 0;
+    int block_size_ = 64;
+    int block_count_ = 0;
+    mutable ncnn::Mat b_data_;
+    mutable bool scales_checked_ = false;
+};
+
+class SafeWqGemmLayer final : public ncnn::Layer {
+public:
+    SafeWqGemmLayer() : inner_(ncnn::create_layer_cpu("Gemm")) {
+        sync_from_inner();
+    }
+
+    int load_param(const ncnn::ParamDict& pd) override {
+        if (!inner_) {
+            return -100;
+        }
+        trans_b_ = pd.get(3, 0);
+        constant_b_ = pd.get(5, 0);
+        constant_n_ = pd.get(8, 0);
+        constant_k_ = pd.get(9, 0);
+        quantize_term_ = pd.get(18, 0);
+        sync_to_inner();
+        const int ret = inner_->load_param(pd);
+        sync_from_inner();
+        return ret;
+    }
+
+    int load_model(const ncnn::ModelBin& mb) override {
+        if (!inner_) {
+            return -100;
+        }
+        const int weight_bits = quantize_term_ / 100;
+        const int format_code = (quantize_term_ % 100) / 10;
+        const int block_code = quantize_term_ % 10;
+        const bool is_int8_wq =
+            (weight_bits == 8) && (format_code == 0 || format_code == 1) &&
+            (block_code >= 0 && block_code <= 2) && (constant_b_ == 1) && (trans_b_ == 1) &&
+            (constant_n_ > 0) && (constant_k_ > 0);
+        int ret = 0;
+        if (is_int8_wq) {
+            const int block_size = (block_code == 0) ? 32 : ((block_code == 1) ? 64 : 128);
+            SanitizingInt8WqModelBin safe_mb(mb, constant_n_, constant_k_, block_size);
+            ret = inner_->load_model(safe_mb);
+        } else {
+            ret = inner_->load_model(mb);
+        }
+        sync_from_inner();
+        return ret;
+    }
+
+    int create_pipeline(const ncnn::Option& opt) override {
+        if (!inner_) {
+            return -100;
+        }
+        sync_to_inner();
+        const int ret = inner_->create_pipeline(opt);
+        sync_from_inner();
+        return ret;
+    }
+
+    int destroy_pipeline(const ncnn::Option& opt) override {
+        return inner_ ? inner_->destroy_pipeline(opt) : 0;
+    }
+
+    int forward(
+        const std::vector<ncnn::Mat>& bottom_blobs,
+        std::vector<ncnn::Mat>& top_blobs,
+        const ncnn::Option& opt
+    ) const override {
+        return inner_ ? inner_->forward(bottom_blobs, top_blobs, opt) : -100;
+    }
+
+    int forward(
+        const ncnn::Mat& bottom_blob,
+        ncnn::Mat& top_blob,
+        const ncnn::Option& opt
+    ) const override {
+        return inner_ ? inner_->forward(bottom_blob, top_blob, opt) : -100;
+    }
+
+private:
+    void sync_to_inner() noexcept {
+        if (!inner_) {
+            return;
+        }
+        inner_->featmask = featmask;
+        inner_->bottom_shapes = bottom_shapes;
+        inner_->top_shapes = top_shapes;
+    }
+
+    void sync_from_inner() noexcept {
+        if (!inner_) {
+            return;
+        }
+        one_blob_only = inner_->one_blob_only;
+        support_inplace = inner_->support_inplace;
+        support_vulkan = false;
+        support_packing = inner_->support_packing;
+        support_bf16_storage = inner_->support_bf16_storage;
+        support_fp16_storage = inner_->support_fp16_storage;
+        support_int8_storage = inner_->support_int8_storage;
+        support_tensor_storage = false;
+        support_vulkan_packing = false;
+        support_any_packing = inner_->support_any_packing;
+        support_vulkan_any_packing = false;
+        support_batch = inner_->support_batch;
+        featmask = inner_->featmask;
+    }
+
+    std::unique_ptr<ncnn::Layer> inner_;
+    int trans_b_ = 0;
+    int constant_b_ = 0;
+    int constant_n_ = 0;
+    int constant_k_ = 0;
+    int quantize_term_ = 0;
+};
+
+ncnn::Layer* create_safe_wq_gemm(void*) {
+    return new SafeWqGemmLayer();
+}
+
+void destroy_safe_wq_gemm(ncnn::Layer* layer, void*) {
+    delete layer;
+}
+
 ncnn::Layer* create_gated_delta_rule(void*) {
     return new GatedDeltaRuleLayer();
 }
@@ -571,7 +753,12 @@ void destroy_short_conv(ncnn::Layer* layer, void*) {
 
 namespace voxflow_qwen {
 
+void register_safe_wq_gemm_layer(ncnn::Net& net) {
+    net.register_custom_layer("Gemm", create_safe_wq_gemm, destroy_safe_wq_gemm);
+}
+
 void register_qwen35_custom_layers(ncnn::Net& net) {
+    register_safe_wq_gemm_layer(net);
     net.register_custom_layer("GatedDeltaRule", create_gated_delta_rule, destroy_gated_delta_rule);
     net.register_custom_layer("ShortConv", create_short_conv, destroy_short_conv);
 }

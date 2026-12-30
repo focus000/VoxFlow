@@ -8,6 +8,7 @@
 
 namespace voxflow_qwen {
 
+void register_safe_wq_gemm_layer(ncnn::Net& net);
 void register_qwen35_custom_layers(ncnn::Net& net);
 
 }
