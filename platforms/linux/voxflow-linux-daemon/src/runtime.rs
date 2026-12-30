@@ -1977,6 +1977,7 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                                             capabilities: capabilities.clone(),
                                             profile: profile.clone(),
                                             bean: BeanStatusSummary::from_drive_outcome(&snap),
+                                            bean_debug_stats: bean_controller.debug_stats(),
                                             recent_captures: debug_capture_store.records().to_vec(),
                                         },
                                     },
