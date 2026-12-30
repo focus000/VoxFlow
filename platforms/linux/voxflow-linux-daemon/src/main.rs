@@ -379,6 +379,14 @@ fn print_debug_status_human(status: &DebugStatusSummary) {
         },
         status.bean.status_text
     );
+    println!(
+        "Bean Opus Raw:   packets={} corrupt={} raw_rms={:+.1} dBFS cond_rms={:+.1} dBFS buffered_samples={}",
+        status.bean_debug_stats.opus_packets_decoded,
+        status.bean_debug_stats.opus_corrupt_packets,
+        status.bean_debug_stats.raw_rms_db.as_f32(),
+        status.bean_debug_stats.conditioned_rms_db.as_f32(),
+        status.bean_debug_stats.buffered_raw_samples
+    );
     for rec in &status.recent_captures {
         println!(
             "  [#{:>2}] {:?} | {} ms | {:+.1} dBFS | {} ms | {} / {} ({:?})",
@@ -394,6 +402,9 @@ fn print_debug_status_human(status: &DebugStatusSummary) {
         println!("        Raw:      {}", rec.raw_transcript);
         println!("        Polished: {}", rec.polished_transcript);
         println!("        WAV:      {}", rec.wav_path);
+        if let Some(ref raw_bean_wav) = rec.raw_bean_wav_path {
+            println!("        Bean Raw: {}", raw_bean_wav);
+        }
     }
     println!(
         "JSON:\n{}",

@@ -20,7 +20,7 @@ IFS='.' read -r VF_MAJ VF_MIN VF_PAT <<< "${BUNDLE_VERSION%%-*}"
 if [[ "${VF_MAJ:-}" =~ ^[0-9]+$ && "${VF_MIN:-}" =~ ^[0-9]+$ && "${VF_PAT:-}" =~ ^[0-9]+$ ]]; then
     BUNDLE_BUILD_NUMBER=$((10#${VF_MAJ} * 10000 + 10#${VF_MIN} * 100 + 10#${VF_PAT}))
 else
-    BUNDLE_BUILD_NUMBER=110
+    BUNDLE_BUILD_NUMBER=111
 fi
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 

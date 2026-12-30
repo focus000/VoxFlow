@@ -24,8 +24,8 @@ use voxflow_polish::{
     FastPolishEngine, SafetyValidator, Tier3SlmRewriter,
 };
 use voxflow_types::{
-    AsrModelSelection, AudioCaptureSourceKind, LexiconSource, PipelineOverrideConfig,
-    QwenBackendSelection, QwenPolishMode,
+    AsrModelSelection, AudioCaptureSourceKind, BeanStreamDebugStats, LexiconSource,
+    PipelineOverrideConfig, QwenBackendSelection, QwenPolishMode,
 };
 
 use crate::ipc::{resolve_lexicon_path, BeanStatusSummary, IpcContextPayload};
@@ -166,6 +166,10 @@ pub struct DebugCaptureRecord {
     pub source: AudioCaptureSourceKind,
     pub wav_filename: String,
     pub wav_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_bean_wav_filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_bean_wav_path: Option<String>,
     pub app_id: String,
     pub context_profile: AppContextProfile,
     pub rms_dbfs: f32,
@@ -198,6 +202,8 @@ pub struct DebugStatusSummary {
     pub capabilities: HardwareCapabilities,
     pub profile: RuntimeProfile,
     pub bean: BeanStatusSummary,
+    #[serde(default)]
+    pub bean_debug_stats: BeanStreamDebugStats,
     pub recent_captures: Vec<DebugCaptureRecord>,
 }
 
@@ -544,6 +550,15 @@ impl DebugCaptureStore {
         &mut self,
         done: CompletedDebugUtterance,
     ) -> VoxResult<DebugCaptureRecord> {
+        self.record_completed_with_raw_bean(done, &[])
+    }
+
+    /// Writes conditioned `.wav` plus optional unconditioned Anker Bean raw Opus `.wav` (`utt-<id>-bean-raw.wav`).
+    pub fn record_completed_with_raw_bean(
+        &mut self,
+        done: CompletedDebugUtterance,
+        raw_bean_pcm_16k: &[f32],
+    ) -> VoxResult<DebugCaptureRecord> {
         ensure_private_dir(&self.capture_dir)?;
 
         let id = self.next_utterance_id;
@@ -554,8 +569,8 @@ impl DebugCaptureStore {
             AudioCaptureSourceKind::LocalMicrophone => "mic",
             AudioCaptureSourceKind::ReplayWav => "mic",
         };
-        let wav_filename = format!("utt-{id}-{suffix}.wav");
-        let wav_full_path = self.capture_dir.join(&wav_filename);
+        let pipeline_filename = format!("utt-{id}-{suffix}.wav");
+        let pipeline_full_path = self.capture_dir.join(&pipeline_filename);
 
         let wav_bytes = encode_wav_bytes(
             &done.samples_16k,
@@ -563,7 +578,30 @@ impl DebugCaptureStore {
             1,
             WavSampleFormat::Pcm16Le,
         )?;
-        write_bytes_atomic_private(&wav_full_path, &wav_bytes)?;
+        write_bytes_atomic_private(&pipeline_full_path, &wav_bytes)?;
+
+        let (raw_bean_wav_filename, raw_bean_wav_path) =
+            if done.source == AudioCaptureSourceKind::AnkerBeanBle && !raw_bean_pcm_16k.is_empty() {
+                let raw_name = format!("utt-{id}-bean-raw.wav");
+                let raw_full = self.capture_dir.join(&raw_name);
+                let raw_bytes = encode_wav_bytes(
+                    raw_bean_pcm_16k,
+                    SampleRateHz::PCM_16KHZ,
+                    1,
+                    WavSampleFormat::Pcm16Le,
+                )?;
+                write_bytes_atomic_private(&raw_full, &raw_bytes)?;
+                (Some(raw_name), Some(raw_full.display().to_string()))
+            } else {
+                (None, None)
+            };
+
+        let primary_wav_filename = raw_bean_wav_filename
+            .clone()
+            .unwrap_or_else(|| pipeline_filename.clone());
+        let primary_wav_path = raw_bean_wav_path
+            .clone()
+            .unwrap_or_else(|| pipeline_full_path.display().to_string());
 
         let rms_dbfs = Decibels::from_rms(compute_rms(&done.samples_16k)).as_f32();
         let duration_ms = (done.samples_16k.len() as u64).saturating_mul(1_000) / 16_000;
@@ -577,8 +615,10 @@ impl DebugCaptureStore {
             utterance_id: id,
             captured_unix_ms,
             source: done.source,
-            wav_filename,
-            wav_path: wav_full_path.display().to_string(),
+            wav_filename: primary_wav_filename,
+            wav_path: primary_wav_path,
+            raw_bean_wav_filename,
+            raw_bean_wav_path,
             app_id: done.app_id,
             context_profile: done.context_profile,
             rms_dbfs,
@@ -605,6 +645,13 @@ impl DebugCaptureStore {
     pub fn clear_all(&mut self) -> VoxResult<()> {
         for rec in self.records.drain(..) {
             let _ = fs::remove_file(&rec.wav_path);
+            if let Some(ref raw_path) = rec.raw_bean_wav_path {
+                let _ = fs::remove_file(raw_path);
+            }
+            let pipeline_candidate = self
+                .capture_dir
+                .join(format!("utt-{}-bean.wav", rec.utterance_id));
+            let _ = fs::remove_file(pipeline_candidate);
         }
         self.reconcile_orphan_wavs();
         if self.capture_dir.is_dir() {
@@ -620,6 +667,13 @@ impl DebugCaptureStore {
                 let _ = fs::remove_file(&evicted.wav_path);
                 let fallback = self.capture_dir.join(&evicted.wav_filename);
                 let _ = fs::remove_file(fallback);
+                if let Some(ref raw_path) = evicted.raw_bean_wav_path {
+                    let _ = fs::remove_file(raw_path);
+                }
+                let bean_pipe = self
+                    .capture_dir
+                    .join(format!("utt-{}-bean.wav", evicted.utterance_id));
+                let _ = fs::remove_file(bean_pipe);
             }
         }
     }
@@ -634,7 +688,11 @@ impl DebugCaptureStore {
                 continue;
             };
             if name_str.starts_with("utt-") && name_str.ends_with(".wav") {
-                let referenced = self.records.iter().any(|r| r.wav_filename == name_str);
+                let referenced = self.records.iter().any(|r| {
+                    r.wav_filename == name_str
+                        || r.raw_bean_wav_filename.as_deref() == Some(name_str)
+                        || format!("utt-{}-bean.wav", r.utterance_id) == name_str
+                });
                 if !referenced {
                     let _ = fs::remove_file(entry.path());
                 }

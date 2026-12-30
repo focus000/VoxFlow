@@ -376,6 +376,7 @@ fn build_offline_debug_status(socket_path: &Path) -> VoxResult<DebugStatusSummar
         capabilities,
         profile,
         bean,
+        bean_debug_stats: Default::default(),
         recent_captures: capture_store.records().to_vec(),
     })
 }
@@ -1149,6 +1150,7 @@ fn format_session_state_label(state: &VoxSessionState) -> String {
 fn flush_completed_debug_capture(
     capture_tap: &Arc<Mutex<UtteranceCaptureTap>>,
     capture_store: &mut DebugCaptureStore,
+    bean_controller: &mut BeanController,
     state: &VoxSessionState,
     active_qwen_mode: QwenPolishMode,
 ) {
@@ -1165,7 +1167,12 @@ fn flush_completed_debug_capture(
         .expect("capture tap mutex poisoned")
         .take_completed(active_qwen_mode);
     if let Some(done) = completed {
-        let _ = capture_store.record_completed(done);
+        let raw_bean = if bean_controller.raw_utterance_len() > 0 {
+            bean_controller.take_raw_utterance_pcm(usize::MAX)
+        } else {
+            Vec::new()
+        };
+        let _ = capture_store.record_completed_with_raw_bean(done, &raw_bean);
     }
 }
 
@@ -1464,6 +1471,7 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                             flush_completed_debug_capture(
                                 &capture_tap,
                                 &mut debug_capture_store,
+                                &mut bean_controller,
                                 orchestrator.state(),
                                 pipeline_overrides.qwen_mode,
                             );
@@ -1481,6 +1489,7 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                             flush_completed_debug_capture(
                                 &capture_tap,
                                 &mut debug_capture_store,
+                                &mut bean_controller,
                                 orchestrator.state(),
                                 pipeline_overrides.qwen_mode,
                             );
@@ -1577,6 +1586,7 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                             flush_completed_debug_capture(
                                 &capture_tap,
                                 &mut debug_capture_store,
+                                &mut bean_controller,
                                 orchestrator.state(),
                                 pipeline_overrides.qwen_mode,
                             );
@@ -1649,6 +1659,7 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                             flush_completed_debug_capture(
                                 &capture_tap,
                                 &mut debug_capture_store,
+                                &mut bean_controller,
                                 orchestrator.state(),
                                 pipeline_overrides.qwen_mode,
                             );
@@ -1677,6 +1688,7 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                             flush_completed_debug_capture(
                                 &capture_tap,
                                 &mut debug_capture_store,
+                                &mut bean_controller,
                                 orchestrator.state(),
                                 pipeline_overrides.qwen_mode,
                             );
@@ -1817,6 +1829,7 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                             flush_completed_debug_capture(
                                 &capture_tap,
                                 &mut debug_capture_store,
+                                &mut bean_controller,
                                 orchestrator.state(),
                                 pipeline_overrides.qwen_mode,
                             );
@@ -1848,6 +1861,7 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                                         capabilities: capabilities.clone(),
                                         profile: profile.clone(),
                                         bean: BeanStatusSummary::from_drive_outcome(&snap),
+                                        bean_debug_stats: bean_controller.debug_stats(),
                                         recent_captures: debug_capture_store.records().to_vec(),
                                     },
                                 },
@@ -1905,6 +1919,7 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                                                 capabilities: capabilities.clone(),
                                                 profile: profile.clone(),
                                                 bean: BeanStatusSummary::from_drive_outcome(&snap),
+                                                bean_debug_stats: bean_controller.debug_stats(),
                                                 recent_captures: debug_capture_store
                                                     .records()
                                                     .to_vec(),
@@ -2001,6 +2016,7 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                                                 capabilities: capabilities.clone(),
                                                 profile: profile.clone(),
                                                 bean: BeanStatusSummary::from_drive_outcome(&snap),
+                                                bean_debug_stats: bean_controller.debug_stats(),
                                                 recent_captures: debug_capture_store
                                                     .records()
                                                     .to_vec(),
@@ -2325,6 +2341,7 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
         flush_completed_debug_capture(
             &capture_tap,
             &mut debug_capture_store,
+            &mut bean_controller,
             orchestrator.state(),
             pipeline_overrides.qwen_mode,
         );
