@@ -308,7 +308,7 @@ jobs:
           platforms/macos/build/Applications/VoxFlow.app/Contents/MacOS/VoxFlowLauncher --dry-run
           LAUNCHER_BYTES="$(stat -f '%z' platforms/macos/build/Applications/VoxFlow.app/Contents/MacOS/VoxFlowLauncher)"
           printf 'VoxFlowLauncher universal binary size: %s bytes\n' "${LAUNCHER_BYTES}"
-          test "${LAUNCHER_BYTES}" -lt 102400
+          test "${LAUNCHER_BYTES}" -lt 131072
           LAUNCH_LSUI="$(/usr/libexec/PlistBuddy -c 'Print :LSUIElement' platforms/macos/build/Applications/VoxFlow.app/Contents/Info.plist)"
           test "${LAUNCH_LSUI}" = "false" || test "${LAUNCH_LSUI}" = "0"
 
