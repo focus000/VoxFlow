@@ -1,6 +1,7 @@
 target/
 build/
 build.noindex/
+platforms/macos/build
 cmake-build-*/
 .build/
 .audit/
