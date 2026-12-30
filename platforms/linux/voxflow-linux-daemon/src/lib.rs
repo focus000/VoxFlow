@@ -1506,4 +1506,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&cap_dir);
         let _ = std::fs::remove_dir_all(&data_dir);
     }
+
+    #[test]
+    fn record_completed_with_raw_bean_persists_distinct_raw_and_pipeline_wavs_and_clears_both() {
+        let cap_dir = unique_temp_path("bean-raw-vs-pipe-dir");
+        let mut store = DebugCaptureStore::open(cap_dir.clone());
+        let mut tap = UtteranceCaptureTap::new();
+        tap.arm_session(
+            AudioCaptureSourceKind::AnkerBeanBle,
+            "org.telegram.desktop".to_owned(),
+            AppContextProfile::ChatMessaging,
+            false,
+        );
+        let conditioned: Vec<f32> = (0..1_600).map(|i| (i as f32 * 0.05).sin() * 0.25).collect();
+        let raw_bean: Vec<f32> = (0..1_600).map(|i| (i as f32 * 0.07).cos() * 0.45).collect();
+        tap.push_audio(&conditioned, SampleRateHz::PCM_16KHZ);
+        tap.on_asr_finalized(AsrModelSelection::Auto, "hello bean".to_owned(), 12);
+        tap.on_polish_completed(
+            voxflow_core::PolishTierUsed::Tier1DeterministicAst,
+            "Hello bean.".to_owned(),
+            1,
+        );
+        let done = tap.take_completed(QwenPolishMode::Auto).expect("sealed");
+        let rec = store
+            .record_completed_with_raw_bean(done, &raw_bean)
+            .expect("persist bean raw and conditioned wavs");
+        assert_eq!(rec.wav_filename, "utt-1-bean.wav");
+        assert_eq!(rec.raw_bean_wav_filename.as_deref(), Some("utt-1-bean-raw.wav"));
+        assert_ne!(Some(rec.wav_path.as_str()), rec.raw_bean_wav_path.as_deref());
+        let pipe_path = std::path::PathBuf::from(&rec.wav_path);
+        let raw_path = std::path::PathBuf::from(rec.raw_bean_wav_path.as_ref().unwrap());
+        assert!(pipe_path.is_file());
+        assert!(raw_path.is_file());
+        let decoded_pipe = voxflow_audio::read_wav_16khz_mono(&pipe_path).unwrap();
+        let decoded_raw = voxflow_audio::read_wav_16khz_mono(&raw_path).unwrap();
+        assert!((decoded_pipe[10] - conditioned[10]).abs() < 0.002);
+        assert!((decoded_raw[10] - raw_bean[10]).abs() < 0.002);
+        assert!((decoded_pipe[10] - decoded_raw[10]).abs() > 0.05);
+        store.clear_all().expect("clear all");
+        assert!(!pipe_path.exists());
+        assert!(!raw_path.exists());
+        let _ = std::fs::remove_dir_all(&cap_dir);
+    }
 }

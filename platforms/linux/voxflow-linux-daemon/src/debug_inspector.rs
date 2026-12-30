@@ -595,13 +595,6 @@ impl DebugCaptureStore {
                 (None, None)
             };
 
-        let primary_wav_filename = raw_bean_wav_filename
-            .clone()
-            .unwrap_or_else(|| pipeline_filename.clone());
-        let primary_wav_path = raw_bean_wav_path
-            .clone()
-            .unwrap_or_else(|| pipeline_full_path.display().to_string());
-
         let rms_dbfs = Decibels::from_rms(compute_rms(&done.samples_16k)).as_f32();
         let duration_ms = (done.samples_16k.len() as u64).saturating_mul(1_000) / 16_000;
         let captured_unix_ms = SystemTime::now()
@@ -614,8 +607,8 @@ impl DebugCaptureStore {
             utterance_id: id,
             captured_unix_ms,
             source: done.source,
-            wav_filename: primary_wav_filename,
-            wav_path: primary_wav_path,
+            wav_filename: pipeline_filename,
+            wav_path: pipeline_full_path.display().to_string(),
             raw_bean_wav_filename,
             raw_bean_wav_path,
             app_id: done.app_id,

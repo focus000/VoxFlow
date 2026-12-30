@@ -542,7 +542,11 @@ impl DesktopHudHandle {
             let _ = write_fixed_c_buf::<VF_LINUX_DEBUG_APP_CAP>(&mut row.app_profile_utf8, &app_prof);
             let _ = write_fixed_c_buf::<VF_LINUX_DEBUG_TEXT_CAP>(&mut row.raw_utf8, &rec.raw_transcript);
             let _ = write_fixed_c_buf::<VF_LINUX_DEBUG_TEXT_CAP>(&mut row.polished_utf8, &rec.polished_transcript);
-            let _ = write_fixed_c_buf::<VF_LINUX_DEBUG_PATH_CAP>(&mut row.wav_path_utf8, &rec.wav_path);
+            let playback_wav = rec
+                .raw_bean_wav_path
+                .as_deref()
+                .unwrap_or(rec.wav_path.as_str());
+            let _ = write_fixed_c_buf::<VF_LINUX_DEBUG_PATH_CAP>(&mut row.wav_path_utf8, playback_wav);
         }
 
         #[cfg(target_os = "linux")]

@@ -171,8 +171,10 @@ if [ -d \"\$HOME/VoxFlow/models\" ]; then
 fi
 HOME=\"\${SMOKE_HOME}\" ./platforms/linux/install-linux.sh --user --build --skip-systemd
 HOME=\"\${SMOKE_HOME}\" \"\${SMOKE_HOME}/.local/bin/voxflow-linux-daemon\" --status
+HOME=\"\${SMOKE_HOME}\" \"\${SMOKE_HOME}/.local/bin/voxflow-linux-daemon\" --debug-status >/dev/null
 if [ -f \"\$HOME/VoxFlow/models/sense-voice-int8/test_wavs/zh.wav\" ]; then
     HOME=\"\${SMOKE_HOME}\" \"\${SMOKE_HOME}/.local/bin/voxflow-linux-daemon\" --transcribe-wav \"\$HOME/VoxFlow/models/sense-voice-int8/test_wavs/zh.wav\" --app-id org.telegram.desktop
+    HOME=\"\${SMOKE_HOME}\" \"\${SMOKE_HOME}/.local/bin/voxflow-linux-daemon\" --ab-wav \"\$HOME/VoxFlow/models/sense-voice-int8/test_wavs/zh.wav\" --app-id org.telegram.desktop >/dev/null
 fi
 if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
     ./scripts/cross-build-windows.sh
