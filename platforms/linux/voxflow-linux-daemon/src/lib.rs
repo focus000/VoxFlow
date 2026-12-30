@@ -1509,7 +1509,10 @@ mod tests {
 
     #[test]
     fn record_completed_with_raw_bean_persists_distinct_raw_and_pipeline_wavs_and_clears_both() {
-        let cap_dir = unique_temp_path("bean-raw-vs-pipe-dir");
+        use crate::debug_inspector::{DebugCaptureStore, UtteranceCaptureTap};
+        use voxflow_types::{AsrModelSelection, AudioCaptureSourceKind, QwenPolishMode};
+
+        let cap_dir = unique_temp_path("bean-raw-vs-pipe", "dir");
         let mut store = DebugCaptureStore::open(cap_dir.clone());
         let mut tap = UtteranceCaptureTap::new();
         tap.arm_session(
@@ -1520,12 +1523,19 @@ mod tests {
         );
         let conditioned: Vec<f32> = (0..1_600).map(|i| (i as f32 * 0.05).sin() * 0.25).collect();
         let raw_bean: Vec<f32> = (0..1_600).map(|i| (i as f32 * 0.07).cos() * 0.45).collect();
-        tap.push_audio(&conditioned, SampleRateHz::PCM_16KHZ);
-        tap.on_asr_finalized(AsrModelSelection::Auto, "hello bean".to_owned(), 12);
-        tap.on_polish_completed(
-            voxflow_core::PolishTierUsed::Tier1DeterministicAst,
-            "Hello bean.".to_owned(),
-            1,
+        tap.push_pcm(&conditioned, SampleRateHz::PCM_16KHZ);
+        tap.seal_asr(AsrModelSelection::Auto, "hello bean".to_owned(), 12);
+        tap.seal_polish(
+            false,
+            QwenPolishMode::Auto,
+            &voxflow_core::PolishResult {
+                polished_text: "Hello bean.".to_owned(),
+                tier_used: voxflow_core::PolishTierUsed::Tier1DeterministicAst,
+                latency: Millis::new(1),
+                applied_lexicon_terms: Vec::new(),
+                stripped_filler_count: 0,
+                resolved_backtrack: false,
+            },
         );
         let done = tap.take_completed(QwenPolishMode::Auto).expect("sealed");
         let rec = store
