@@ -531,8 +531,8 @@ struct DebugInspectorMacTests {
         }
 
         let fullSamples = try DebugCaptureStore.readPCM16Mono16kWAV(from: obamaWavURL)
-        let clipSamples = Array(fullSamples.prefix(64_000))
-        #expect(clipSamples.count == 64_000)
+        let clipSamples = Array(fullSamples.prefix(160_000))
+        #expect(clipSamples.count == 160_000)
 
         let runner = CoreMLANERunner(ncnnModelsDirectory: modelsRoot)
 
@@ -543,8 +543,8 @@ struct DebugInspectorMacTests {
             qwenBackendRaw: DebugQwenBackendChoice.auto.rawValue,
             profileTag: VoxContextProfileTag.proseDocument.rawValue
         )
-        #expect(!ncnnSenseVoiceEval.rawTranscript.isEmpty)
-        #expect(!ncnnSenseVoiceEval.finalText.isEmpty)
+        #expect(ncnnSenseVoiceEval.rawTranscript.lowercased().contains("thank"))
+        #expect(ncnnSenseVoiceEval.finalText.lowercased().contains("thank"))
         #expect(ncnnSenseVoiceEval.asrBackendUsed.contains("ncnn"))
         #expect(ncnnSenseVoiceEval.asrLatencyMs > 0.0)
 
@@ -555,7 +555,7 @@ struct DebugInspectorMacTests {
             qwenBackendRaw: DebugQwenBackendChoice.auto.rawValue,
             profileTag: VoxContextProfileTag.proseDocument.rawValue
         )
-        #expect(!ncnnZipformerEval.rawTranscript.isEmpty)
+        #expect(ncnnZipformerEval.rawTranscript.lowercased().contains("thank"))
         #expect(ncnnZipformerEval.finalText == ncnnZipformerEval.rawTranscript)
         #expect(ncnnZipformerEval.asrBackendUsed.contains("Zipformer"))
 
@@ -570,7 +570,7 @@ struct DebugInspectorMacTests {
                 qwenBackendRaw: DebugQwenBackendChoice.coremlQwenANE.rawValue,
                 profileTag: VoxContextProfileTag.proseDocument.rawValue
             )
-            #expect(!coremlEval.rawTranscript.isEmpty)
+            #expect(coremlEval.rawTranscript.lowercased().contains("thank"))
             #expect(coremlEval.asrBackendUsed.contains("CoreML ANE"))
             #expect(coremlEval.asrLatencyMs > 0.0)
         }
