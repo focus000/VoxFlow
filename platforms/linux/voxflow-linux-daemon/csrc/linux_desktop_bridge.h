@@ -104,11 +104,10 @@ typedef struct VfLinuxHudSelfTestReport {
     bool wayland_layer_shell_guard_verified;
 } VfLinuxHudSelfTestReport;
 
-/** Pure classifier testing Wayland layer-shell, GNOME Mutter focus-steal suppression, and X11 selection. */
+/** Pure display-backend classifier selecting Wayland `zwlr_layer_shell_v1`, suppressing non-layer-shell Wayland compositors, or selecting X11. */
 uint32_t vf_linux_classify_hud_backend(
     const char *wayland_display,
     const char *x11_display,
-    const char *xdg_current_desktop,
     bool layer_shell_supported
 );
 

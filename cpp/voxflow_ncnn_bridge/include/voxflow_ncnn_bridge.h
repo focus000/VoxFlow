@@ -289,13 +289,13 @@ typedef struct vf_slm_view_t {
     uint64_t decode_us;
 } vf_slm_view_t;
 
-/// Loads `Qwen3-0.6B-INT8` decoder weights, memory-mapped BF16 shared embeddings, and Byte-Level BPE tables.
+/// Loads `Qwen3` (`0.6B`) or `Qwen3.5` (`2B` / `4B`) INT8 decoder weights, memory-mapped shared embeddings, and Byte-Level BPE tables.
 int32_t vf_slm_create(const vf_slm_config_t* config, vf_slm_handle_t** out_handle);
 
 /// Releases all resources owned by a `vf_slm_handle_t`.
 void vf_slm_destroy(vf_slm_handle_t* handle);
 
-/// Executes deterministic non-thinking `Qwen3-0.6B-INT8` polish or `SelectedTextCommand` transformation using frozen per-profile KV snapshots.
+/// Executes deterministic non-thinking `Qwen3` / `Qwen3.5` polish, homophone correction, or `SelectedTextCommand` transformation using frozen per-profile state snapshots.
 int32_t vf_slm_rewrite(
     vf_slm_handle_t* handle,
     uint32_t profile_tag,

@@ -730,23 +730,23 @@ mod tests {
     #[test]
     fn gnome_mutter_wayland_guard_suppresses_focus_stealing_toplevel() {
         assert_eq!(
-            classify_hud_backend(Some("wayland-0"), Some(":0"), Some("ubuntu:GNOME"), false),
+            classify_hud_backend(Some("wayland-0"), Some(":0"), false),
             LinuxHudBackend::SuppressedMutterWayland
         );
         assert_eq!(
-            classify_hud_backend(Some("wayland-0"), None, Some("GNOME"), false),
+            classify_hud_backend(Some("wayland-0"), None, false),
             LinuxHudBackend::SuppressedMutterWayland
         );
         assert_eq!(
-            classify_hud_backend(Some("wayland-1"), Some(":1"), Some("Hyprland"), true),
+            classify_hud_backend(Some("wayland-1"), Some(":1"), true),
             LinuxHudBackend::WaylandLayerShell
         );
         assert_eq!(
-            classify_hud_backend(None, Some(":99"), Some("XFCE"), false),
+            classify_hud_backend(None, Some(":99"), false),
             LinuxHudBackend::X11OverrideRedirect
         );
         assert_eq!(
-            classify_hud_backend(None, None, None, false),
+            classify_hud_backend(None, None, false),
             LinuxHudBackend::HeadlessNone
         );
     }

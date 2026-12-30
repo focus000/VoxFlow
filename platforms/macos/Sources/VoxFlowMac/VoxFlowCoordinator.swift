@@ -403,7 +403,7 @@ public final class VoxFlowCoordinator {
             guard debugASRModelChoice != oldValue else { return }
             aneRunner.asrModelOverrideRaw = debugASRModelChoice.rawValue
             engineRuntimeStatus = aneRunner.runtimeStatus
-            if debugASRModelChoice.requiresNcnnModels {
+            if debugASRModelChoice.requiresBaseNcnnArchive {
                 triggerAutoNcnnComparisonFetchIfPermitted()
             }
         }
@@ -437,7 +437,7 @@ public final class VoxFlowCoordinator {
         didSet {
             guard debugQwenBackendChoice != oldValue else { return }
             aneRunner.qwenBackendOverrideRaw = debugQwenBackendChoice.rawValue
-            if debugQwenBackendChoice.requiresNcnnModels {
+            if debugQwenBackendChoice.requiresBaseNcnnArchive {
                 triggerAutoNcnnComparisonFetchIfPermitted()
             }
         }

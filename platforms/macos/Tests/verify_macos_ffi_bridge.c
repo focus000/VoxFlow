@@ -502,6 +502,47 @@ int main(void) {
     assert(preview_tier == VF_POLISH_TIER_BYPASS);
     assert(strcmp(preview_out, preview_raw) == 0);
 
+    assert(VF_ASR_MODEL_NCNN_QWEN3_ASR_0_6B_INT8 == 5u);
+    assert(VF_ASR_MODEL_NCNN_QWEN3_ASR_1_7B_INT8 == 6u);
+    assert(VF_QWEN_BACKEND_COREML_QWEN3_4B_ANE == 3u);
+    assert(VF_QWEN_BACKEND_NCNN_QWEN35_2B_INT8 == 4u);
+    assert(VF_QWEN_BACKEND_NCNN_QWEN35_4B_INT8 == 5u);
+    assert(
+        vf_ncnn_polish_preview_with_backend(
+            NULL,
+            preview_raw,
+            strlen(preview_raw),
+            VF_CONTEXT_PROSE_DOCUMENT,
+            NULL,
+            0,
+            VF_QWEN_MODE_OFF_DETERMINISTIC,
+            VF_QWEN_BACKEND_NCNN_QWEN35_2B_INT8,
+            preview_out,
+            sizeof(preview_out),
+            &preview_written,
+            &preview_tier,
+            &preview_latency_ms
+        ) == VF_OK
+    );
+    assert(strcmp(preview_out, "Send it at 4:00 PM.") == 0);
+    assert(
+        vf_ncnn_polish_preview_with_backend(
+            NULL,
+            preview_raw,
+            strlen(preview_raw),
+            VF_CONTEXT_PROSE_DOCUMENT,
+            NULL,
+            0,
+            VF_QWEN_MODE_OFF_DETERMINISTIC,
+            99u,
+            preview_out,
+            sizeof(preview_out),
+            &preview_written,
+            &preview_tier,
+            &preview_latency_ms
+        ) == VF_ERR_INVALID_VALUE
+    );
+
     VfBeanHandle *bean = NULL;
     assert(vf_bean_create("/tmp/vf_c_bridge_bean_debug", &bean) == VF_OK && bean != NULL);
     VfBeanDebugStats bean_stats;

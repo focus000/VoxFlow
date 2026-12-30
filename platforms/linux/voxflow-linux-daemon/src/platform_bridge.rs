@@ -269,7 +269,6 @@ extern "C" {
     fn vf_linux_classify_hud_backend(
         wayland_display: *const c_char,
         x11_display: *const c_char,
-        xdg_current_desktop: *const c_char,
         layer_shell_supported: bool,
     ) -> u32;
     fn vf_linux_desktop_init(out_backend_tag: *mut u32) -> i32;
@@ -352,11 +351,10 @@ pub fn hud_view_model_to_ffi(vm: &HudViewModel, state: &VoxSessionState) -> VfHu
     out
 }
 
-/// Pure display-backend classification testing Wayland `zwlr_layer_shell_v1`, GNOME Mutter guard, and X11.
+/// Pure display-backend classifier selecting Wayland `zwlr_layer_shell_v1`, suppressing non-layer-shell Wayland compositors, or selecting X11.
 pub fn classify_hud_backend(
     wayland_display: Option<&str>,
     x11_display: Option<&str>,
-    xdg_current_desktop: Option<&str>,
     layer_shell_supported: bool,
 ) -> LinuxHudBackend {
     #[cfg(target_os = "linux")]
@@ -364,12 +362,10 @@ pub fn classify_hud_backend(
         use std::ffi::CString;
         let wl = wayland_display.and_then(|s| CString::new(s).ok());
         let x11 = x11_display.and_then(|s| CString::new(s).ok());
-        let desk = xdg_current_desktop.and_then(|s| CString::new(s).ok());
         let tag = unsafe {
             vf_linux_classify_hud_backend(
                 wl.as_ref().map_or(core::ptr::null(), |c| c.as_ptr()),
                 x11.as_ref().map_or(core::ptr::null(), |c| c.as_ptr()),
-                desk.as_ref().map_or(core::ptr::null(), |c| c.as_ptr()),
                 layer_shell_supported,
             )
         };
@@ -379,8 +375,6 @@ pub fn classify_hud_backend(
     {
         let has_wayland = wayland_display.is_some_and(|s| !s.is_empty());
         let has_x11 = x11_display.is_some_and(|s| !s.is_empty());
-        let _is_gnome = xdg_current_desktop
-            .is_some_and(|s| s.to_ascii_lowercase().contains("gnome"));
         if has_wayland {
             if layer_shell_supported {
                 LinuxHudBackend::WaylandLayerShell

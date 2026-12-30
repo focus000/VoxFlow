@@ -301,7 +301,7 @@ pub unsafe extern "C" fn vf_session_get_qwen_polish_mode(handle: *const VfSessio
     })
 }
 
-/// Switches the active `ncnn` ASR recognizer inside `handle` (`VF_ASR_MODEL_AUTO`, `NCNN_SENSE_VOICE_INT8`, or `NCNN_ZIPFORMER_BILINGUAL`).
+/// Switches the active `ncnn` ASR recognizer inside `handle` across `VfAsrModelTag` (`0..=6`).
 #[no_mangle]
 pub unsafe extern "C" fn vf_multilingual_asr_set_model_choice(
     handle: *mut VfMultilingualAsrHandle,

@@ -540,8 +540,8 @@ public enum DebugASRModelChoice: UInt32, Sendable, CaseIterable, Codable, Equata
         }
     }
 
-    /// True when this choice executes through the base `voxflow-models-ncnn` archive (`sense-voice-int8` or `streaming-zipformer-small`).
-    public var requiresNcnnModels: Bool {
+    /// True when this choice is bundled in the base `voxflow-models-ncnn` release archive.
+    public var requiresBaseNcnnArchive: Bool {
         self == .ncnnSenseVoiceInt8 || self == .ncnnZipformerBilingual
     }
 
@@ -670,8 +670,8 @@ public enum DebugQwenBackendChoice: UInt32, Sendable, CaseIterable, Codable, Equ
         self == .coremlQwen3_4B || self == .ncnnQwen35_2B || self == .ncnnQwen35_4B
     }
 
-    /// True when this choice requires `qwen3-0.6b-int8` from the base `voxflow-models-ncnn` archive.
-    public var requiresNcnnModels: Bool {
+    /// True when this choice is bundled in the base `voxflow-models-ncnn` release archive.
+    public var requiresBaseNcnnArchive: Bool {
         self == .ncnnQwenInt8
     }
 }

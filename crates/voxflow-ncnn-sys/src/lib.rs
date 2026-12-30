@@ -1266,7 +1266,7 @@ impl SafeSlmEngine {
         }
     }
 
-    /// Runs non-thinking `Qwen3-0.6B-INT8` polish or `SelectedTextCommand` rewriting using frozen per-profile KV snapshots.
+    /// Runs non-thinking `Qwen3` / `Qwen3.5` polish, homophone correction, or `SelectedTextCommand` rewriting using frozen per-profile state snapshots.
     pub fn rewrite(
         &self,
         profile_tag: u32,

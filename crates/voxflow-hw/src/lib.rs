@@ -263,7 +263,6 @@ pub fn select_runtime_profile_with_options(
         }
     }
 
-    // Filter Vulkan GPUs through the Lavapipe/llvmpipe trap guard (VK_PHYSICAL_DEVICE_TYPE_CPU == 3).
     let usable_gpus: Vec<&VulkanGpuCaps> = caps
         .vulkan_devices
         .iter()

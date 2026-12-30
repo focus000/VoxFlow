@@ -685,7 +685,7 @@ int32_t vf_session_set_qwen_polish_mode(
 /** Returns the active `VfQwenModeTag` configured on `handle` (`VF_QWEN_MODE_AUTO` if `handle` is `NULL`). */
 uint32_t vf_session_get_qwen_polish_mode(const VfSessionHandle *handle);
 
-/** Switches the active `ncnn` ASR recognizer inside `handle` (`VF_ASR_MODEL_AUTO`, `NCNN_SENSE_VOICE_INT8`, or `NCNN_ZIPFORMER_BILINGUAL`). */
+/** Switches the active `ncnn` ASR recognizer inside `handle` across `VfAsrModelTag` (`0..=6`). */
 int32_t vf_multilingual_asr_set_model_choice(
     VfMultilingualAsrHandle *handle,
     uint32_t asr_model_tag

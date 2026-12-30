@@ -179,22 +179,15 @@ static bool str_contains_ascii_ci(const char *haystack, const char *needle) {
 uint32_t vf_linux_classify_hud_backend(
     const char *wayland_display,
     const char *x11_display,
-    const char *xdg_current_desktop,
     bool layer_shell_supported
 ) {
     bool has_wayland = wayland_display && wayland_display[0] != '\0';
     bool has_x11 = x11_display && x11_display[0] != '\0';
-    bool is_gnome = str_contains_ascii_ci(xdg_current_desktop, "gnome");
 
     if (has_wayland) {
-        if (layer_shell_supported) {
-            return VF_LINUX_HUD_WAYLAND_LAYER_SHELL;
-        }
-        /* GNOME Mutter lacks zwlr_layer_shell_v1; mapping xdg_toplevel steals editor focus (break-ui #13). */
-        if (is_gnome || !has_x11) {
-            return VF_LINUX_HUD_SUPPRESSED_MUTTER_WAYLAND;
-        }
-        return VF_LINUX_HUD_SUPPRESSED_MUTTER_WAYLAND;
+        return layer_shell_supported
+            ? VF_LINUX_HUD_WAYLAND_LAYER_SHELL
+            : VF_LINUX_HUD_SUPPRESSED_MUTTER_WAYLAND;
     }
 
     if (has_x11) {
@@ -2344,7 +2337,6 @@ int32_t vf_linux_desktop_init(uint32_t *out_backend_tag) {
     char probed_wl[64] = {0};
     const char *wl_env = getenv("WAYLAND_DISPLAY");
     const char *x11_env = getenv("DISPLAY");
-    const char *desktop_env = getenv("XDG_CURRENT_DESKTOP");
 
     if ((!wl_env || wl_env[0] == '\0') && (!x11_env || x11_env[0] == '\0')) {
         wl_env = probe_runtime_wayland_socket(probed_wl, sizeof(probed_wl));
@@ -2377,7 +2369,6 @@ int32_t vf_linux_desktop_init(uint32_t *out_backend_tag) {
             g_desktop.backend_tag = vf_linux_classify_hud_backend(
                 wl_env,
                 x11_env,
-                desktop_env,
                 layer_ok
             );
             if (g_desktop.backend_tag != VF_LINUX_HUD_WAYLAND_LAYER_SHELL) {
@@ -2706,10 +2697,10 @@ int32_t vf_linux_hud_self_test(VfLinuxHudSelfTestReport *out_report) {
     memset(out_report, 0, sizeof(*out_report));
 
     out_report->mutter_guard_verified =
-        (vf_linux_classify_hud_backend("wayland-0", ":0", "ubuntu:GNOME", false) ==
+        (vf_linux_classify_hud_backend("wayland-0", ":0", false) ==
          VF_LINUX_HUD_SUPPRESSED_MUTTER_WAYLAND);
     out_report->wayland_layer_shell_guard_verified =
-        (vf_linux_classify_hud_backend("wayland-1", NULL, "Hyprland", true) ==
+        (vf_linux_classify_hud_backend("wayland-1", NULL, true) ==
          VF_LINUX_HUD_WAYLAND_LAYER_SHELL);
 
     uint32_t backend = VF_LINUX_HUD_NONE;
