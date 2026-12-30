@@ -1,6 +1,6 @@
 cask "voxflow" do
-  version "0.1.12"
-  sha256 "634831cf914d99c14696996833af600b3320e2f06e202c72b98419cc03f67aaf"
+  version "0.1.13"
+  sha256 "af64579d7e5afd53d6348e9c55e4f5f51c7836777dd4e571de130b2368f0f334"
 
   url "https://github.com/focus000/VoxFlow/releases/download/v#{version}/VoxFlow-v#{version}-macos-universal.pkg"
   name "VoxFlow"
