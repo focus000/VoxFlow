@@ -34,7 +34,7 @@ pub fn execute_selected_text_command(
     slm_hook: Option<&dyn Tier3SlmRewriter>,
 ) -> (String, bool) {
     if let Some(hook) = slm_hook {
-        let neural_budget_ms = budget_ms.max(3_500);
+        let neural_budget_ms = budget_ms.max(6_000);
         if let Some(neural_out) =
             hook.rewrite_selection(selected_text, spoken_instruction, locale, neural_budget_ms)
         {

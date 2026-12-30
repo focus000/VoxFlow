@@ -264,7 +264,6 @@ impl UtteranceCaptureTap {
         }
     }
 
-    /// Arms capture for a newly triggered session, entering [`TapLifecycle::ShieldedSecure`] when `is_secure_field` is true.
     pub fn arm_session(
         &mut self,
         source: AudioCaptureSourceKind,

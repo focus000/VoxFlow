@@ -77,7 +77,7 @@ impl Tier3SlmRewriter for NcnnSlmRewriter {
                 spoken_instruction,
                 selected_text,
                 128,
-                budget_ms.max(2_500),
+                budget_ms.max(6_000),
             )
             .ok()?;
         (!out.text.trim().is_empty()).then_some(out.text)
@@ -92,7 +92,7 @@ impl Tier3SlmRewriter for NcnnSlmRewriter {
     ) -> Option<String> {
         let slm = self.get_or_load()?;
         let out = slm
-            .rewrite(profile_tag, raw_transcript, "", 96, budget_ms.max(1_800))
+            .rewrite(profile_tag, raw_transcript, "", 96, budget_ms.max(3_000))
             .ok()?;
         (!out.text.trim().is_empty()).then_some(out.text)
     }
