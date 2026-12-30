@@ -90,24 +90,52 @@ public struct VoxCoreFFIError: Error, Sendable, Equatable, LocalizedError {
 }
 
 /// Exhaustive `VoxSessionState` discriminant matching `enum VfSessionStateTag` in `include/voxflow.h`.
-public enum VoxSessionStateTag: UInt32, Sendable, Equatable, CaseIterable {
+public enum VoxSessionStateTag: UInt32, Sendable, Equatable, CaseIterable, Codable {
     case idle = 0
     case capturing = 1
     case polishing = 2
     case injecting = 3
     case committedWatch = 4
     case notice = 5
+
+    public var displayTitle: String {
+        switch self {
+        case .idle:
+            return "Idle"
+        case .capturing:
+            return "Capturing"
+        case .polishing:
+            return "Polishing"
+        case .injecting:
+            return "Injecting"
+        case .committedWatch:
+            return "Committed Watch"
+        case .notice:
+            return "Notice"
+        }
+    }
 }
 
 /// Single-trigger activation mode discriminant matching `enum VfTriggerModeTag`.
-public enum VoxTriggerModeTag: UInt32, Sendable, Equatable, CaseIterable {
+public enum VoxTriggerModeTag: UInt32, Sendable, Equatable, CaseIterable, Codable {
     case pushToTalk = 0
     case toggleToTalk = 1
     case handsFreeLocked = 2
+
+    public var displayTitle: String {
+        switch self {
+        case .pushToTalk:
+            return "Push-to-Talk"
+        case .toggleToTalk:
+            return "Toggle-to-Talk"
+        case .handsFreeLocked:
+            return "Hands-Free Locked"
+        }
+    }
 }
 
 /// Active application context classification matching `enum VfContextProfileTag`.
-public enum VoxContextProfileTag: UInt32, Sendable, Equatable, CaseIterable {
+public enum VoxContextProfileTag: UInt32, Sendable, Equatable, CaseIterable, Codable {
     case proseDocument = 0
     case codeIde = 1
     case terminalCli = 2
@@ -117,6 +145,23 @@ public enum VoxContextProfileTag: UInt32, Sendable, Equatable, CaseIterable {
 
     public var aneProfile: ANEPolishProfile {
         ANEPolishProfile(rawValue: rawValue) ?? .proseDocument
+    }
+
+    public var displayTitle: String {
+        switch self {
+        case .proseDocument:
+            return "Prose Document"
+        case .codeIde:
+            return "Code IDE"
+        case .terminalCli:
+            return "Terminal CLI"
+        case .chatMessaging:
+            return "Chat Messaging"
+        case .email:
+            return "Email"
+        case .selectedTextCommand:
+            return "Selected Text Command"
+        }
     }
 }
 
@@ -406,5 +451,232 @@ public struct CommitEditObservationRecord: Sendable, Equatable, Codable {
     public init(committedText: String, observedText: String) {
         self.committedText = committedText
         self.observedText = observedText
+    }
+}
+
+/// Runtime ASR recognizer selection matching `enum VfAsrModelTag` (`0..=4`) in `include/voxflow.h`.
+public enum DebugASRModelChoice: UInt32, Sendable, CaseIterable, Codable, Equatable {
+    case auto = 0
+    case coremlSenseVoiceANE = 1
+    case ncnnSenseVoiceInt8 = 2
+    case ncnnZipformerBilingual = 3
+    case appleOnDeviceSpeech = 4
+
+    /// Human-readable title displayed in Debug Inspector model selectors.
+    public var title: String {
+        switch self {
+        case .auto:
+            return "Auto · Platform Optimal"
+        case .coremlSenseVoiceANE:
+            return "CoreML ANE SenseVoiceSmall-INT8"
+        case .ncnnSenseVoiceInt8:
+            return "ncnn SenseVoiceSmall-INT8"
+        case .ncnnZipformerBilingual:
+            return "ncnn Streaming Zipformer Bilingual"
+        case .appleOnDeviceSpeech:
+            return "Apple On-Device Speech"
+        }
+    }
+
+    /// Compact badge label for A/B comparison result rows.
+    public var shortBadge: String {
+        switch self {
+        case .auto:
+            return "AUTO ASR"
+        case .coremlSenseVoiceANE:
+            return "COREML ANE SV"
+        case .ncnnSenseVoiceInt8:
+            return "NCNN SV INT8"
+        case .ncnnZipformerBilingual:
+            return "NCNN ZIPFORMER"
+        case .appleOnDeviceSpeech:
+            return "APPLE SPEECH"
+        }
+    }
+
+    /// Concrete execution description shown below the ASR selector.
+    public var detailDescription: String {
+        switch self {
+        case .auto:
+            return "Prefers CoreML ANE SenseVoiceSmall-INT8 on Apple Silicon, with automatic local ncnn SIMD and Apple Speech fallback."
+        case .coremlSenseVoiceANE:
+            return "Runs SenseVoicePreprocessor (FP32 CPU) and SenseVoiceSmall-INT8 directly on the Apple Neural Engine."
+        case .ncnnSenseVoiceInt8:
+            return "Runs multilingual SenseVoiceSmall-INT8 (ZH/EN/JA/KO/YUE) on CPU SIMD via Tencent ncnn."
+        case .ncnnZipformerBilingual:
+            return "Runs streaming bilingual (ZH/EN) Zipformer transducer on CPU SIMD via Tencent ncnn."
+        case .appleOnDeviceSpeech:
+            return "Runs macOS on-device SFSpeechRecognizer with zero network audio upload."
+        }
+    }
+
+    /// True when this choice executes through the local `ncnn` model bundle (`sense-voice-int8` or `streaming-zipformer-small`).
+    public var requiresNcnnModels: Bool {
+        self == .ncnnSenseVoiceInt8 || self == .ncnnZipformerBilingual
+    }
+}
+
+/// Runtime Qwen3-0.6B neural polish execution mode matching `enum VfQwenModeTag` (`0..=3`) in `include/voxflow.h`.
+public enum DebugQwenPolishMode: UInt32, Sendable, CaseIterable, Codable, Equatable {
+    case auto = 0
+    case forceOn = 1
+    case offDeterministic = 2
+    case bypassRaw = 3
+
+    /// Human-readable title displayed in Debug Inspector polish controls.
+    public var title: String {
+        switch self {
+        case .auto:
+            return "Auto"
+        case .forceOn:
+            return "Force On"
+        case .offDeterministic:
+            return "Off"
+        case .bypassRaw:
+            return "Bypass Raw"
+        }
+    }
+
+    /// Detailed title describing how post-ASR polish executes in this mode.
+    public var detailedTitle: String {
+        switch self {
+        case .auto:
+            return "Auto · Smart Router + Qwen3-0.6B"
+        case .forceOn:
+            return "Force On · Always Run Qwen3-0.6B"
+        case .offDeterministic:
+            return "Off · Deterministic FastPolish Only"
+        case .bypassRaw:
+            return "Bypass Raw · Unmodified ASR Output"
+        }
+    }
+
+    /// Compact uppercase badge label for HUD and A/B comparison cards.
+    public var shortBadge: String {
+        switch self {
+        case .auto:
+            return "QWEN AUTO"
+        case .forceOn:
+            return "QWEN FORCE ON"
+        case .offDeterministic:
+            return "QWEN OFF"
+        case .bypassRaw:
+            return "BYPASS RAW"
+        }
+    }
+
+    /// True when Qwen3-0.6B neural SLM rewriting is permitted (`auto` or `forceOn`).
+    public var isQwenEnabled: Bool {
+        self == .auto || self == .forceOn
+    }
+}
+
+/// Runtime Qwen3-0.6B backend engine selection matching `enum VfQwenBackendTag` (`0..=2`) in `include/voxflow.h`.
+public enum DebugQwenBackendChoice: UInt32, Sendable, CaseIterable, Codable, Equatable {
+    case auto = 0
+    case coremlQwenANE = 1
+    case ncnnQwenInt8 = 2
+
+    /// Human-readable title displayed in the Qwen backend selector.
+    public var title: String {
+        switch self {
+        case .auto:
+            return "Auto"
+        case .coremlQwenANE:
+            return "CoreML ANE LUT6"
+        case .ncnnQwenInt8:
+            return "ncnn CPU INT8"
+        }
+    }
+
+    /// Compact badge label for A/B comparison cards.
+    public var shortBadge: String {
+        switch self {
+        case .auto:
+            return "AUTO ENGINE"
+        case .coremlQwenANE:
+            return "COREML ANE LUT6"
+        case .ncnnQwenInt8:
+            return "NCNN CPU INT8"
+        }
+    }
+
+    /// True when this choice requires `qwen3-0.6b-int8` in the `ncnn` model directory.
+    public var requiresNcnnModels: Bool {
+        self == .ncnnQwenInt8
+    }
+}
+
+/// Post-ASR polish tier discriminant matching `enum VfPolishTierTag` (`0..=3`) in `include/voxflow.h`.
+public enum DebugPolishTierTag: UInt32, Sendable, CaseIterable, Codable, Equatable {
+    case bypass = 0
+    case tier1Deterministic = 1
+    case tier2EditTagger = 2
+    case tier3SLM = 3
+
+    /// Human-readable tier description for Debug Inspector diagnostics.
+    public var title: String {
+        switch self {
+        case .bypass:
+            return "Bypass Raw"
+        case .tier1Deterministic:
+            return "Tier-1 Deterministic FastPolish"
+        case .tier2EditTagger:
+            return "Tier-2 Neural Edit Tagger"
+        case .tier3SLM:
+            return "Tier-3 Qwen3-0.6B SLM"
+        }
+    }
+}
+
+/// Value-type projection of `VfBeanDebugStats` carrying live Anker Bean (`D3200`) Opus and RMS telemetry.
+public struct BeanDebugStatsSnapshot: Sendable, Equatable {
+    public static let empty = BeanDebugStatsSnapshot(
+        activeFileID: nil,
+        lastSequence: nil,
+        opusPacketsDecoded: 0,
+        opusCorruptPackets: 0,
+        rawRmsDbfs: -96.0,
+        conditionedRmsDbfs: -96.0,
+        bufferedRawSamples: 0
+    )
+
+    public let activeFileID: UInt32?
+    public let lastSequence: UInt32?
+    public let opusPacketsDecoded: UInt64
+    public let opusCorruptPackets: UInt32
+    public let rawRmsDbfs: Float
+    public let conditionedRmsDbfs: Float
+    public let bufferedRawSamples: Int
+
+    public init(
+        activeFileID: UInt32?,
+        lastSequence: UInt32?,
+        opusPacketsDecoded: UInt64,
+        opusCorruptPackets: UInt32,
+        rawRmsDbfs: Float,
+        conditionedRmsDbfs: Float,
+        bufferedRawSamples: Int
+    ) {
+        self.activeFileID = activeFileID
+        self.lastSequence = lastSequence
+        self.opusPacketsDecoded = opusPacketsDecoded
+        self.opusCorruptPackets = opusCorruptPackets
+        self.rawRmsDbfs = rawRmsDbfs
+        self.conditionedRmsDbfs = conditionedRmsDbfs
+        self.bufferedRawSamples = max(0, bufferedRawSamples)
+    }
+
+    /// Parses an immutable `VfBeanDebugStats` struct returned across the C99 FFI boundary.
+    public init(cStats: VfBeanDebugStats) {
+        self.init(
+            activeFileID: cStats.has_active_file ? cStats.active_file_id : nil,
+            lastSequence: cStats.has_last_sequence ? cStats.last_sequence : nil,
+            opusPacketsDecoded: cStats.opus_packets_decoded,
+            opusCorruptPackets: cStats.opus_corrupt_packets,
+            rawRmsDbfs: cStats.raw_rms_dbfs,
+            conditionedRmsDbfs: cStats.conditioned_rms_dbfs,
+            bufferedRawSamples: Int(cStats.buffered_raw_samples)
+        )
     }
 }

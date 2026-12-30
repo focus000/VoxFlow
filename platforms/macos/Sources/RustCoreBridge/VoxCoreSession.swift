@@ -18,6 +18,7 @@ public final class VoxCoreSession: @unchecked Sendable {
     private let lock = NSRecursiveLock()
     private let aneRunner: CoreMLANERunner?
     private var rawHandle: OpaquePointer?
+    private var shadowQwenPolishMode: DebugQwenPolishMode = .auto
 
     /// Verifies that the linked `libvoxflow_ffi` C99 ABI matches `VF_ABI_VERSION` (`1`).
     public static var linkedABIVersion: UInt32 {
@@ -329,6 +330,94 @@ public final class VoxCoreSession: @unchecked Sendable {
                 return BeanDriveSnapshot(cOutcome: rawOutcome)
             }
         }
+    }
+
+    /// Overrides the active `DebugQwenPolishMode` (`VF_QWEN_MODE_*`) on this session and linked `CoreMLANERunner`.
+    public func setQwenPolishMode(_ mode: DebugQwenPolishMode) {
+        lock.lock()
+        shadowQwenPolishMode = mode
+        if let handle = rawHandle {
+            let rc = vf_session_set_qwen_polish_mode(handle, mode.rawValue)
+            if rc != VoxFFIStatus.ok.rawValue {
+                vf_clear_last_error()
+            }
+        }
+        lock.unlock()
+        aneRunner?.qwenPolishModeRaw = mode.rawValue
+    }
+
+    /// Active `DebugQwenPolishMode` configured on this session (`.auto` if destroyed).
+    public var qwenPolishMode: DebugQwenPolishMode {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let handle = rawHandle else { return .auto }
+        let rawTag = vf_session_get_qwen_polish_mode(handle)
+        if let ffiMode = DebugQwenPolishMode(rawValue: rawTag), ffiMode != .auto {
+            return ffiMode
+        }
+        return shadowQwenPolishMode
+    }
+
+    /// Evaluates `FastPolishEngine` and optional `ncnn Qwen3-0.6B-INT8` under `qwenMode` via `vf_ncnn_polish_preview`, retrying dynamically on `VF_ERR_BUFFER_TOO_SMALL`.
+    public static func previewNcnnPolish(
+        modelsDirectory: URL?,
+        rawText: String,
+        profileTag: UInt32,
+        selectedText: String = "",
+        qwenMode: DebugQwenPolishMode
+    ) -> (text: String, tier: DebugPolishTierTag, latencyMs: UInt64)? {
+        let rawUTF8 = Array(rawText.utf8)
+        let selectedUTF8 = Array(selectedText.utf8)
+        var capacity = max(1024, rawUTF8.count * 4 + 256)
+        var buffer = [CChar](repeating: 0, count: capacity)
+        var written: Int = 0
+        var tierRaw: UInt32 = 0
+        var latencyMs: UInt64 = 0
+
+        func callPreview(buf: inout [CChar], cap: Int) -> Int32 {
+            buf.withUnsafeMutableBufferPointer { outSlice in
+                let outPtr = outSlice.baseAddress
+                return withOptionalCString(modelsDirectory?.path) { dirPtr in
+                    rawUTF8.withUnsafeBufferPointer { rawSlice in
+                        selectedUTF8.withUnsafeBufferPointer { selSlice in
+                            let rawPtr = rawSlice.baseAddress?.withMemoryRebound(to: CChar.self, capacity: rawSlice.count) { $0 }
+                            let selPtr = selSlice.baseAddress?.withMemoryRebound(to: CChar.self, capacity: selSlice.count) { $0 }
+                            return vf_ncnn_polish_preview(
+                                dirPtr,
+                                rawPtr,
+                                rawSlice.count,
+                                profileTag,
+                                selPtr,
+                                selSlice.count,
+                                qwenMode.rawValue,
+                                outPtr,
+                                cap,
+                                &written,
+                                &tierRaw,
+                                &latencyMs
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        var rc = callPreview(buf: &buffer, cap: capacity)
+        if rc == VoxFFIStatus.bufferTooSmall.rawValue && written > 0 {
+            capacity = written + 2
+            buffer = [CChar](repeating: 0, count: capacity)
+            written = 0
+            rc = callPreview(buf: &buffer, cap: capacity)
+        }
+        guard rc == VoxFFIStatus.ok.rawValue else {
+            vf_clear_last_error()
+            return nil
+        }
+        let safeCount = min(written, buffer.count)
+        let bytes = buffer.prefix(safeCount).map { UInt8(bitPattern: $0) }
+        let polished = String(decoding: bytes, as: UTF8.self)
+        let tier = DebugPolishTierTag(rawValue: tierRaw) ?? .bypass
+        return (text: polished, tier: tier, latencyMs: latencyMs)
     }
 
     private func withLockedHandle<T>(_ body: (OpaquePointer) throws -> T) throws -> T {

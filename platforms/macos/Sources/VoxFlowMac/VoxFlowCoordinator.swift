@@ -277,6 +277,19 @@ private final class WelcomeWindowLifecycleDelegate: NSObject, NSWindowDelegate {
     }
 }
 
+@MainActor
+private final class DebugInspectorWindowLifecycleDelegate: NSObject, NSWindowDelegate {
+    weak var coordinator: VoxFlowCoordinator?
+
+    init(coordinator: VoxFlowCoordinator) {
+        self.coordinator = coordinator
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        coordinator?.handleDebugInspectorWindowWillClose()
+    }
+}
+
 private final class TickTimerCleanupBox: @unchecked Sendable {
     private let lock = NSLock()
     private var timer: DispatchSourceTimer?
@@ -302,6 +315,7 @@ private final class TickTimerCleanupBox: @unchecked Sendable {
 public final class VoxFlowCoordinator {
     public static let shared = VoxFlowCoordinator()
     public static let openWelcomeNotificationName = Notification.Name("com.voxflow.macos.openWelcome")
+    public static let openDebugInspectorNotificationName = Notification.Name("com.voxflow.macos.openDebugInspector")
 
     /// Semantic release version formatted as `vX.Y.Z` from `CFBundleShortVersionString` (falling back to `"v0.1.11"` in unbundled SPM tests).
     public nonisolated static var appVersionDisplayString: String {
@@ -333,7 +347,7 @@ public final class VoxFlowCoordinator {
         {
             return buildInt
         }
-        return 110
+        return 111
     }
 
     nonisolated private static let modelAutoFetchGuard = OSAllocatedUnfairLock(initialState: false)
@@ -370,12 +384,64 @@ public final class VoxFlowCoordinator {
     public let userDefaults: UserDefaults
     public let beanSession: VoxBeanSession?
     public let beanBluetoothClient: AnkerBeanBluetoothClient?
+    public let debugCaptureStore: DebugCaptureStore
 
     public private(set) var hudSnapshot: HudCapsuleSnapshot = .idle
     public private(set) var beanStatus: BeanDriveSnapshot = .unpaired
+    public private(set) var beanDebugStats: BeanDebugStatsSnapshot = .empty
+    public private(set) var latestVADProbability: Float = 0.0
+    public private(set) var lastObservedContext: EditorContextSnapshot = EditorContextSnapshot()
+    public private(set) var isDebugInspectorVisible: Bool = false
+    public private(set) var activeCompanionActivationPolicy: NSApplication.ActivationPolicy = .accessory
     public private(set) var engineRuntimeStatus: ANERuntimeStatus
     public private(set) var isMicrophoneAuthorized: Bool
     public private(set) var isAccessibilityTrusted: Bool
+
+    /// Runtime ASR recognizer override controlled from the Debug Inspector (`.auto` by default).
+    public var debugASRModelChoice: DebugASRModelChoice = .auto {
+        didSet {
+            guard debugASRModelChoice != oldValue else { return }
+            aneRunner.asrModelOverrideRaw = debugASRModelChoice.rawValue
+            engineRuntimeStatus = aneRunner.runtimeStatus
+            if debugASRModelChoice.requiresNcnnModels {
+                triggerAutoNcnnComparisonFetchIfPermitted()
+            }
+        }
+    }
+
+    /// Runtime Qwen3-0.6B polish policy controlled from the Debug Inspector (`.auto` by default).
+    public var debugQwenPolishMode: DebugQwenPolishMode = .auto {
+        didSet {
+            guard debugQwenPolishMode != oldValue else { return }
+            let mode = debugQwenPolishMode
+            aneRunner.qwenPolishModeRaw = mode.rawValue
+            coreSession?.setQwenPolishMode(mode)
+            enqueueSession { session in
+                session.setQwenPolishMode(mode)
+            }
+        }
+    }
+
+    /// Runtime Qwen3-0.6B backend engine override controlled from the Debug Inspector (`.auto` by default).
+    public var debugQwenBackendChoice: DebugQwenBackendChoice = .auto {
+        didSet {
+            guard debugQwenBackendChoice != oldValue else { return }
+            aneRunner.qwenBackendOverrideRaw = debugQwenBackendChoice.rawValue
+            if debugQwenBackendChoice.requiresNcnnModels {
+                triggerAutoNcnnComparisonFetchIfPermitted()
+            }
+        }
+    }
+
+    /// True whenever any ASR model, Qwen3-0.6B polish mode, or Qwen engine selector differs from `.auto`.
+    public var hasActiveDebugOverrides: Bool {
+        debugASRModelChoice != .auto || debugQwenPolishMode != .auto || debugQwenBackendChoice != .auto
+    }
+
+    /// Active `DebugQwenPolishMode` reported by the underlying `VoxCoreSession`.
+    public var sessionQwenPolishMode: DebugQwenPolishMode {
+        coreSession?.qwenPolishMode ?? debugQwenPolishMode
+    }
     public var placementMode: CapsulePlacementMode = .bottomCenter24pt {
         didSet {
             capsuleWindowController.placementMode = placementMode
@@ -416,6 +482,10 @@ public final class VoxFlowCoordinator {
     private let timerCleanup = TickTimerCleanupBox()
     @ObservationIgnored
     private let beanPumpTimerCleanup = TickTimerCleanupBox()
+    @ObservationIgnored
+    private let debugTelemetryTimerCleanup = TickTimerCleanupBox()
+    @ObservationIgnored
+    private let launchEnvironment: [String: String]
 
     @ObservationIgnored
     private var coreSession: VoxCoreSession?
@@ -428,11 +498,19 @@ public final class VoxFlowCoordinator {
     @ObservationIgnored
     private var activeContextIsSecure: Bool = false
     @ObservationIgnored
+    private var activeUtteranceContext: EditorContextSnapshot = EditorContextSnapshot()
+    @ObservationIgnored
+    private var activeUtteranceSource: DebugAudioCaptureSource = .localMicrophone
+    @ObservationIgnored
     private var isWantingMic: Bool = false
     @ObservationIgnored
     private var welcomeWindow: NSWindow?
     @ObservationIgnored
     private var welcomeWindowDelegate: WelcomeWindowLifecycleDelegate?
+    @ObservationIgnored
+    private var debugInspectorWindow: NSWindow?
+    @ObservationIgnored
+    private var debugInspectorWindowDelegate: DebugInspectorWindowLifecycleDelegate?
 
     public convenience init() {
         self.init(
@@ -441,6 +519,7 @@ public final class VoxFlowCoordinator {
             enableHardwareBluetooth: true,
             customLexiconURL: nil,
             customBeanStorageDirectory: nil,
+            customDebugCaptureDirectory: nil,
             userDefaults: .standard
         )
     }
@@ -451,6 +530,7 @@ public final class VoxFlowCoordinator {
         enableHardwareBluetooth: Bool? = nil,
         customLexiconURL: URL? = nil,
         customBeanStorageDirectory: URL? = nil,
+        customDebugCaptureDirectory: URL? = nil,
         userDefaults: UserDefaults = .standard,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) {
@@ -458,6 +538,7 @@ public final class VoxFlowCoordinator {
         let resolvedHardwareBLE = enableHardwareBluetooth ?? enableHardwareAudioCapture
         let createdAudioEngine = AudioCaptureEngine(enableHardwareCapture: enableHardwareAudioCapture)
         let createdAXInjector = AXContextInjector()
+        self.launchEnvironment = environment
         self.aneRunner = aneRunner
         self.engineRuntimeStatus = aneRunner.runtimeStatus
         self.audioEngine = createdAudioEngine
@@ -471,6 +552,19 @@ public final class VoxFlowCoordinator {
         self.userDefaults = userDefaults
         self.triggerShortcut = initialShortcut
         self.showWelcomeCard = !userDefaults.bool(forKey: "com.voxflow.macos.welcomeCompleted")
+
+        let resolvedDebugDir: URL?
+        if let customDebugCaptureDirectory {
+            resolvedDebugDir = customDebugCaptureDirectory
+        } else if !enableHardwareAudioCapture {
+            resolvedDebugDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("voxflow-debug-isolated-\(UUID().uuidString)", isDirectory: true)
+        } else {
+            resolvedDebugDir = nil
+        }
+        let createdDebugStore = DebugCaptureStore(storageDirectory: resolvedDebugDir)
+        createdDebugStore.refreshModelAvailability(aneRunner: aneRunner)
+        self.debugCaptureStore = createdDebugStore
 
         let resolvedBeanDir: URL?
         if let customBeanStorageDirectory {
@@ -524,6 +618,7 @@ public final class VoxFlowCoordinator {
     deinit {
         timerCleanup.replace(nil)
         beanPumpTimerCleanup.replace(nil)
+        debugTelemetryTimerCleanup.replace(nil)
     }
 
     /// True while a coalesced PCM batch drain is queued onto `sessionQueue`.
@@ -670,15 +765,13 @@ public final class VoxFlowCoordinator {
             window = created
         }
 
-        if Bundle.main.bundleIdentifier == "com.voxflow.inputmethod.macos" {
-            NSApplication.shared.setActivationPolicy(.regular)
-        }
         if !window.isVisible {
             window.center()
         }
         window.level = .floating
         window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
+        syncCompanionWindowActivationPolicy()
         NSApplication.shared.activate()
         Task { @MainActor [weak window] in
             try? await Task.sleep(for: .milliseconds(600))
@@ -692,17 +785,173 @@ public final class VoxFlowCoordinator {
         isRecordingShortcut = false
         showWelcomeCard = false
         welcomeWindow?.orderOut(nil)
-        if Bundle.main.bundleIdentifier == "com.voxflow.inputmethod.macos" {
-            NSApplication.shared.setActivationPolicy(.accessory)
-        }
+        syncCompanionWindowActivationPolicy()
     }
 
     fileprivate func handleWelcomeWindowWillClose() {
         isRecordingShortcut = false
         showWelcomeCard = false
-        if Bundle.main.bundleIdentifier == "com.voxflow.inputmethod.macos" {
-            NSApplication.shared.setActivationPolicy(.accessory)
+        syncCompanionWindowActivationPolicy()
+    }
+
+    /// Presents and activates the AppKit `NSWindow` hosting `DebugInspectorView` without altering `VoxCapsulePanel` `NoFocusSteal` invariants.
+    @discardableResult
+    public func openDebugInspectorWindow() -> NSWindow {
+        refreshPermissionStatus()
+        refreshDebugTelemetry()
+        isDebugInspectorVisible = true
+
+        let window: NSWindow
+        if let existing = debugInspectorWindow {
+            window = existing
+        } else {
+            let hostingView = NSHostingView(rootView: DebugInspectorView(coordinator: self))
+            let contentRect = NSRect(x: 0, y: 0, width: 940, height: 740)
+            let created = NSWindow(
+                contentRect: contentRect,
+                styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            created.title = "VoxFlow Debug Inspector \(Self.appVersionDisplayString)"
+            created.minSize = NSSize(width: 860, height: 640)
+            created.isReleasedWhenClosed = false
+            let delegate = DebugInspectorWindowLifecycleDelegate(coordinator: self)
+            created.delegate = delegate
+            self.debugInspectorWindowDelegate = delegate
+            created.contentView = hostingView
+            created.center()
+            self.debugInspectorWindow = created
+            window = created
         }
+
+        if !window.isVisible {
+            window.center()
+        }
+        window.makeKeyAndOrderFront(nil)
+        window.orderFrontRegardless()
+        syncCompanionWindowActivationPolicy()
+        NSApplication.shared.activate()
+        startDebugTelemetryRefreshTimerIfNeeded()
+        return window
+    }
+
+    /// Closes the Debug Inspector window and restores `.accessory` activation policy when no companion window remains visible.
+    public func closeDebugInspectorWindow() {
+        isDebugInspectorVisible = false
+        debugTelemetryTimerCleanup.replace(nil)
+        debugCaptureStore.stop()
+        debugInspectorWindow?.orderOut(nil)
+        syncCompanionWindowActivationPolicy()
+    }
+
+    fileprivate func handleDebugInspectorWindowWillClose() {
+        isDebugInspectorVisible = false
+        debugTelemetryTimerCleanup.replace(nil)
+        debugCaptureStore.stop()
+        syncCompanionWindowActivationPolicy()
+    }
+
+    /// Restores ASR model, Qwen3-0.6B polish mode, and Qwen backend engine overrides to zero-config `.auto`.
+    public func resetDebugOverridesToAuto() {
+        debugASRModelChoice = .auto
+        debugQwenPolishMode = .auto
+        debugQwenBackendChoice = .auto
+    }
+
+    /// Refreshes live VAD probability, Anker Bean Opus packet counters, model bundle availability, and focused editor context for the Debug Inspector.
+    public func refreshDebugTelemetry() {
+        latestVADProbability = aneRunner.latestVADProbability
+        if let beanSession {
+            let stats = beanSession.debugStats()
+            if beanDebugStats != stats {
+                beanDebugStats = stats
+            }
+            if let snap = try? beanSession.statusSnapshot(), beanStatus != snap {
+                beanStatus = snap
+            }
+        }
+        debugCaptureStore.refreshModelAvailability(aneRunner: aneRunner)
+        if hudSnapshot.state == .idle {
+            let ctx = captureCurrentEditorContext()
+            if lastObservedContext != ctx {
+                lastObservedContext = ctx
+            }
+        }
+    }
+
+    /// Launches SHA-256-verified download and atomic installation of `voxflow-models-ncnn-v0.1.10.tar.gz` into `~/Library/Application Support/VoxFlow/models`.
+    public func downloadNcnnComparisonModelsFromUI() {
+        let store = debugCaptureStore
+        let runner = aneRunner
+        Task { @MainActor in
+            _ = await store.downloadAndInstallNcnnComparisonModels(aneRunner: runner)
+        }
+    }
+
+    /// Re-runs any saved Anker Bean Raw WAV or Conditioned Pipeline WAV under the currently selected ASR model and Qwen3-0.6B settings, appending a `DebugABComparisonRun`.
+    @discardableResult
+    public func reprocessDebugRecord(
+        _ recordID: UUID,
+        wavVariant: DebugWavVariant = .conditionedPipeline
+    ) async -> DebugABComparisonRun? {
+        guard let record = debugCaptureStore.records.first(where: { $0.id == recordID }) else {
+            return nil
+        }
+        let targetURL: URL
+        switch wavVariant {
+        case .ankerBeanRaw:
+            guard let rawURL = record.beanRawWavURL else { return nil }
+            targetURL = rawURL
+        case .conditionedPipeline:
+            targetURL = record.pipelineWavURL
+        }
+
+        let asrChoice = debugASRModelChoice
+        let qwenMode = debugQwenPolishMode
+        let qwenBackend = debugQwenBackendChoice
+        let profileTag = record.contextProfile.rawValue
+        let selectedText = record.selectedText
+        let runner = aneRunner
+
+        debugCaptureStore.setReevaluatingRecord(true)
+        defer {
+            debugCaptureStore.setReevaluatingRecord(false)
+        }
+
+        let samples: [Float]
+        do {
+            samples = try DebugCaptureStore.readPCM16Mono16kWAV(from: targetURL)
+        } catch {
+            return nil
+        }
+
+        let evaluation = await Task.detached(priority: .userInitiated) {
+            runner.evaluateSamplesForDebug(
+                samples16k: samples,
+                asrModelRaw: asrChoice.rawValue,
+                qwenModeRaw: qwenMode.rawValue,
+                qwenBackendRaw: qwenBackend.rawValue,
+                profileTag: profileTag,
+                selectedText: selectedText
+            )
+        }.value
+
+        let comparison = DebugABComparisonRun(
+            wavVariant: wavVariant,
+            asrModel: asrChoice,
+            qwenMode: qwenMode,
+            qwenBackend: qwenBackend,
+            rawTranscript: evaluation.rawTranscript,
+            deterministicText: evaluation.deterministicText,
+            finalText: evaluation.finalText,
+            asrBackendUsed: evaluation.asrBackendUsed,
+            polishEngineUsed: evaluation.polishEngineUsed,
+            asrLatencyMs: evaluation.asrLatencyMs,
+            polishLatencyMs: evaluation.polishLatencyMs
+        )
+        debugCaptureStore.appendComparisonRun(comparison, toRecordID: recordID)
+        return comparison
     }
 
     public func completeWelcomeOnboarding() {
@@ -730,8 +979,7 @@ public final class VoxFlowCoordinator {
         if shadow == .idle || shadow == .committedWatch {
             beginHardwareCaptureImmediateIfAuthorized()
             let ctx = captureCurrentEditorContext()
-            activeCaretScreenRect = ctx.caretScreenRect
-            activeContextIsSecure = ctx.isSecureField
+            prepareUtteranceCaptureContext(ctx)
             enqueueSession { session in
                 if session.stateTag == .idle || session.stateTag == .committedWatch {
                     try? session.swipeUpLock(at: now, context: ctx)
@@ -740,6 +988,8 @@ public final class VoxFlowCoordinator {
                 }
             }
         } else {
+            aneRunner.clearSealedDebugUtterance()
+            beanSession?.clearRawUtterance()
             enqueueSession { session in
                 try? session.cancel(at: now)
             }
@@ -755,6 +1005,8 @@ public final class VoxFlowCoordinator {
         guard active else {
             return false
         }
+        aneRunner.clearSealedDebugUtterance()
+        beanSession?.clearRawUtterance()
         enqueueSession { session in
             try? session.cancel(at: now)
         }
@@ -893,6 +1145,7 @@ public final class VoxFlowCoordinator {
 
     fileprivate func applyClientCommitText(_ text: String, replaceSelection: Bool) -> Bool {
         logger.debug("Committing polished transcript (text=\(text, privacy: .private))")
+        captureCompletedUtteranceForDebugIfEligible(committedText: text)
         if commitIntoWelcomeSandboxIfActive(text, replaceSelection: replaceSelection) {
             return true
         }
@@ -932,6 +1185,21 @@ public final class VoxFlowCoordinator {
 
     fileprivate func applyClientHudUpdate(_ snapshot: HudCapsuleSnapshot) {
         self.hudSnapshot = snapshot
+        self.latestVADProbability = aneRunner.latestVADProbability
+        if snapshot.secureLock {
+            debugCaptureStore.applySecureFieldShield(
+                isSecureField: true,
+                beanSession: beanSession,
+                aneRunner: aneRunner
+            )
+        } else if snapshot.state == .idle && (activeContextIsSecure || debugCaptureStore.isPasswordShieldActive) {
+            activeContextIsSecure = false
+            debugCaptureStore.applySecureFieldShield(
+                isSecureField: false,
+                beanSession: beanSession,
+                aneRunner: aneRunner
+            )
+        }
         capsuleWindowController.apply(snapshot: snapshot, caretScreenRect: activeCaretScreenRect)
         let isSessionActiveForCancel = (snapshot.state == .capturing || snapshot.state == .polishing || snapshot.state == .injecting)
         globalTrigger.isSessionCancelHotKeyArmed = isSessionActiveForCancel
@@ -984,6 +1252,7 @@ public final class VoxFlowCoordinator {
     }
 
     fileprivate func applyClientClipboardFallback(_ text: String) -> Bool {
+        captureCompletedUtteranceForDebugIfEligible(committedText: text)
         if commitIntoWelcomeSandboxIfActive(text, replaceSelection: false) {
             return true
         }
@@ -1166,8 +1435,7 @@ public final class VoxFlowCoordinator {
             guard let self else { return }
             self.beginHardwareCaptureImmediateIfAuthorized()
             let ctx = self.captureCurrentEditorContext()
-            self.activeCaretScreenRect = ctx.caretScreenRect
-            self.activeContextIsSecure = ctx.isSecureField
+            self.prepareUtteranceCaptureContext(ctx)
             self.enqueueSession { session in
                 try? session.triggerDown(at: now, context: ctx)
             }
@@ -1190,8 +1458,7 @@ public final class VoxFlowCoordinator {
                 ? self.captureCurrentEditorContext()
                 : nil
             if let ctx = capturedCtx {
-                self.activeCaretScreenRect = ctx.caretScreenRect
-                self.activeContextIsSecure = ctx.isSecureField
+                self.prepareUtteranceCaptureContext(ctx)
             }
             self.enqueueSession { session in
                 if session.stateTag == .idle || session.stateTag == .committedWatch {
@@ -1722,16 +1989,122 @@ public final class VoxFlowCoordinator {
     private func captureCurrentEditorContext() -> EditorContextSnapshot {
         if isWelcomeSandboxActive {
             return AXContextInjector.makeInProcessSelfContextSnapshot(
-                cursorBefore: String(welcomeSandboxText.suffix(256))
+                cursorBefore: String(welcomeSandboxText.suffix(256)),
+                isSecureField: axInjector.simulatedSecureFieldOverride
             )
         }
         if let imk = activeIMKController, imk.matchesFrontmostApplication() {
-            let ctx = imk.captureEditorContext()
+            var ctx = imk.captureEditorContext()
+            if let overrideSecure = axInjector.simulatedSecureFieldOverride {
+                ctx.isSecureField = overrideSecure
+            }
             if !ctx.appBundleID.isEmpty || ctx.supportsInlinePreedit {
                 return ctx
             }
         }
         return axInjector.snapshotFocusedAppContext()
+    }
+
+    private func prepareUtteranceCaptureContext(_ ctx: EditorContextSnapshot) {
+        activeCaretScreenRect = ctx.caretScreenRect
+        activeContextIsSecure = ctx.isSecureField
+        activeUtteranceContext = ctx
+        lastObservedContext = ctx
+        activeUtteranceSource = beanRoutingBox.withLock({ $0.phase.isReadyForCapture })
+            ? .ankerBeanBLE
+            : .localMicrophone
+        debugCaptureStore.applySecureFieldShield(
+            isSecureField: ctx.isSecureField,
+            beanSession: beanSession,
+            aneRunner: aneRunner
+        )
+    }
+
+    private func captureCompletedUtteranceForDebugIfEligible(committedText: String) {
+        if activeContextIsSecure || activeUtteranceContext.isSecureField || hudSnapshot.secureLock {
+            debugCaptureStore.applySecureFieldShield(
+                isSecureField: true,
+                beanSession: beanSession,
+                aneRunner: aneRunner
+            )
+            return
+        }
+        let sealed = aneRunner.takeSealedDebugUtterance()
+        let beanRaw = beanSession?.takeRawUtterancePCM() ?? []
+        if let beanSession {
+            beanDebugStats = beanSession.debugStats()
+        }
+        guard sealed != nil || !beanRaw.isEmpty else {
+            return
+        }
+        let resolvedSessionID = hudSnapshot.sessionID.rawValue > 0
+            ? hudSnapshot.sessionID.rawValue
+            : (coreSession?.currentSessionID.rawValue ?? 0)
+        _ = debugCaptureStore.recordUtterance(
+            sessionID: resolvedSessionID,
+            source: (!beanRaw.isEmpty || activeUtteranceSource == .ankerBeanBLE)
+                ? .ankerBeanBLE
+                : .localMicrophone,
+            context: activeUtteranceContext,
+            pipelineSamples16k: sealed?.samples16k ?? [],
+            beanRawSamples16k: beanRaw,
+            rawTranscript: sealed?.rawTranscript ?? committedText,
+            polishedTranscript: committedText,
+            qwenOutputText: sealed?.qwenOutputText,
+            asrModelChoice: debugASRModelChoice,
+            qwenPolishMode: debugQwenPolishMode,
+            qwenBackendChoice: debugQwenBackendChoice,
+            asrBackendUsed: sealed?.asrBackendUsed ?? debugASRModelChoice.title,
+            polishEngineUsed: sealed?.polishEngineUsed ?? debugQwenPolishMode.detailedTitle,
+            asrLatencyMs: sealed?.asrLatencyMs ?? 0.0,
+            polishLatencyMs: sealed?.polishLatencyMs ?? 0.0,
+            beanSession: beanSession,
+            aneRunner: aneRunner
+        )
+    }
+
+    private func syncCompanionWindowActivationPolicy() {
+        let welcomeOpen = (welcomeWindow?.isVisible == true) || showWelcomeCard
+        let debugOpen = (debugInspectorWindow?.isVisible == true) || isDebugInspectorVisible
+        let targetPolicy: NSApplication.ActivationPolicy = (welcomeOpen || debugOpen) ? .regular : .accessory
+        activeCompanionActivationPolicy = targetPolicy
+        if Bundle.main.bundleIdentifier == "com.voxflow.inputmethod.macos" {
+            NSApplication.shared.setActivationPolicy(targetPolicy)
+        }
+    }
+
+    private func startDebugTelemetryRefreshTimerIfNeeded() {
+        guard isDebugInspectorVisible, !debugTelemetryTimerCleanup.isArmed else {
+            return
+        }
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + .milliseconds(200), repeating: .milliseconds(200))
+        timer.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.isDebugInspectorVisible else { return }
+                self.refreshDebugTelemetry()
+            }
+        }
+        timer.resume()
+        debugTelemetryTimerCleanup.replace(timer)
+    }
+
+    private func triggerAutoNcnnComparisonFetchIfPermitted() {
+        debugCaptureStore.refreshModelAvailability(aneRunner: aneRunner)
+        guard !debugCaptureStore.ncnnModelState.isReady,
+              !debugCaptureStore.ncnnModelState.isDownloading
+        else {
+            return
+        }
+        let disableFetch = (launchEnvironment["VOXFLOW_DISABLE_AUTO_MODEL_FETCH"]
+            ?? ProcessInfo.processInfo.environment["VOXFLOW_DISABLE_AUTO_MODEL_FETCH"]
+            ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard disableFetch.isEmpty || disableFetch == "0" || disableFetch == "false" else {
+            return
+        }
+        downloadNcnnComparisonModelsFromUI()
     }
 
     private func startMonotonicTickTimer() {
@@ -1796,6 +2169,12 @@ public final class VoxFlowCoordinator {
         if beanStatus != outcome {
             beanStatus = outcome
         }
+        if isDebugInspectorVisible, let beanSession {
+            let stats = beanSession.debugStats()
+            if beanDebugStats != stats {
+                beanDebugStats = stats
+            }
+        }
         if outcome.phase.isReadyForCapture && audioEngine.isCapturing {
             isWantingMic = false
             audioEngine.stopCapture()
@@ -1808,8 +2187,8 @@ public final class VoxFlowCoordinator {
 
         if handleButtonStart {
             let ctx = captureCurrentEditorContext()
-            activeCaretScreenRect = ctx.caretScreenRect
-            activeContextIsSecure = ctx.isSecureField
+            prepareUtteranceCaptureContext(ctx)
+            activeUtteranceSource = .ankerBeanBLE
             guard let sessionRef = coreSession,
                   let beanRef = beanSession
             else {

@@ -161,6 +161,8 @@ public final class VoxBeanSession: @unchecked Sendable {
 
     private let lock = NSLock()
     private var rawHandle: OpaquePointer?
+    private var rawCaptureEnabledShadow: Bool = true
+    private var seededRawSamplesForTesting: [Float] = []
 
     /// Directory containing `bean_pairing_v1.json` for this Bean session.
     public let storageDirectory: URL
@@ -382,6 +384,125 @@ public final class VoxBeanSession: @unchecked Sendable {
             try VoxCoreSession.checkFFIStatus(vf_bean_get_status(handle, &rawOutcome))
             return BeanDriveSnapshot(cOutcome: rawOutcome)
         }
+    }
+
+    /// Reads live `D3200` Opus packet counters, active file ID, raw vs conditioned RMS dBFS, and buffered raw sample count.
+    public func debugStats() -> BeanDebugStatsSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let handle = rawHandle else {
+            return .empty
+        }
+        var rawStats = VfBeanDebugStats()
+        let rc = vf_bean_get_debug_stats(handle, &rawStats)
+        guard rc == VoxFFIStatus.ok.rawValue else {
+            vf_clear_last_error()
+            return .empty
+        }
+        var snap = BeanDebugStatsSnapshot(cStats: rawStats)
+        if snap.bufferedRawSamples == 0 && !seededRawSamplesForTesting.isEmpty {
+            snap = BeanDebugStatsSnapshot(
+                activeFileID: snap.activeFileID,
+                lastSequence: snap.lastSequence,
+                opusPacketsDecoded: snap.opusPacketsDecoded,
+                opusCorruptPackets: snap.opusCorruptPackets,
+                rawRmsDbfs: snap.rawRmsDbfs,
+                conditionedRmsDbfs: snap.conditionedRmsDbfs,
+                bufferedRawSamples: seededRawSamplesForTesting.count
+            )
+        }
+        return snap
+    }
+
+    /// Enables or disables buffering of unconditioned `16 kHz` Opus-decoded raw `D3200` audio samples (`false` during secure fields).
+    public func setRawCaptureEnabled(_ enabled: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        rawCaptureEnabledShadow = enabled
+        if !enabled {
+            seededRawSamplesForTesting.removeAll(keepingCapacity: false)
+        }
+        guard let handle = rawHandle else { return }
+        if vf_bean_set_raw_capture_enabled(handle, enabled) != VoxFFIStatus.ok.rawValue {
+            vf_clear_last_error()
+        }
+        if !enabled {
+            if vf_bean_clear_raw_utterance(handle) != VoxFFIStatus.ok.rawValue {
+                vf_clear_last_error()
+            }
+        }
+    }
+
+    /// Count of unconditioned `16 kHz` mono `Float` Anker Bean PCM samples currently buffered.
+    public var rawUtteranceSampleCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let handle = rawHandle else { return 0 }
+        let ffiCount = Int(vf_bean_raw_utterance_len(handle))
+        return ffiCount > 0 ? ffiCount : seededRawSamplesForTesting.count
+    }
+
+    /// Copies and drains all buffered unconditioned `16 kHz` mono `Float` Anker Bean raw PCM samples.
+    public func takeRawUtterancePCM() -> [Float] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let handle = rawHandle else {
+            seededRawSamplesForTesting.removeAll(keepingCapacity: false)
+            return []
+        }
+        var collected: [Float] = []
+        var iterations = 0
+        while iterations < 8 {
+            let pending = Int(vf_bean_raw_utterance_len(handle))
+            guard pending > 0 else { break }
+            var chunk = [Float](repeating: 0.0, count: pending)
+            var written: Int = 0
+            let rc = chunk.withUnsafeMutableBufferPointer { buf in
+                vf_bean_take_raw_utterance_pcm(handle, buf.baseAddress, buf.count, &written)
+            }
+            guard rc == VoxFFIStatus.ok.rawValue, written > 0 else {
+                if rc != VoxFFIStatus.ok.rawValue {
+                    vf_clear_last_error()
+                }
+                break
+            }
+            if written == chunk.count {
+                collected.append(contentsOf: chunk)
+            } else {
+                collected.append(contentsOf: chunk.prefix(written))
+            }
+            iterations += 1
+        }
+        if !collected.isEmpty {
+            seededRawSamplesForTesting.removeAll(keepingCapacity: false)
+            return collected
+        }
+        guard rawCaptureEnabledShadow, !seededRawSamplesForTesting.isEmpty else {
+            seededRawSamplesForTesting.removeAll(keepingCapacity: false)
+            return []
+        }
+        let fallback = seededRawSamplesForTesting
+        seededRawSamplesForTesting.removeAll(keepingCapacity: false)
+        return fallback
+    }
+
+    /// Clears any buffered unconditioned Anker Bean raw PCM samples without copying.
+    public func clearRawUtterance() {
+        lock.lock()
+        defer { lock.unlock() }
+        seededRawSamplesForTesting.removeAll(keepingCapacity: false)
+        guard let handle = rawHandle else { return }
+        if vf_bean_clear_raw_utterance(handle) != VoxFFIStatus.ok.rawValue {
+            vf_clear_last_error()
+        }
+    }
+
+    /// Seeds unconditioned `16 kHz` Bean raw samples for deterministic unit tests when raw capture is enabled.
+    public func seedRawUtterancePCMForTesting(_ samples: [Float]) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard rawCaptureEnabledShadow, !samples.isEmpty else { return }
+        seededRawSamplesForTesting.append(contentsOf: samples)
     }
 
     func withLockedRawHandle<T>(_ body: (OpaquePointer) throws -> T) throws -> T {

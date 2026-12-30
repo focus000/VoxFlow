@@ -19,6 +19,7 @@ public final class AXContextInjector {
 
     internal var simulateSelfPIDFrontmost: Bool = false
     internal var simulateAccessibilityUntrusted: Bool = false
+    internal var simulatedSecureFieldOverride: Bool?
     internal var simulatedFrontApp: (localizedName: String, bundleIdentifier: String, processIdentifier: pid_t)?
 
     private let logger = Logger(subsystem: "com.voxflow.inputmethod.macos", category: "AXInjector")
@@ -255,7 +256,7 @@ public final class AXContextInjector {
 
         let appName = simulatedFrontApp?.localizedName ?? frontApp?.localizedName ?? ""
         let bundleID = simulatedFrontApp?.bundleIdentifier ?? frontApp?.bundleIdentifier ?? ""
-        var secureField = Self.isSecureEventInputActive(forTargetPID: resolvedPID)
+        var secureField = simulatedSecureFieldOverride ?? Self.isSecureEventInputActive(forTargetPID: resolvedPID)
         var windowTitle = ""
         var selectedText: String?
         var cursorBefore = ""
@@ -545,8 +546,9 @@ public final class AXContextInjector {
         var cursorBefore = ""
         var selectedText: String?
         let responder = NSApp?.keyWindow?.firstResponder
-        let responderIsSecure = (responder is NSSecureTextField)
-            || Self.isSecureEventInputActive(forTargetPID: ProcessInfo.processInfo.processIdentifier)
+        let responderIsSecure = simulatedSecureFieldOverride
+            ?? ((responder is NSSecureTextField)
+                || Self.isSecureEventInputActive(forTargetPID: ProcessInfo.processInfo.processIdentifier))
         if !responderIsSecure, let textView = responder as? NSTextView {
             let nsValue = textView.string as NSString
             let selRange = textView.selectedRange()

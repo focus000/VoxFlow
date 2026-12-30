@@ -22,14 +22,27 @@ public final class VoxFlowAppDelegate: NSObject, NSApplicationDelegate {
             object: nil,
             suspensionBehavior: .deliverImmediately
         )
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(handleDistributedOpenDebugInspector(_:)),
+            name: VoxFlowCoordinator.openDebugInspectorNotificationName,
+            object: nil,
+            suspensionBehavior: .deliverImmediately
+        )
 
         let coordinator = VoxFlowCoordinator.shared
         coordinator.bootstrapAsync()
 
+        let requestedDebugViaArg = CommandLine.arguments.contains("--open-debug")
         let requestedViaArg = CommandLine.arguments.contains("--open-welcome")
         let onboardingIncomplete = !UserDefaults.standard.bool(forKey: "com.voxflow.macos.welcomeCompleted")
         let missingPermissions = !coordinator.audioEngine.isMicrophoneAuthorized || !AXIsProcessTrusted()
-        if requestedViaArg || onboardingIncomplete || missingPermissions {
+        if requestedDebugViaArg {
+            Task { @MainActor in
+                _ = coordinator.openDebugInspectorWindow()
+            }
+        }
+        if requestedViaArg || (!requestedDebugViaArg && (onboardingIncomplete || missingPermissions)) {
             Task { @MainActor in
                 _ = coordinator.openWelcomeWindow()
             }
@@ -44,6 +57,12 @@ public final class VoxFlowAppDelegate: NSObject, NSApplicationDelegate {
     @objc nonisolated private func handleDistributedOpenWelcome(_ notification: Notification) {
         Task { @MainActor in
             _ = VoxFlowCoordinator.shared.openWelcomeWindow()
+        }
+    }
+
+    @objc nonisolated private func handleDistributedOpenDebugInspector(_ notification: Notification) {
+        Task { @MainActor in
+            _ = VoxFlowCoordinator.shared.openDebugInspectorWindow()
         }
     }
 }
@@ -70,6 +89,14 @@ struct VoxFlowMacEntry {
             let peerPath = peer.bundleURL?.standardizedFileURL.path ?? ""
 
             if peerRank > selfRank || (peerRank == selfRank && peerPath == selfPath) {
+                if args.contains("--open-debug") {
+                    DistributedNotificationCenter.default().postNotificationName(
+                        VoxFlowCoordinator.openDebugInspectorNotificationName,
+                        object: nil,
+                        userInfo: nil,
+                        deliverImmediately: true
+                    )
+                }
                 if args.contains("--open-welcome") {
                     DistributedNotificationCenter.default().postNotificationName(
                         VoxFlowCoordinator.openWelcomeNotificationName,
@@ -225,6 +252,10 @@ struct VoxMenuBarDropdownView: View {
 
         Button("Voice Test Pad & Permissions…") {
             openWelcomeAction()
+        }
+
+        Button("Debug Inspector…") {
+            _ = coordinator.openDebugInspectorWindow()
         }
 
         Divider()
@@ -558,6 +589,11 @@ public struct ZeroConfigWelcomeCardView: View {
                     .foregroundStyle(p.inkSecondary.swiftUIColor)
                     .lineLimit(1)
                 Spacer()
+                Button("Debug Inspector…") {
+                    _ = coordinator.openDebugInspectorWindow()
+                }
+                .controlSize(.small)
+                .buttonStyle(.bordered)
                 Button("Done") {
                     coordinator.completeWelcomeOnboarding()
                     coordinator.closeWelcomeWindow()

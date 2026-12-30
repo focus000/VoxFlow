@@ -251,12 +251,180 @@ public final class CoreMLANERunner: @unchecked Sendable {
         "qwen3-0.6b-ane/qwen_lm_head_lut6.mlmodelc/weights/weight.bin"
     ]
 
+    public static let requiredNcnnRelativeFiles: [String] = [
+        "silero-vad/silero.ncnn.param",
+        "silero-vad/silero.ncnn.bin",
+        "sense-voice-int8/model.ncnn.param",
+        "sense-voice-int8/model.ncnn.bin",
+        "sense-voice-int8/tokens.txt",
+        "streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.param",
+        "streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.bin",
+        "streaming-zipformer-small/decoder_jit_trace-pnnx.ncnn.param",
+        "streaming-zipformer-small/decoder_jit_trace-pnnx.ncnn.bin",
+        "streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.param",
+        "streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.bin",
+        "streaming-zipformer-small/tokens.txt",
+        "qwen3-0.6b-int8/model.json",
+        "qwen3-0.6b-int8/vocab.txt",
+        "qwen3-0.6b-int8/merges.txt",
+        "qwen3-0.6b-int8/qwen3_embed_token.ncnn.param",
+        "qwen3-0.6b-int8/qwen3_embed_token.ncnn.bin",
+        "qwen3-0.6b-int8/qwen3_proj_out.ncnn.param",
+        "qwen3-0.6b-int8/qwen3_decoder.ncnn.param",
+        "qwen3-0.6b-int8/qwen3_decoder.ncnn.bin"
+    ]
+
+    private struct DebugRuntimeState: Sendable {
+        var asrModelOverrideRaw: UInt32 = 0
+        var qwenPolishModeRaw: UInt32 = 0
+        var qwenBackendOverrideRaw: UInt32 = 0
+        var explicitNcnnModelsDirectory: URL?
+        var latestVADProbability: Float = 0.0
+        var asrBackendUsed: String = "Idle"
+        var asrLatencyMs: Double = 0.0
+        var polishEngineUsed: String = "Idle"
+        var polishLatencyMs: Double = 0.0
+        var qwenOutputText: String? = nil
+        var suppressCaptureForSecureField: Bool = false
+        var inFlightPipelinePCM: [Float] = []
+        var lastSealedPipelinePCM: [Float] = []
+        var lastSealedRawTranscript: String = ""
+    }
+
     public let hardwareProfile: ANEHardwareProfile
     public let modelDirectory: URL
-    public let ncnnModelsDirectory: URL?
+
+    /// Resolved `ncnn` comparison model bundle directory (`~/Library/Application Support/VoxFlow/models`, `/Library/Application Support/VoxFlow/models`, or repo `models/`).
+    public var ncnnModelsDirectory: URL? {
+        get {
+            let explicit = debugStateBox.withLock { $0.explicitNcnnModelsDirectory }
+            return Self.resolveNcnnModelsDirectory(
+                explicitDirectory: explicit,
+                environment: environmentOverrides
+            )
+        }
+        set {
+            debugStateBox.withLock { $0.explicitNcnnModelsDirectory = newValue }
+        }
+    }
+
+    /// Runtime ASR model override discriminant (`0` = Auto, `1` = CoreML ANE SenseVoiceSmall-INT8, `2` = ncnn SenseVoiceSmall-INT8, `3` = ncnn Streaming Zipformer Bilingual, `4` = Apple On-Device Speech).
+    public var asrModelOverrideRaw: UInt32 {
+        get { debugStateBox.withLock { $0.asrModelOverrideRaw } }
+        set {
+            let clamped = newValue <= 4 ? newValue : 0
+            debugStateBox.withLock { $0.asrModelOverrideRaw = clamped }
+            refreshRuntimeStatusForOverride(clamped)
+        }
+    }
+
+    /// Runtime Qwen3-0.6B neural polish mode discriminant (`0` = Auto, `1` = Force On, `2` = Off Deterministic, `3` = Bypass Raw).
+    public var qwenPolishModeRaw: UInt32 {
+        get { debugStateBox.withLock { $0.qwenPolishModeRaw } }
+        set {
+            let clamped = newValue <= 3 ? newValue : 0
+            debugStateBox.withLock { $0.qwenPolishModeRaw = clamped }
+        }
+    }
+
+    /// Runtime Qwen3-0.6B backend override discriminant (`0` = Auto, `1` = CoreML ANE LUT6, `2` = ncnn CPU INT8).
+    public var qwenBackendOverrideRaw: UInt32 {
+        get { debugStateBox.withLock { $0.qwenBackendOverrideRaw } }
+        set {
+            let clamped = newValue <= 2 ? newValue : 0
+            debugStateBox.withLock { $0.qwenBackendOverrideRaw = clamped }
+        }
+    }
+
+    /// Latest per-frame speech probability in `[0.0, 1.0]` evaluated by Stage-0 VAD.
+    public var latestVADProbability: Float {
+        debugStateBox.withLock { $0.latestVADProbability }
+    }
+
+    /// Stage-by-stage backend names, latencies in milliseconds, and optional Qwen3-0.6B rewrite output for the most recent utterance.
+    public var lastTranscriptionDiagnostics: (
+        asrBackendUsed: String,
+        asrLatencyMs: Double,
+        polishEngineUsed: String,
+        polishLatencyMs: Double,
+        qwenOutputText: String?
+    ) {
+        debugStateBox.withLock { state in
+            (
+                asrBackendUsed: state.asrBackendUsed,
+                asrLatencyMs: state.asrLatencyMs,
+                polishEngineUsed: state.polishEngineUsed,
+                polishLatencyMs: state.polishLatencyMs,
+                qwenOutputText: state.qwenOutputText
+            )
+        }
+    }
+
+    /// Suppresses and purges all in-flight and sealed debug PCM/transcript buffers while a password or secure text field is focused.
+    public func setDebugSecureFieldSuppression(_ suppressed: Bool) {
+        debugStateBox.withLock { state in
+            state.suppressCaptureForSecureField = suppressed
+            if suppressed {
+                state.inFlightPipelinePCM.removeAll(keepingCapacity: false)
+                state.lastSealedPipelinePCM.removeAll(keepingCapacity: false)
+                state.lastSealedRawTranscript = ""
+                state.qwenOutputText = nil
+            }
+        }
+    }
+
+    /// Clears any sealed debug utterance buffers after cancellation or secure-field rejection.
+    public func clearSealedDebugUtterance() {
+        debugStateBox.withLock { state in
+            state.inFlightPipelinePCM.removeAll(keepingCapacity: false)
+            state.lastSealedPipelinePCM.removeAll(keepingCapacity: false)
+            state.lastSealedRawTranscript = ""
+            state.qwenOutputText = nil
+        }
+    }
+
+    /// Drains the most recently sealed non-secure utterance's `16 kHz` pipeline PCM, raw ASR transcript, and stage diagnostics.
+    public func takeSealedDebugUtterance() -> (
+        samples16k: [Float],
+        rawTranscript: String,
+        asrBackendUsed: String,
+        asrLatencyMs: Double,
+        polishEngineUsed: String,
+        polishLatencyMs: Double,
+        qwenOutputText: String?
+    )? {
+        debugStateBox.withLock { state in
+            guard !state.suppressCaptureForSecureField else {
+                state.inFlightPipelinePCM.removeAll(keepingCapacity: false)
+                state.lastSealedPipelinePCM.removeAll(keepingCapacity: false)
+                state.lastSealedRawTranscript = ""
+                return nil
+            }
+            let samples = state.lastSealedPipelinePCM
+            let rawText = state.lastSealedRawTranscript
+            state.lastSealedPipelinePCM.removeAll(keepingCapacity: false)
+            state.lastSealedRawTranscript = ""
+            guard !samples.isEmpty || !rawText.isEmpty else {
+                return nil
+            }
+            return (
+                samples16k: samples,
+                rawTranscript: rawText,
+                asrBackendUsed: state.asrBackendUsed,
+                asrLatencyMs: state.asrLatencyMs,
+                polishEngineUsed: state.polishEngineUsed,
+                polishLatencyMs: state.polishLatencyMs,
+                qwenOutputText: state.qwenOutputText
+            )
+        }
+    }
 
     private let explicitModelDirectory: URL?
     private let environmentOverrides: [String: String]
+    private let debugStateBox: OSAllocatedUnfairLock<DebugRuntimeState>
+    private let debugEvalNcnnLock = NSLock()
+    private var debugEvalMultilingualHandle: OpaquePointer?
+    private var debugEvalMultilingualDirPath: String?
     private let runtimeStatusBox: OSAllocatedUnfairLock<ANERuntimeStatus>
     private let statusObserverBox = OSAllocatedUnfairLock<(@Sendable (ANERuntimeStatus) -> Void)?>(initialState: nil)
     private let unavailableOnHostBox = OSAllocatedUnfairLock(initialState: false)
@@ -503,6 +671,106 @@ public final class CoreMLANERunner: @unchecked Sendable {
         return (aneOpCount, totalOpCount)
     }
 
+    /// Verifies that all required `ncnn` VAD, SenseVoiceSmall-INT8, Streaming Zipformer, and Qwen3-0.6B-INT8 files exist and are non-empty.
+    public static func hasCompleteNcnnBundle(at directory: URL) -> Bool {
+        let fm = FileManager.default
+        for rel in requiredNcnnRelativeFiles {
+            let fileURL = directory.appendingPathComponent(rel, isDirectory: false)
+            guard let attrs = try? fm.attributesOfItem(atPath: fileURL.path),
+                  let size = attrs[.size] as? NSNumber,
+                  size.int64Value > 0
+            else {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Verifies that `ncnn` Silero VAD, SenseVoiceSmall-INT8, and Streaming Zipformer ASR files exist and are non-empty.
+    public static func hasCompleteNcnnASRBundle(at directory: URL) -> Bool {
+        let fm = FileManager.default
+        for rel in requiredNcnnRelativeFiles where !rel.hasPrefix("qwen3-0.6b-int8/") {
+            let fileURL = directory.appendingPathComponent(rel, isDirectory: false)
+            guard let attrs = try? fm.attributesOfItem(atPath: fileURL.path),
+                  let size = attrs[.size] as? NSNumber,
+                  size.int64Value > 0
+            else {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Auto-resolves the local `ncnn` model bundle across `VOXFLOW_MODELS_DIR`, `~/Library/Application Support/VoxFlow/models`, `/Library/Application Support/VoxFlow/models`, app bundle resources, and repository `models/`.
+    public static func resolveNcnnModelsDirectory(
+        explicitDirectory: URL? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        userApplicationSupportDirectory: URL? = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
+        systemApplicationSupportDirectory: URL = URL(fileURLWithPath: "/Library/Application Support", isDirectory: true),
+        bundleResourceURL: URL? = Bundle.main.resourceURL
+    ) -> URL? {
+        if let explicitDirectory {
+            return explicitDirectory
+        }
+        if let rawEnv = environment["VOXFLOW_MODELS_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawEnv.isEmpty
+        {
+            return URL(fileURLWithPath: rawEnv, isDirectory: true)
+        }
+
+        var candidates: [URL] = []
+        if let userSupport = userApplicationSupportDirectory {
+            candidates.append(
+                userSupport
+                    .appendingPathComponent("VoxFlow", isDirectory: true)
+                    .appendingPathComponent("models", isDirectory: true)
+            )
+        }
+        candidates.append(
+            systemApplicationSupportDirectory
+                .appendingPathComponent("VoxFlow", isDirectory: true)
+                .appendingPathComponent("models", isDirectory: true)
+        )
+        if let bundled = bundleResourceURL?.appendingPathComponent("models", isDirectory: true) {
+            candidates.append(bundled)
+        }
+        candidates.append(
+            URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+                .appendingPathComponent("models", isDirectory: true)
+        )
+
+        var walkDir = URL(fileURLWithPath: #filePath, isDirectory: false).deletingLastPathComponent()
+        for _ in 0..<8 {
+            candidates.append(walkDir.appendingPathComponent("models", isDirectory: true))
+            let dotGit = walkDir.appendingPathComponent(".git", isDirectory: false)
+            if let gitPointer = try? String(contentsOf: dotGit, encoding: .utf8),
+               let prefixRange = gitPointer.range(of: "gitdir:")
+            {
+                let rawGitDir = gitPointer[prefixRange.upperBound...]
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolvedGitURL = URL(fileURLWithPath: rawGitDir, relativeTo: walkDir).standardizedFileURL
+                let mainRepoRoot = resolvedGitURL
+                    .deletingLastPathComponent()
+                    .deletingLastPathComponent()
+                    .deletingLastPathComponent()
+                candidates.append(mainRepoRoot.appendingPathComponent("models", isDirectory: true))
+            }
+            let parent = walkDir.deletingLastPathComponent()
+            if parent.path == walkDir.path {
+                break
+            }
+            walkDir = parent
+        }
+
+        for candidate in candidates where hasCompleteNcnnBundle(at: candidate) {
+            return candidate
+        }
+        for candidate in candidates where hasCompleteNcnnASRBundle(at: candidate) {
+            return candidate
+        }
+        return nil
+    }
+
     public init(
         hardwareProfile: ANEHardwareProfile = .probeCurrentHost(),
         modelDirectory: URL? = nil,
@@ -512,7 +780,9 @@ public final class CoreMLANERunner: @unchecked Sendable {
     ) {
         self.hardwareProfile = hardwareProfile
         self.explicitModelDirectory = modelDirectory
-        self.ncnnModelsDirectory = ncnnModelsDirectory
+        self.debugStateBox = OSAllocatedUnfairLock(
+            initialState: DebugRuntimeState(explicitNcnnModelsDirectory: ncnnModelsDirectory)
+        )
         self.speechOverride = speechOverride
         self.environmentOverrides = environment
 
@@ -553,6 +823,9 @@ public final class CoreMLANERunner: @unchecked Sendable {
         activeSpeechSession?.cancel()
         if let handle = multilingualASRHandle {
             vf_multilingual_asr_destroy(handle)
+        }
+        if let evalHandle = debugEvalMultilingualHandle {
+            vf_multilingual_asr_destroy(evalHandle)
         }
         memoryPressureSource?.cancel()
     }
@@ -651,8 +924,11 @@ public final class CoreMLANERunner: @unchecked Sendable {
 
     /// Stage 0 Silero VAD callback (`VfVadProbFn`): evaluates a 32 ms (`512`-sample @ 16 kHz) frame using stateful `silero-vad-unified-256ms-v6.2.1.mlmodelc`, instant spectral VAD while warming up, or `ncnn` fallback.
     public func evaluateVADProbability(pcm: UnsafeBufferPointer<Float>, sampleRateHz: UInt32) -> Float {
-        guard let base = pcm.baseAddress, !pcm.isEmpty else { return 0.0 }
-        return aneSerialQueue.sync {
+        guard let base = pcm.baseAddress, !pcm.isEmpty else {
+            debugStateBox.withLock { $0.latestVADProbability = 0.0 }
+            return 0.0
+        }
+        let evaluated: Float = aneSerialQueue.sync {
             var meanSquare: Float = 0.0
             vDSP_measqv(base, 1, &meanSquare, vDSP_Length(pcm.count))
             let frameRMS = sqrtf(max(0.0, meanSquare))
@@ -720,10 +996,17 @@ public final class CoreMLANERunner: @unchecked Sendable {
             }
             return computeSpectralEnergyVADLocked(pcm: pcm, sampleRateHz: sampleRateHz)
         }
+        let clamped = min(1.0, max(0.0, evaluated.isFinite ? evaluated : 0.0))
+        debugStateBox.withLock { $0.latestVADProbability = clamped }
+        return clamped
     }
 
     /// Resets streaming state, stateful 256ms Silero VAD LSTM state, active `SFSpeechAudioBufferRecognitionRequest`, and utterance PCM accumulator (`VfStreamResetFn`).
     public func resetStream() {
+        debugStateBox.withLock { state in
+            state.inFlightPipelinePCM.removeAll(keepingCapacity: true)
+            state.latestVADProbability = 0.0
+        }
         aneSerialQueue.sync {
             activeSpeechSession?.cancel()
             activeSpeechSession = nil
@@ -750,13 +1033,16 @@ public final class CoreMLANERunner: @unchecked Sendable {
     /// Path A Streaming ASR callback (`VfStreamPushPcmFn`): buffers zero-drop PCM while `aned` warms up, then runs sliding-window CoreML ANE (`<= 7.5 s` bucket 128), `ncnn` Bilingual Zipformer, or On-Device `SFSpeechRecognizer`.
     public func pushStreamingPCM(pcm: UnsafeBufferPointer<Float>, sampleRateHz: UInt32) -> String {
         guard !pcm.isEmpty else { return "" }
-        if speechOverride == nil && warmupPhaseBox.withLock({ $0 == .notStarted }) {
+        let asrOverride = debugStateBox.withLock { $0.asrModelOverrideRaw }
+        if speechOverride == nil && (asrOverride == 0 || asrOverride == 1) && warmupPhaseBox.withLock({ $0 == .notStarted }) {
             aneLoaderQueue.async { [weak self] in
                 self?.executeBackgroundLoadOnLoaderQueue()
             }
         }
         return aneSerialQueue.sync {
             let normalized = resampleTo16kHzIfNeeded(pcm: pcm, sampleRateHz: sampleRateHz)
+            appendDebugInFlightSamples(normalized)
+
             if let override = speechOverride {
                 let partial = override.onPushPCM(normalized)
                 if !partial.isEmpty {
@@ -765,9 +1051,40 @@ public final class CoreMLANERunner: @unchecked Sendable {
                 return latestPartialText
             }
 
+            if asrOverride == 2 || asrOverride == 3 {
+                if let handle = ensureMultilingualASRLocked(forceNcnn: true) {
+                    _ = vf_multilingual_asr_set_model_choice(handle, asrOverride)
+                    publishRuntimeStatusLocked(.ncnnSIMD)
+                    let partial = pushToMultilingualASRLocked(
+                        handle: handle,
+                        pcm: pcm,
+                        sampleRateHz: sampleRateHz
+                    )
+                    if !partial.isEmpty {
+                        latestPartialText = partial
+                    }
+                    return latestPartialText
+                }
+                accumulatedSegmentPCM.append(contentsOf: normalized)
+                return latestPartialText
+            }
+
+            if asrOverride == 4 {
+                accumulatedSegmentPCM.append(contentsOf: normalized)
+                if SFSpeechRecognizer.authorizationStatus() == .authorized {
+                    publishRuntimeStatusLocked(.speechFrameworkFallback)
+                }
+                return pushToOnDeviceSpeechFrameworkLocked(samples16k: normalized)
+            }
+
+            if asrOverride == 1 && senseVoicePipeline == nil && !coremlANEUnavailableOnHost && warmupPhaseBox.withLock({ $0 != .warmingUp }) {
+                tryLoadSenseVoicePipelineOnDemandLocked()
+            }
+
             if senseVoicePipeline == nil && warmupPhaseBox.withLock({ $0 == .warmingUp }) {
                 accumulatedSegmentPCM.append(contentsOf: normalized)
                 if let handle = multilingualASRHandle ?? ensureMultilingualASRLocked() {
+                    _ = vf_multilingual_asr_set_model_choice(handle, 0)
                     let partial = pushToMultilingualASRLocked(
                         handle: handle,
                         pcm: pcm,
@@ -781,6 +1098,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
             }
 
             if let pipeline = senseVoicePipeline {
+                publishRuntimeStatusLocked(.coremlANE)
                 let chunkHasSpeech = Self.samplesHaveSpeechEnergy(normalized)
                 if !segmentHasSpeechEnergy && !chunkHasSpeech {
                     accumulatedSegmentPCM.append(contentsOf: normalized)
@@ -824,7 +1142,8 @@ public final class CoreMLANERunner: @unchecked Sendable {
             }
 
             if !hasLegacyCustomCoreMLASRLocked() {
-                if let handle = ensureMultilingualASRLocked() {
+                if let handle = ensureMultilingualASRLocked(forceNcnn: asrOverride == 1) {
+                    _ = vf_multilingual_asr_set_model_choice(handle, 0)
                     publishRuntimeStatusLocked(.ncnnSIMD)
                     let partial = pushToMultilingualASRLocked(
                         handle: handle,
@@ -870,9 +1189,11 @@ public final class CoreMLANERunner: @unchecked Sendable {
         }
     }
 
-    /// Path B Final Utterance ASR callback (`VfFinalTranscribeFn`): runs CoreML ANE `SenseVoiceSmall_int8.mlmodelc`, `ncnn` `SenseVoiceSmall`, or On-Device `SFSpeechRecognizer`.
+    /// Path B Final Utterance ASR callback (`VfFinalTranscribeFn`): runs CoreML ANE `SenseVoiceSmall_int8.mlmodelc`, `ncnn` `SenseVoiceSmall` / `StreamingZipformer`, or On-Device `SFSpeechRecognizer`.
     public func transcribeFinalUtterance() -> String {
-        if speechOverride == nil {
+        let startNs = DispatchTime.now().uptimeNanoseconds
+        let asrOverride = debugStateBox.withLock { $0.asrModelOverrideRaw }
+        if speechOverride == nil && (asrOverride == 0 || asrOverride == 1) {
             let phase = warmupPhaseBox.withLock { $0 }
             if phase == .notStarted {
                 aneLoaderQueue.sync {
@@ -880,7 +1201,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
                 }
             }
         }
-        return aneSerialQueue.sync {
+        let outcome: (text: String, backend: String) = aneSerialQueue.sync {
             defer {
                 pendingStreamingPCM.removeAll(keepingCapacity: true)
                 samplesAtLastPartialPass = 0
@@ -893,12 +1214,49 @@ public final class CoreMLANERunner: @unchecked Sendable {
                 let recognized = override.onFinalizeUtterance().trimmingCharacters(in: .whitespacesAndNewlines)
                 let resolved = recognized.isEmpty ? latestPartialText : recognized
                 latestPartialText = resolved
-                return resolved
+                return (resolved, Self.asrBackendLabel(forOverrideRaw: asrOverride, isMockOverride: true))
+            }
+
+            if asrOverride == 2 || asrOverride == 3 {
+                if let handle = multilingualASRHandle ?? ensureMultilingualASRLocked(forceNcnn: true) {
+                    _ = vf_multilingual_asr_set_model_choice(handle, asrOverride)
+                    publishRuntimeStatusLocked(.ncnnSIMD)
+                    if !accumulatedSegmentPCM.isEmpty {
+                        let bufferedCopy = accumulatedSegmentPCM
+                        accumulatedSegmentPCM.removeAll(keepingCapacity: true)
+                        bufferedCopy.withUnsafeBufferPointer { buf in
+                            let partial = pushToMultilingualASRLocked(handle: handle, pcm: buf, sampleRateHz: 16_000)
+                            if !partial.isEmpty {
+                                latestPartialText = partial
+                            }
+                        }
+                    }
+                    let resolved = finalizeNcnnHandleForChoiceLocked(
+                        handle: handle,
+                        choiceRaw: asrOverride,
+                        fallbackPartial: latestPartialText
+                    )
+                    latestPartialText = resolved
+                    let label = (asrOverride == 3)
+                        ? "ncnn · Streaming Zipformer Bilingual"
+                        : "ncnn · SenseVoiceSmall-INT8"
+                    return (resolved, label)
+                }
+            }
+
+            if asrOverride == 4 {
+                if let resolved = finalizeViaAppleSpeechLocked() {
+                    return (resolved, "Apple On-Device Speech")
+                }
+            }
+
+            if asrOverride == 1 && senseVoicePipeline == nil && !coremlANEUnavailableOnHost && warmupPhaseBox.withLock({ $0 != .warmingUp }) {
+                tryLoadSenseVoicePipelineOnDemandLocked()
             }
 
             if let pipeline = senseVoicePipeline {
                 guard !accumulatedSegmentPCM.isEmpty else {
-                    return latestPartialText
+                    return (latestPartialText, "CoreML ANE · SenseVoiceSmall-INT8")
                 }
                 switch transcribeSenseVoiceCoreMLUtteranceLocked(
                     pipeline: pipeline,
@@ -908,13 +1266,15 @@ public final class CoreMLANERunner: @unchecked Sendable {
                     accumulatedSegmentPCM.removeAll(keepingCapacity: true)
                     let resolved = transcript.isEmpty ? latestPartialText : transcript
                     latestPartialText = resolved
+                    publishRuntimeStatusLocked(.coremlANE)
                     logger.debug("CoreML ANE SenseVoiceSmall utterance completed (transcript=\(resolved, privacy: .private))")
-                    return resolved
+                    return (resolved, "CoreML ANE · SenseVoiceSmall-INT8")
                 case .nanDetected:
                     markCoreMLANEUnavailableLocked(reason: "SenseVoiceSmall_int8 final logits produced NaN")
                     let capturedCopy = accumulatedSegmentPCM
                     accumulatedSegmentPCM.removeAll(keepingCapacity: true)
-                    if let handle = ensureMultilingualASRLocked() {
+                    if let handle = ensureMultilingualASRLocked(forceNcnn: true) {
+                        _ = vf_multilingual_asr_set_model_choice(handle, 0)
                         _ = vf_multilingual_asr_reset(handle)
                         capturedCopy.withUnsafeBufferPointer { buf in
                             _ = pushToMultilingualASRLocked(handle: handle, pcm: buf, sampleRateHz: 16_000)
@@ -923,18 +1283,19 @@ public final class CoreMLANERunner: @unchecked Sendable {
                             .trimmingCharacters(in: .whitespacesAndNewlines)
                         let resolved = rescued.isEmpty ? latestPartialText : rescued
                         latestPartialText = resolved
-                        return resolved
+                        return (resolved, "ncnn · SenseVoiceSmall-INT8 (ANE Fallback)")
                     }
-                    return latestPartialText
+                    return (latestPartialText, "CoreML ANE Fallback")
                 case .failed:
                     accumulatedSegmentPCM.removeAll(keepingCapacity: true)
-                    return latestPartialText
+                    return (latestPartialText, "CoreML ANE · SenseVoiceSmall-INT8")
                 }
             }
 
             if !hasLegacyCustomCoreMLASRLocked(),
-               let handle = multilingualASRHandle ?? ensureMultilingualASRLocked()
+               let handle = multilingualASRHandle ?? ensureMultilingualASRLocked(forceNcnn: asrOverride == 1)
             {
+                _ = vf_multilingual_asr_set_model_choice(handle, 0)
                 publishRuntimeStatusLocked(.ncnnSIMD)
                 if !accumulatedSegmentPCM.isEmpty {
                     let bufferedCopy = accumulatedSegmentPCM
@@ -948,66 +1309,18 @@ public final class CoreMLANERunner: @unchecked Sendable {
                 let resolved = recognized.isEmpty ? latestPartialText : recognized
                 latestPartialText = resolved
                 logger.debug("Local ncnn SenseVoiceSmall utterance completed (transcript=\(resolved, privacy: .private))")
-                return resolved
-            }
-            if let session = activeSpeechSession {
-                publishRuntimeStatusLocked(.speechFrameworkFallback)
-                activeSpeechSession = nil
-                accumulatedSegmentPCM.removeAll(keepingCapacity: true)
-                session.request.endAudio()
-                session.hypothesisBox.waitForCompletion(timeoutMillis: 700)
-                let recognized = session.hypothesisBox.currentText().trimmingCharacters(in: .whitespacesAndNewlines)
-                session.task.cancel()
-                let resolved = recognized.isEmpty ? latestPartialText : recognized
-                latestPartialText = resolved
-                logger.debug("On-Device Speech.framework utterance completed (transcript=\(resolved, privacy: .private))")
-                return resolved
+                let label = (asrOverride == 1)
+                    ? "ncnn · SenseVoiceSmall-INT8 (CoreML Unavailable)"
+                    : "ncnn · SenseVoiceSmall-INT8"
+                return (resolved, label)
             }
 
-            if !accumulatedSegmentPCM.isEmpty,
-               SFSpeechRecognizer.authorizationStatus() == .authorized,
-               let recognizer = resolveOnDeviceRecognizerLocked(),
-               let format = Self.pcm16kMonoFormat,
-               let pcmBuffer = AVAudioPCMBuffer(
-                   pcmFormat: format,
-                   frameCapacity: AVAudioFrameCount(accumulatedSegmentPCM.count)
-               ),
-               let channel0 = pcmBuffer.floatChannelData?[0]
-            {
-                publishRuntimeStatusLocked(.speechFrameworkFallback)
-                let count = accumulatedSegmentPCM.count
-                pcmBuffer.frameLength = AVAudioFrameCount(count)
-                accumulatedSegmentPCM.withUnsafeBufferPointer { src in
-                    if let base = src.baseAddress {
-                        channel0.update(from: base, count: count)
-                    }
-                }
-                accumulatedSegmentPCM.removeAll(keepingCapacity: true)
-                let request = SFSpeechAudioBufferRecognitionRequest()
-                request.shouldReportPartialResults = false
-                request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
-                request.taskHint = .dictation
-                let box = OnDeviceSpeechHypothesisBox()
-                let task = recognizer.recognitionTask(with: request) { result, error in
-                    if let result {
-                        box.update(transcript: result.bestTranscription.formattedString, isFinal: result.isFinal)
-                    }
-                    if error != nil {
-                        box.markFinished()
-                    }
-                }
-                request.append(pcmBuffer)
-                request.endAudio()
-                box.waitForCompletion(timeoutMillis: 900)
-                let recognized = box.currentText().trimmingCharacters(in: .whitespacesAndNewlines)
-                task.cancel()
-                let resolved = recognized.isEmpty ? latestPartialText : recognized
-                latestPartialText = resolved
-                return resolved
+            if let resolved = finalizeViaAppleSpeechLocked() {
+                return (resolved, "Apple On-Device Speech")
             }
 
             guard !accumulatedSegmentPCM.isEmpty else {
-                return latestPartialText
+                return (latestPartialText, "Idle")
             }
 
             let maxWindowSamples = FinalASRWindowBucket.seconds15.sampleCountAt16kHz
@@ -1034,35 +1347,126 @@ public final class CoreMLANERunner: @unchecked Sendable {
             let merged = Self.joinTranscriptChunks(results)
             let resolved = merged.isEmpty ? latestPartialText : merged
             logger.debug("Final custom CoreML utterance completed (transcript=\(resolved, privacy: .private))")
-            return resolved
+            return (resolved, "CoreML ANE Custom Bucket")
         }
+
+        let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000.0
+        sealDebugInFlightUtterance(
+            rawTranscript: outcome.text,
+            asrBackendUsed: outcome.backend,
+            asrLatencyMs: elapsedMs
+        )
+        return outcome.text
     }
 
-    /// Stage 2 Neural Polish ANE callback (`VfNeuralPolishFn`): runs optional CoreML BC1S Edit-Tagger or `MLState` + `PLD K=8` SLM, or defers to Rust `FastPolishEngine` when absent.
+    /// Stage 2 Neural Polish ANE callback (`VfNeuralPolishFn`): honors `qwenPolishModeRaw` and `qwenBackendOverrideRaw` across CoreML ANE `Qwen3-0.6B-LUT6`, `ncnn` `Qwen3-0.6B-INT8`, deterministic `FastPolishEngine`, and raw bypass.
     public func polishTranscript(
         rawText: String,
         profileTag: UInt32,
         selectedText: String,
         isSecureField: Bool
     ) -> String {
+        let startNs = DispatchTime.now().uptimeNanoseconds
+        if isSecureField {
+            setDebugSecureFieldSuppression(true)
+            recordPolishDiagnostics(
+                engine: "Password Shield Bypass",
+                latencyMs: 0.0,
+                qwenOutput: nil
+            )
+            return ""
+        }
+
         let trimmedRaw = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedRaw.isEmpty, !isSecureField else { return "" }
+        guard !trimmedRaw.isEmpty else {
+            recordPolishDiagnostics(engine: "Empty Transcript", latencyMs: 0.0, qwenOutput: nil)
+            return ""
+        }
+
+        let (qwenMode, qwenBackend) = debugStateBox.withLock {
+            ($0.qwenPolishModeRaw, $0.qwenBackendOverrideRaw)
+        }
+
+        if qwenMode == 2 {
+            let ms = Double(DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000.0
+            recordPolishDiagnostics(
+                engine: "Tier-1 Deterministic FastPolish (Qwen Off)",
+                latencyMs: ms,
+                qwenOutput: nil
+            )
+            return ""
+        }
+        if qwenMode == 3 {
+            let ms = Double(DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000.0
+            recordPolishDiagnostics(
+                engine: "Bypass Raw (0 Polish)",
+                latencyMs: ms,
+                qwenOutput: nil
+            )
+            return ""
+        }
 
         let profile = ANEPolishProfile(rawValue: profileTag) ?? .proseDocument
-        let shouldRunSLM = Array(trimmedRaw.utf8).withUnsafeBufferPointer { buf -> Bool in
-            guard let base = buf.baseAddress else { return false }
-            return base.withMemoryRebound(to: CChar.self, capacity: buf.count) { ptr in
-                vf_should_invoke_slm_polish(ptr, buf.count, profileTag, isSecureField)
+        let shouldRunSLM: Bool
+        if qwenMode == 1 {
+            shouldRunSLM = true
+        } else {
+            shouldRunSLM = Array(trimmedRaw.utf8).withUnsafeBufferPointer { buf -> Bool in
+                guard let base = buf.baseAddress else { return false }
+                return base.withMemoryRebound(to: CChar.self, capacity: buf.count) { ptr in
+                    vf_should_invoke_slm_polish(ptr, buf.count, profileTag, isSecureField)
+                }
             }
         }
+
+        if qwenBackend == 2 {
+            guard shouldRunSLM else {
+                let ms = Double(DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000.0
+                recordPolishDiagnostics(
+                    engine: "Tier-1 Deterministic FastPolish (Auto Router)",
+                    latencyMs: ms,
+                    qwenOutput: nil
+                )
+                return ""
+            }
+            let effectiveTag: UInt32 = (qwenMode == 1) ? 1 : 0
+            if let preview = Self.invokeNcnnPolishPreviewFFI(
+                modelsDirectory: ncnnModelsDirectory,
+                rawText: trimmedRaw,
+                profileTag: profileTag,
+                selectedText: selectedText,
+                qwenModeTag: effectiveTag
+            ),
+            !preview.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            {
+                let ms = Double(DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000.0
+                let usedSLM = (preview.tierRaw == 3)
+                recordPolishDiagnostics(
+                    engine: usedSLM ? "ncnn CPU · Qwen3-0.6B-INT8" : "ncnn · Tier-1 FastPolish",
+                    latencyMs: ms,
+                    qwenOutput: usedSLM ? preview.text : nil
+                )
+                return preview.text
+            }
+            let ms = Double(DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000.0
+            recordPolishDiagnostics(
+                engine: "Tier-1 Deterministic FastPolish (ncnn Fallback)",
+                latencyMs: ms,
+                qwenOutput: nil
+            )
+            return ""
+        }
+
         #if arch(arm64)
+        let allowCoreMLQwenInTests = (speechOverride == nil) || (explicitModelDirectory != nil)
         if #available(macOS 15.0, *),
            shouldRunSLM,
-           speechOverride == nil,
+           allowCoreMLQwenInTests,
            hardwareProfile.supportsTier3SpeculativeSLM,
            Self.hostHasNeuralEngineComputeDevice
         {
-            if let qwenEngine = resolveOrLoadQwenANEEngine(blockingForSelectionCommand: profile == .selectedTextCommand) {
+            let shouldBlockLoad = (profile == .selectedTextCommand) || (qwenMode == 1) || (qwenBackend == 1)
+            if let qwenEngine = resolveOrLoadQwenANEEngine(blockingForSelectionCommand: shouldBlockLoad) {
                 let maxTokens = (profile == .selectedTextCommand) ? 128 : 96
                 let budgetMs: UInt64 = (profile == .selectedTextCommand) ? 3_500 : 2_000
                 if let result = try? qwenEngine.rewrite(
@@ -1075,14 +1479,28 @@ public final class CoreMLANERunner: @unchecked Sendable {
                 ),
                 !result.text.isEmpty
                 {
+                    let ms = Double(DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000.0
+                    recordPolishDiagnostics(
+                        engine: "CoreML ANE · Qwen3-0.6B-LUT6",
+                        latencyMs: ms,
+                        qwenOutput: result.text
+                    )
                     return result.text
                 }
             }
         }
         #endif
-        guard shouldRunSLM else { return "" }
+        guard shouldRunSLM else {
+            let ms = Double(DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000.0
+            recordPolishDiagnostics(
+                engine: "Tier-1 Deterministic FastPolish (Auto Router)",
+                latencyMs: ms,
+                qwenOutput: nil
+            )
+            return ""
+        }
 
-        return aneSerialQueue.sync {
+        let fallbackOut: (text: String, engine: String) = aneSerialQueue.sync {
             let approxTokenCount = max(1, trimmedRaw.utf8.count / 3)
             let bucket = PolishTokenBucket.select(forTokenCount: min(approxTokenCount, PolishTokenBucket.tokens256.rawValue))
 
@@ -1103,7 +1521,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
                    !rewritten.isEmpty
                 {
                     logger.debug("ANE Tier-3 PLD K=8 rewrite succeeded (out=\(rewritten, privacy: .private))")
-                    return rewritten
+                    return (rewritten, "CoreML ANE · Speculative SLM")
                 }
             }
 
@@ -1114,11 +1532,226 @@ public final class CoreMLANERunner: @unchecked Sendable {
                let tagged = runCoreMLEditTaggerLocked(model: tagger, bucket: bucket, text: trimmedRaw),
                !tagged.isEmpty
             {
-                return tagged
+                return (tagged, "CoreML ANE · Tier-2 Edit Tagger")
             }
 
-            return ""
+            return ("", "Tier-1 Deterministic FastPolish")
         }
+        let ms = Double(DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000.0
+        recordPolishDiagnostics(
+            engine: fallbackOut.engine,
+            latencyMs: ms,
+            qwenOutput: fallbackOut.text.isEmpty ? nil : fallbackOut.text
+        )
+        return fallbackOut.text
+    }
+
+    /// Re-evaluates `16 kHz` mono PCM samples under an isolated ASR model and Qwen3-0.6B configuration without mutating active IME session state.
+    public func evaluateSamplesForDebug(
+        samples16k: [Float],
+        asrModelRaw: UInt32,
+        qwenModeRaw: UInt32,
+        qwenBackendRaw: UInt32,
+        profileTag: UInt32,
+        selectedText: String = ""
+    ) -> (
+        rawTranscript: String,
+        deterministicText: String,
+        finalText: String,
+        asrBackendUsed: String,
+        polishEngineUsed: String,
+        asrLatencyMs: Double,
+        polishLatencyMs: Double
+    ) {
+        let clampedASR = asrModelRaw <= 4 ? asrModelRaw : 0
+        let clampedQwenMode = qwenModeRaw <= 3 ? qwenModeRaw : 0
+        let clampedQwenBackend = qwenBackendRaw <= 2 ? qwenBackendRaw : 0
+
+        let asrStartNs = DispatchTime.now().uptimeNanoseconds
+        let asrResult = evaluateIsolatedASRForDebug(
+            samples16k: samples16k,
+            asrModelRaw: clampedASR
+        )
+        let asrLatencyMs = Double(DispatchTime.now().uptimeNanoseconds &- asrStartNs) / 1_000_000.0
+        let rawTranscript = asrResult.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard !rawTranscript.isEmpty else {
+            return (
+                rawTranscript: "",
+                deterministicText: "",
+                finalText: "",
+                asrBackendUsed: asrResult.backendUsed,
+                polishEngineUsed: "Empty Transcript",
+                asrLatencyMs: asrLatencyMs,
+                polishLatencyMs: 0.0
+            )
+        }
+
+        let polishStartNs = DispatchTime.now().uptimeNanoseconds
+        let deterministicText = Self.computeDeterministicFastPolish(
+            rawText: rawTranscript,
+            profileTag: profileTag,
+            selectedText: selectedText
+        )
+
+        if clampedQwenMode == 3 {
+            let polishMs = Double(DispatchTime.now().uptimeNanoseconds &- polishStartNs) / 1_000_000.0
+            return (
+                rawTranscript: rawTranscript,
+                deterministicText: deterministicText,
+                finalText: rawTranscript,
+                asrBackendUsed: asrResult.backendUsed,
+                polishEngineUsed: "Bypass Raw (0 Polish)",
+                asrLatencyMs: asrLatencyMs,
+                polishLatencyMs: polishMs
+            )
+        }
+
+        if clampedQwenMode == 2 {
+            let polishMs = Double(DispatchTime.now().uptimeNanoseconds &- polishStartNs) / 1_000_000.0
+            return (
+                rawTranscript: rawTranscript,
+                deterministicText: deterministicText,
+                finalText: deterministicText,
+                asrBackendUsed: asrResult.backendUsed,
+                polishEngineUsed: "Tier-1 Deterministic FastPolish (Qwen Off)",
+                asrLatencyMs: asrLatencyMs,
+                polishLatencyMs: polishMs
+            )
+        }
+
+        let shouldRunSLM: Bool
+        if clampedQwenMode == 1 {
+            shouldRunSLM = true
+        } else {
+            shouldRunSLM = Array(rawTranscript.utf8).withUnsafeBufferPointer { buf -> Bool in
+                guard let base = buf.baseAddress else { return false }
+                return base.withMemoryRebound(to: CChar.self, capacity: buf.count) { ptr in
+                    vf_should_invoke_slm_polish(ptr, buf.count, profileTag, false)
+                }
+            }
+        }
+
+        guard shouldRunSLM else {
+            let polishMs = Double(DispatchTime.now().uptimeNanoseconds &- polishStartNs) / 1_000_000.0
+            return (
+                rawTranscript: rawTranscript,
+                deterministicText: deterministicText,
+                finalText: deterministicText,
+                asrBackendUsed: asrResult.backendUsed,
+                polishEngineUsed: "Tier-1 Deterministic FastPolish (Auto Router)",
+                asrLatencyMs: asrLatencyMs,
+                polishLatencyMs: polishMs
+            )
+        }
+
+        if clampedQwenBackend == 2 {
+            let effectiveTag: UInt32 = (clampedQwenMode == 1) ? 1 : 0
+            if let preview = Self.invokeNcnnPolishPreviewFFI(
+                modelsDirectory: ncnnModelsDirectory,
+                rawText: rawTranscript,
+                profileTag: profileTag,
+                selectedText: selectedText,
+                qwenModeTag: effectiveTag
+            ),
+            !preview.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            {
+                let polishMs = Double(DispatchTime.now().uptimeNanoseconds &- polishStartNs) / 1_000_000.0
+                let engineLabel = (preview.tierRaw == 3)
+                    ? "ncnn CPU · Qwen3-0.6B-INT8"
+                    : "ncnn · Tier-1 FastPolish"
+                return (
+                    rawTranscript: rawTranscript,
+                    deterministicText: deterministicText,
+                    finalText: preview.text,
+                    asrBackendUsed: asrResult.backendUsed,
+                    polishEngineUsed: engineLabel,
+                    asrLatencyMs: asrLatencyMs,
+                    polishLatencyMs: polishMs
+                )
+            }
+            let polishMs = Double(DispatchTime.now().uptimeNanoseconds &- polishStartNs) / 1_000_000.0
+            return (
+                rawTranscript: rawTranscript,
+                deterministicText: deterministicText,
+                finalText: deterministicText,
+                asrBackendUsed: asrResult.backendUsed,
+                polishEngineUsed: "Tier-1 Deterministic FastPolish (ncnn Fallback)",
+                asrLatencyMs: asrLatencyMs,
+                polishLatencyMs: polishMs
+            )
+        }
+
+        #if arch(arm64)
+        let allowCoreMLQwen = (speechOverride == nil) || (explicitModelDirectory != nil)
+        if #available(macOS 15.0, *),
+           allowCoreMLQwen,
+           hardwareProfile.supportsTier3SpeculativeSLM,
+           Self.hostHasNeuralEngineComputeDevice,
+           let qwenEngine = resolveOrLoadQwenANEEngine(blockingForSelectionCommand: true)
+        {
+            let profile = ANEPolishProfile(rawValue: profileTag) ?? .proseDocument
+            let maxTokens = (profile == .selectedTextCommand) ? 128 : 96
+            let budgetMs: UInt64 = (profile == .selectedTextCommand) ? 3_500 : 2_500
+            if let rewritten = try? qwenEngine.rewrite(
+                rawText: rawTranscript,
+                profile: profile,
+                selectedText: selectedText,
+                maxNewTokens: maxTokens,
+                budgetMillis: budgetMs,
+                useFrozenProfileState: true
+            ),
+            !rewritten.text.isEmpty
+            {
+                let polishMs = Double(DispatchTime.now().uptimeNanoseconds &- polishStartNs) / 1_000_000.0
+                return (
+                    rawTranscript: rawTranscript,
+                    deterministicText: deterministicText,
+                    finalText: rewritten.text,
+                    asrBackendUsed: asrResult.backendUsed,
+                    polishEngineUsed: "CoreML ANE · Qwen3-0.6B-LUT6",
+                    asrLatencyMs: asrLatencyMs,
+                    polishLatencyMs: polishMs
+                )
+            }
+        }
+        #endif
+
+        if clampedQwenBackend == 0,
+           let preview = Self.invokeNcnnPolishPreviewFFI(
+               modelsDirectory: ncnnModelsDirectory,
+               rawText: rawTranscript,
+               profileTag: profileTag,
+               selectedText: selectedText,
+               qwenModeTag: (clampedQwenMode == 1) ? 1 : 0
+           ),
+           !preview.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            let polishMs = Double(DispatchTime.now().uptimeNanoseconds &- polishStartNs) / 1_000_000.0
+            let engineLabel = (preview.tierRaw == 3)
+                ? "ncnn CPU · Qwen3-0.6B-INT8"
+                : "ncnn · Tier-1 FastPolish"
+            return (
+                rawTranscript: rawTranscript,
+                deterministicText: deterministicText,
+                finalText: preview.text,
+                asrBackendUsed: asrResult.backendUsed,
+                polishEngineUsed: engineLabel,
+                asrLatencyMs: asrLatencyMs,
+                polishLatencyMs: polishMs
+            )
+        }
+
+        let polishMs = Double(DispatchTime.now().uptimeNanoseconds &- polishStartNs) / 1_000_000.0
+        return (
+            rawTranscript: rawTranscript,
+            deterministicText: deterministicText,
+            finalText: deterministicText,
+            asrBackendUsed: asrResult.backendUsed,
+            polishEngineUsed: "Tier-1 Deterministic FastPolish",
+            asrLatencyMs: asrLatencyMs,
+            polishLatencyMs: polishMs
+        )
     }
 
     @available(macOS 15.0, *)
@@ -1825,11 +2458,14 @@ public final class CoreMLANERunner: @unchecked Sendable {
                 markCoreMLANEUnavailableLocked(reason: "SenseVoiceSmall_int8 bucket-128 warmup produced NaN")
             } else if let pipeline = loadedPipeline {
                 senseVoicePipeline = pipeline
-                if let handle = multilingualASRHandle {
-                    vf_multilingual_asr_destroy(handle)
-                    multilingualASRHandle = nil
+                let activeOverride = debugStateBox.withLock { $0.asrModelOverrideRaw }
+                if activeOverride == 0 || activeOverride == 1 {
+                    if let handle = multilingualASRHandle {
+                        vf_multilingual_asr_destroy(handle)
+                        multilingualASRHandle = nil
+                    }
+                    publishRuntimeStatusLocked(.coremlANE)
                 }
-                publishRuntimeStatusLocked(.coremlANE)
                 logger.info("Loaded CoreML ANE SenseVoiceSmall INT8 and verified finite bucket-128 prediction")
             }
 
@@ -2173,9 +2809,15 @@ public final class CoreMLANERunner: @unchecked Sendable {
         }
     }
 
-    private func ensureMultilingualASRLocked() -> OpaquePointer? {
-        guard speechOverride == nil, senseVoicePipeline == nil, !hasLegacyCustomCoreMLASRLocked() else {
-            return nil
+    private func ensureMultilingualASRLocked(forceNcnn: Bool = false) -> OpaquePointer? {
+        if !forceNcnn {
+            guard speechOverride == nil, senseVoicePipeline == nil, !hasLegacyCustomCoreMLASRLocked() else {
+                return nil
+            }
+        } else {
+            guard speechOverride == nil else {
+                return nil
+            }
         }
         if let existing = multilingualASRHandle {
             return existing
@@ -2423,6 +3065,13 @@ public final class CoreMLANERunner: @unchecked Sendable {
             vf_multilingual_asr_destroy(handle)
             multilingualASRHandle = nil
         }
+        debugEvalNcnnLock.lock()
+        if let evalHandle = debugEvalMultilingualHandle {
+            vf_multilingual_asr_destroy(evalHandle)
+            debugEvalMultilingualHandle = nil
+            debugEvalMultilingualDirPath = nil
+        }
+        debugEvalNcnnLock.unlock()
         if #available(macOS 15.0, *), let store = stateStoreBox as? StatefulANESnapshotStore {
             store.streamingState = nil
             store.frozenPromptStates.removeAll()
@@ -2870,5 +3519,700 @@ public final class CoreMLANERunner: @unchecked Sendable {
             out[idx] = pcm[lo] * (1.0 - frac) + pcm[hi] * frac
         }
         return out
+    }
+
+    private func refreshRuntimeStatusForOverride(_ overrideRaw: UInt32) {
+        switch overrideRaw {
+        case 2, 3:
+            publishRuntimeStatusLocked(.ncnnSIMD)
+        case 4:
+            publishRuntimeStatusLocked(.speechFrameworkFallback)
+        default:
+            #if arch(arm64)
+            if speechOverride == nil,
+               !isCoreMLANEUnavailableOnHost,
+               Self.hostHasNeuralEngineComputeDevice
+            {
+                let phase = warmupPhaseBox.withLock { $0 }
+                if phase == .warmingUp {
+                    publishRuntimeStatusLocked(.warmingUpCoreMLANE)
+                } else if Self.hasCompleteSenseVoiceCoreMLBundle(at: modelDirectory) {
+                    publishRuntimeStatusLocked(.coremlANE)
+                } else if ncnnModelsDirectory != nil {
+                    publishRuntimeStatusLocked(.ncnnSIMD)
+                }
+            } else {
+                publishRuntimeStatusLocked(.ncnnSIMD)
+            }
+            #else
+            publishRuntimeStatusLocked(.ncnnSIMD)
+            #endif
+        }
+    }
+
+    private func appendDebugInFlightSamples(_ normalized: [Float]) {
+        guard !normalized.isEmpty else { return }
+        debugStateBox.withLock { state in
+            guard !state.suppressCaptureForSecureField else { return }
+            let maxSamples = Self.senseVoiceMaxWaveformSamples
+            if state.inFlightPipelinePCM.count + normalized.count > maxSamples {
+                let overflow = (state.inFlightPipelinePCM.count + normalized.count) - maxSamples
+                if overflow >= state.inFlightPipelinePCM.count {
+                    state.inFlightPipelinePCM.removeAll(keepingCapacity: true)
+                } else {
+                    state.inFlightPipelinePCM.removeFirst(overflow)
+                }
+            }
+            state.inFlightPipelinePCM.append(contentsOf: normalized)
+        }
+    }
+
+    private func sealDebugInFlightUtterance(
+        rawTranscript: String,
+        asrBackendUsed: String,
+        asrLatencyMs: Double
+    ) {
+        debugStateBox.withLock { state in
+            state.asrBackendUsed = asrBackendUsed
+            state.asrLatencyMs = asrLatencyMs
+            state.polishEngineUsed = "Pending"
+            state.polishLatencyMs = 0.0
+            state.qwenOutputText = nil
+            if state.suppressCaptureForSecureField {
+                state.inFlightPipelinePCM.removeAll(keepingCapacity: false)
+                state.lastSealedPipelinePCM.removeAll(keepingCapacity: false)
+                state.lastSealedRawTranscript = ""
+            } else {
+                state.lastSealedPipelinePCM = state.inFlightPipelinePCM
+                state.inFlightPipelinePCM.removeAll(keepingCapacity: true)
+                state.lastSealedRawTranscript = rawTranscript
+            }
+        }
+    }
+
+    private func recordPolishDiagnostics(
+        engine: String,
+        latencyMs: Double,
+        qwenOutput: String?
+    ) {
+        debugStateBox.withLock { state in
+            state.polishEngineUsed = engine
+            state.polishLatencyMs = latencyMs
+            state.qwenOutputText = state.suppressCaptureForSecureField ? nil : qwenOutput
+        }
+    }
+
+    private static func asrBackendLabel(forOverrideRaw raw: UInt32, isMockOverride: Bool) -> String {
+        let base: String
+        switch raw {
+        case 1:
+            base = "CoreML ANE · SenseVoiceSmall-INT8"
+        case 2:
+            base = "ncnn · SenseVoiceSmall-INT8"
+        case 3:
+            base = "ncnn · Streaming Zipformer Bilingual"
+        case 4:
+            base = "Apple On-Device Speech"
+        default:
+            base = "Auto · CoreML ANE SenseVoiceSmall-INT8"
+        }
+        return isMockOverride ? "\(base) (Test Override)" : base
+    }
+
+    private func tryLoadSenseVoicePipelineOnDemandLocked() {
+        #if arch(arm64)
+        guard senseVoicePipeline == nil,
+              !coremlANEUnavailableOnHost,
+              Self.hostHasNeuralEngineComputeDevice
+        else {
+            return
+        }
+        let dir = activeModelDirectoryLocked()
+        guard Self.hasCompleteSenseVoiceCoreMLBundle(at: dir) else {
+            return
+        }
+        switch Self.loadAndVerifySenseVoiceCoreMLPipeline(at: dir, logger: logger) {
+        case .ready(let pipeline):
+            senseVoicePipeline = pipeline
+            publishRuntimeStatusLocked(.coremlANE)
+        case .nanDetected:
+            markCoreMLANEUnavailableLocked(reason: "SenseVoiceSmall_int8 on-demand load produced NaN")
+        case .failed:
+            break
+        }
+        #endif
+    }
+
+    private func finalizeNcnnHandleForChoiceLocked(
+        handle: OpaquePointer,
+        choiceRaw: UInt32,
+        fallbackPartial: String
+    ) -> String {
+        if choiceRaw == 3 {
+            let activeChoice = vf_multilingual_asr_get_model_choice(handle)
+            if activeChoice == 3 {
+                let finalized = finalizeMultilingualASRLocked(handle: handle)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                return finalized.isEmpty ? fallbackPartial : finalized
+            }
+            let tailSilence = [Float](repeating: 0.0, count: 4_800)
+            let tailPartial = tailSilence.withUnsafeBufferPointer { buf in
+                pushToMultilingualASRLocked(handle: handle, pcm: buf, sampleRateHz: 16_000)
+            }.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !tailPartial.isEmpty {
+                _ = vf_multilingual_asr_reset(handle)
+                return tailPartial
+            }
+            if !fallbackPartial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                _ = vf_multilingual_asr_reset(handle)
+                return fallbackPartial.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            let fallbackFinal = finalizeMultilingualASRLocked(handle: handle)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return fallbackFinal
+        }
+
+        let recognized = finalizeMultilingualASRLocked(handle: handle)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return recognized.isEmpty ? fallbackPartial : recognized
+    }
+
+    private func finalizeViaAppleSpeechLocked() -> String? {
+        if let session = activeSpeechSession {
+            publishRuntimeStatusLocked(.speechFrameworkFallback)
+            activeSpeechSession = nil
+            accumulatedSegmentPCM.removeAll(keepingCapacity: true)
+            session.request.endAudio()
+            session.hypothesisBox.waitForCompletion(timeoutMillis: 700)
+            let recognized = session.hypothesisBox.currentText().trimmingCharacters(in: .whitespacesAndNewlines)
+            session.task.cancel()
+            let resolved = recognized.isEmpty ? latestPartialText : recognized
+            latestPartialText = resolved
+            logger.debug("On-Device Speech.framework utterance completed (transcript=\(resolved, privacy: .private))")
+            return resolved
+        }
+
+        if !accumulatedSegmentPCM.isEmpty,
+           SFSpeechRecognizer.authorizationStatus() == .authorized,
+           let recognizer = resolveOnDeviceRecognizerLocked(),
+           let format = Self.pcm16kMonoFormat,
+           let pcmBuffer = AVAudioPCMBuffer(
+               pcmFormat: format,
+               frameCapacity: AVAudioFrameCount(accumulatedSegmentPCM.count)
+           ),
+           let channel0 = pcmBuffer.floatChannelData?[0]
+        {
+            publishRuntimeStatusLocked(.speechFrameworkFallback)
+            let count = accumulatedSegmentPCM.count
+            pcmBuffer.frameLength = AVAudioFrameCount(count)
+            accumulatedSegmentPCM.withUnsafeBufferPointer { src in
+                if let base = src.baseAddress {
+                    channel0.update(from: base, count: count)
+                }
+            }
+            accumulatedSegmentPCM.removeAll(keepingCapacity: true)
+            let request = SFSpeechAudioBufferRecognitionRequest()
+            request.shouldReportPartialResults = false
+            request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
+            request.taskHint = .dictation
+            let box = OnDeviceSpeechHypothesisBox()
+            let task = recognizer.recognitionTask(with: request) { result, error in
+                if let result {
+                    box.update(transcript: result.bestTranscription.formattedString, isFinal: result.isFinal)
+                }
+                if error != nil {
+                    box.markFinished()
+                }
+            }
+            request.append(pcmBuffer)
+            request.endAudio()
+            box.waitForCompletion(timeoutMillis: 900)
+            let recognized = box.currentText().trimmingCharacters(in: .whitespacesAndNewlines)
+            task.cancel()
+            let resolved = recognized.isEmpty ? latestPartialText : recognized
+            latestPartialText = resolved
+            return resolved
+        }
+
+        return nil
+    }
+
+    private func evaluateIsolatedASRForDebug(
+        samples16k: [Float],
+        asrModelRaw: UInt32
+    ) -> (transcript: String, backendUsed: String) {
+        guard !samples16k.isEmpty else {
+            return ("", "Empty Audio")
+        }
+        if let override = speechOverride {
+            let partial = override.onPushPCM(samples16k).trimmingCharacters(in: .whitespacesAndNewlines)
+            let finalized = override.onFinalizeUtterance().trimmingCharacters(in: .whitespacesAndNewlines)
+            return (
+                finalized.isEmpty ? partial : finalized,
+                Self.asrBackendLabel(forOverrideRaw: asrModelRaw, isMockOverride: true)
+            )
+        }
+
+        if asrModelRaw == 0 || asrModelRaw == 1 {
+            let pipeline: SenseVoiceCoreMLPipeline? = aneSerialQueue.sync {
+                if senseVoicePipeline == nil && !coremlANEUnavailableOnHost {
+                    tryLoadSenseVoicePipelineOnDemandLocked()
+                }
+                return senseVoicePipeline
+            }
+            if let pipeline {
+                if let decoded = Self.transcribeSenseVoiceCoreMLIsolated(
+                    pipeline: pipeline,
+                    samples: samples16k,
+                    logger: logger
+                ) {
+                    return (decoded, "CoreML ANE · SenseVoiceSmall-INT8")
+                }
+            }
+            if asrModelRaw == 1 {
+                if let ncnnTx = evaluateIsolatedNcnnASR(samples16k: samples16k, choiceRaw: 2) {
+                    return (ncnnTx, "ncnn · SenseVoiceSmall-INT8 (CoreML Fallback)")
+                }
+                if let appleTx = evaluateIsolatedAppleSpeech(samples16k: samples16k) {
+                    return (appleTx, "Apple On-Device Speech (CoreML Fallback)")
+                }
+                return ("", "CoreML ANE Unavailable")
+            }
+        }
+
+        if asrModelRaw == 2 || asrModelRaw == 3 || asrModelRaw == 0 {
+            let targetChoice: UInt32 = (asrModelRaw == 3) ? 3 : 2
+            if let ncnnTx = evaluateIsolatedNcnnASR(samples16k: samples16k, choiceRaw: targetChoice) {
+                let label = (targetChoice == 3)
+                    ? "ncnn · Streaming Zipformer Bilingual"
+                    : "ncnn · SenseVoiceSmall-INT8"
+                return (ncnnTx, label)
+            }
+            if asrModelRaw == 2 || asrModelRaw == 3 {
+                return ("", "ncnn Models Not Installed")
+            }
+        }
+
+        if let appleTx = evaluateIsolatedAppleSpeech(samples16k: samples16k) {
+            return (appleTx, "Apple On-Device Speech")
+        }
+        return ("", "Apple On-Device Speech Unavailable")
+    }
+
+    private func evaluateIsolatedNcnnASR(
+        samples16k: [Float],
+        choiceRaw: UInt32
+    ) -> String? {
+        debugEvalNcnnLock.lock()
+        defer { debugEvalNcnnLock.unlock() }
+
+        let resolvedDirPath = ncnnModelsDirectory?.path
+        if debugEvalMultilingualHandle != nil && debugEvalMultilingualDirPath != resolvedDirPath {
+            if let old = debugEvalMultilingualHandle {
+                vf_multilingual_asr_destroy(old)
+            }
+            debugEvalMultilingualHandle = nil
+            debugEvalMultilingualDirPath = nil
+        }
+
+        if debugEvalMultilingualHandle == nil {
+            var created: OpaquePointer?
+            let rc: Int32
+            if let path = resolvedDirPath, !path.isEmpty {
+                rc = path.withCString { cPath in
+                    vf_multilingual_asr_create(cPath, &created)
+                }
+            } else {
+                rc = vf_multilingual_asr_create(nil, &created)
+            }
+            guard rc == Int32(VF_OK.rawValue), let valid = created else {
+                vf_clear_last_error()
+                return nil
+            }
+            debugEvalMultilingualHandle = valid
+            debugEvalMultilingualDirPath = resolvedDirPath
+        }
+
+        guard let handle = debugEvalMultilingualHandle else {
+            return nil
+        }
+        let hotwords = aneSerialQueue.sync { cachedHotwordsJSON }
+        if !hotwords.isEmpty {
+            applyHotwordsLocked(handle: handle, json: hotwords)
+        }
+        _ = vf_multilingual_asr_reset(handle)
+        _ = vf_multilingual_asr_set_model_choice(handle, choiceRaw)
+
+        var latestPartial = ""
+        let step = 4_800
+        var offset = 0
+        while offset < samples16k.count {
+            let end = min(offset + step, samples16k.count)
+            let slice = Array(samples16k[offset..<end])
+            let partial = slice.withUnsafeBufferPointer { buf in
+                pushToMultilingualASRLocked(handle: handle, pcm: buf, sampleRateHz: 16_000)
+            }
+            if !partial.isEmpty {
+                latestPartial = partial
+            }
+            offset = end
+        }
+
+        return finalizeNcnnHandleForChoiceLocked(
+            handle: handle,
+            choiceRaw: choiceRaw,
+            fallbackPartial: latestPartial
+        )
+    }
+
+    private func evaluateIsolatedAppleSpeech(samples16k: [Float]) -> String? {
+        guard !samples16k.isEmpty,
+              SFSpeechRecognizer.authorizationStatus() == .authorized
+        else {
+            return nil
+        }
+        let recognizer: SFSpeechRecognizer? = aneSerialQueue.sync {
+            resolveOnDeviceRecognizerLocked()
+        }
+        guard let recognizer,
+              let format = Self.pcm16kMonoFormat,
+              let pcmBuffer = AVAudioPCMBuffer(
+                  pcmFormat: format,
+                  frameCapacity: AVAudioFrameCount(samples16k.count)
+              ),
+              let channel0 = pcmBuffer.floatChannelData?[0]
+        else {
+            return nil
+        }
+        pcmBuffer.frameLength = AVAudioFrameCount(samples16k.count)
+        samples16k.withUnsafeBufferPointer { src in
+            if let base = src.baseAddress {
+                channel0.update(from: base, count: samples16k.count)
+            }
+        }
+
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = false
+        request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
+        request.taskHint = .dictation
+
+        let box = OnDeviceSpeechHypothesisBox()
+        let task = recognizer.recognitionTask(with: request) { result, error in
+            if let result {
+                box.update(transcript: result.bestTranscription.formattedString, isFinal: result.isFinal)
+            }
+            if error != nil {
+                box.markFinished()
+            }
+        }
+        request.append(pcmBuffer)
+        request.endAudio()
+        box.waitForCompletion(timeoutMillis: 1_200)
+        let recognized = box.currentText().trimmingCharacters(in: .whitespacesAndNewlines)
+        task.cancel()
+        return recognized
+    }
+
+    private static func transcribeSenseVoiceCoreMLIsolated(
+        pipeline: SenseVoiceCoreMLPipeline,
+        samples: [Float],
+        logger: Logger
+    ) -> String? {
+        guard !samples.isEmpty else { return "" }
+        var scratchRow = [Float](repeating: 0.0, count: max(25_056, pipeline.vocabulary.count))
+        var chunks: [String] = []
+        var offset = 0
+
+        while offset < samples.count {
+            let end = min(offset + senseVoiceMaxWaveformSamples, samples.count)
+            let window = samples[offset..<end]
+            offset = end
+            guard samplesHaveSpeechEnergy(window) else { continue }
+
+            guard let waveform = try? makeScaledPreprocessorWaveform(samples16k: window),
+                  let preprocInput = try? MLDictionaryFeatureProvider(
+                      dictionary: ["waveform": MLFeatureValue(multiArray: waveform)]
+                  ),
+                  let preprocOutput = try? pipeline.preprocessor.prediction(from: preprocInput),
+                  let features = preprocOutput.featureValue(for: "features")?.multiArrayValue,
+                  features.shape.count == 3
+            else {
+                logger.error("Isolated SenseVoicePreprocessor prediction failed")
+                return nil
+            }
+
+            let totalFrames = features.shape[1].intValue
+            guard totalFrames > 0 else { continue }
+            let buckets = pipeline.encoderBuckets
+            let maxBucket = buckets.last ?? senseVoiceMaxANEBucketFrames
+            var frameOffset = 0
+
+            while frameOffset < totalFrames {
+                let sliceFrames = min(maxBucket, totalFrames - frameOffset)
+                let bucket = buckets.first(where: { $0 >= sliceFrames }) ?? maxBucket
+                guard let speech = try? copyFeaturesToPaddedSpeechBucket(
+                    features: features,
+                    frameOffset: frameOffset,
+                    validFrames: sliceFrames,
+                    bucketFrames: bucket,
+                    featureDim: senseVoiceFeatureDim
+                ),
+                let speechLengths = try? makeInt32ScalarMultiArray(Int32(sliceFrames)),
+                let language = try? makeInt32ScalarMultiArray(senseVoiceLanguageAutoID),
+                let textnorm = try? makeInt32ScalarMultiArray(senseVoiceTextNormWithITNID),
+                let encoderInput = try? MLDictionaryFeatureProvider(dictionary: [
+                    "speech": MLFeatureValue(multiArray: speech),
+                    "speech_lengths": MLFeatureValue(multiArray: speechLengths),
+                    "language": MLFeatureValue(multiArray: language),
+                    "textnorm": MLFeatureValue(multiArray: textnorm)
+                ]),
+                let encoderOutput = try? pipeline.encoderInt8.prediction(from: encoderInput),
+                let logits = encoderOutput.featureValue(for: "ctc_logits")?.multiArrayValue
+                else {
+                    return nil
+                }
+
+                switch argmaxSenseVoiceLogits(
+                    logits: logits,
+                    validFrames: sliceFrames + senseVoiceQueryTokenFrames,
+                    vocabularyCount: pipeline.vocabulary.count,
+                    scratchRow: &scratchRow
+                ) {
+                case .ok(let tokenIDs):
+                    let piece = decodeSenseVoiceCTCTokenIDs(tokenIDs, vocabulary: pipeline.vocabulary)
+                    if !piece.isEmpty {
+                        chunks.append(piece)
+                    }
+                case .nanOrInfiniteDetected, .invalidShape:
+                    return nil
+                }
+                frameOffset += sliceFrames
+            }
+        }
+        return joinTranscriptChunks(chunks)
+    }
+
+    private static func invokeNcnnPolishPreviewFFI(
+        modelsDirectory: URL?,
+        rawText: String,
+        profileTag: UInt32,
+        selectedText: String,
+        qwenModeTag: UInt32
+    ) -> (text: String, tierRaw: UInt32, latencyMs: UInt64)? {
+        let rawUTF8 = Array(rawText.utf8)
+        let selUTF8 = Array(selectedText.utf8)
+        var capacity = max(1024, rawUTF8.count * 4 + 256)
+        var buffer = [CChar](repeating: 0, count: capacity)
+        var written: Int = 0
+        var tierRaw: UInt32 = 0
+        var latencyMs: UInt64 = 0
+
+        func runCall(buf: inout [CChar], cap: Int) -> Int32 {
+            buf.withUnsafeMutableBufferPointer { outSlice in
+                let outPtr = outSlice.baseAddress
+                func invokeWithDir(_ dirPtr: UnsafePointer<CChar>?) -> Int32 {
+                    rawUTF8.withUnsafeBufferPointer { rawSlice in
+                        selUTF8.withUnsafeBufferPointer { selSlice in
+                            let rawPtr = rawSlice.baseAddress?.withMemoryRebound(to: CChar.self, capacity: rawSlice.count) { $0 }
+                            let selPtr = selSlice.baseAddress?.withMemoryRebound(to: CChar.self, capacity: selSlice.count) { $0 }
+                            return vf_ncnn_polish_preview(
+                                dirPtr,
+                                rawPtr,
+                                rawSlice.count,
+                                profileTag,
+                                selPtr,
+                                selSlice.count,
+                                qwenModeTag,
+                                outPtr,
+                                cap,
+                                &written,
+                                &tierRaw,
+                                &latencyMs
+                            )
+                        }
+                    }
+                }
+                if let path = modelsDirectory?.path, !path.isEmpty {
+                    return path.withCString { invokeWithDir($0) }
+                }
+                return invokeWithDir(nil)
+            }
+        }
+
+        var rc = runCall(buf: &buffer, cap: capacity)
+        if rc == Int32(VF_ERR_BUFFER_TOO_SMALL.rawValue) && written > 0 {
+            capacity = written + 2
+            buffer = [CChar](repeating: 0, count: capacity)
+            written = 0
+            rc = runCall(buf: &buffer, cap: capacity)
+        }
+        guard rc == Int32(VF_OK.rawValue) else {
+            vf_clear_last_error()
+            return nil
+        }
+        let safeCount = min(written, buffer.count)
+        let bytes = buffer.prefix(safeCount).map { UInt8(bitPattern: $0) }
+        return (
+            text: String(decoding: bytes, as: UTF8.self),
+            tierRaw: tierRaw,
+            latencyMs: latencyMs
+        )
+    }
+
+    private final class EphemeralFastPolishContext {
+        let rawUTF8: [UInt8]
+        let bypassNeural: Bool
+        var committedText: String = ""
+
+        init(rawText: String, bypassNeural: Bool) {
+            self.rawUTF8 = Array(rawText.utf8)
+            self.bypassNeural = bypassNeural
+        }
+    }
+
+    private static func computeDeterministicFastPolish(
+        rawText: String,
+        profileTag: UInt32,
+        selectedText: String
+    ) -> String {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+
+        if let preview = invokeNcnnPolishPreviewFFI(
+            modelsDirectory: nil,
+            rawText: trimmed,
+            profileTag: profileTag,
+            selectedText: selectedText,
+            qwenModeTag: 2
+        ),
+        !preview.text.isEmpty
+        {
+            return preview.text
+        }
+
+        let box = EphemeralFastPolishContext(
+            rawText: trimmed,
+            bypassNeural: profileTag != ANEPolishProfile.selectedTextCommand.rawValue
+        )
+        let retained = Unmanaged.passRetained(box)
+        defer { retained.release() }
+
+        var vtable = VfNeuralBackendVTable(
+            user_data: retained.toOpaque(),
+            vad_frame_samples: 512,
+            vad_sample_rate_hz: 16_000,
+            vad_prob: { _, _, _, _, outProb in
+                outProb?.pointee = 0.9
+                return Int32(VF_OK.rawValue)
+            },
+            stream_push_pcm: { _, _, _, _, outBuf, outCap, outWritten in
+                outWritten?.pointee = 0
+                if let outBuf, outCap > 0 { outBuf[0] = 0 }
+                return Int32(VF_OK.rawValue)
+            },
+            stream_reset: { _ in Int32(VF_OK.rawValue) },
+            final_transcribe: { userData, outBuf, outCap, outWritten in
+                guard let userData else { return Int32(VF_ERR_INVALID_VALUE.rawValue) }
+                let ctx = Unmanaged<EphemeralFastPolishContext>.fromOpaque(userData).takeUnretainedValue()
+                outWritten?.pointee = ctx.rawUTF8.count
+                guard let outBuf, outCap > ctx.rawUTF8.count else {
+                    return Int32(VF_ERR_BUFFER_TOO_SMALL.rawValue)
+                }
+                for (i, b) in ctx.rawUTF8.enumerated() {
+                    outBuf[i] = CChar(bitPattern: b)
+                }
+                outBuf[ctx.rawUTF8.count] = 0
+                return Int32(VF_OK.rawValue)
+            },
+            neural_polish: { userData, _, _, _, _, _, _, outBuf, outCap, outWritten in
+                guard let userData else { return Int32(VF_ERR_INVALID_VALUE.rawValue) }
+                let ctx = Unmanaged<EphemeralFastPolishContext>.fromOpaque(userData).takeUnretainedValue()
+                guard ctx.bypassNeural else {
+                    outWritten?.pointee = 0
+                    if let outBuf, outCap > 0 { outBuf[0] = 0 }
+                    return Int32(VF_OK.rawValue)
+                }
+                outWritten?.pointee = ctx.rawUTF8.count
+                guard let outBuf, outCap > ctx.rawUTF8.count else {
+                    return Int32(VF_ERR_BUFFER_TOO_SMALL.rawValue)
+                }
+                for (i, b) in ctx.rawUTF8.enumerated() {
+                    outBuf[i] = CChar(bitPattern: b)
+                }
+                outBuf[ctx.rawUTF8.count] = 0
+                return Int32(VF_OK.rawValue)
+            },
+            destroy: nil
+        )
+
+        var callbacks = VfClientCallbacks(
+            user_data: retained.toOpaque(),
+            on_set_preedit: nil,
+            on_clear_preedit: nil,
+            on_commit_text: { userData, utf8Ptr, utf8Len, _ in
+                guard let userData else { return Int32(VF_ERR_INVALID_VALUE.rawValue) }
+                let ctx = Unmanaged<EphemeralFastPolishContext>.fromOpaque(userData).takeUnretainedValue()
+                if let utf8Ptr, utf8Len > 0 {
+                    let rawPtr = UnsafeRawPointer(utf8Ptr).assumingMemoryBound(to: UInt8.self)
+                    let buf = UnsafeBufferPointer(start: rawPtr, count: utf8Len)
+                    let cleanLen = (buf.last == 0) ? (utf8Len - 1) : utf8Len
+                    if cleanLen > 0 {
+                        ctx.committedText = String(decoding: buf.prefix(cleanLen), as: UTF8.self)
+                    }
+                }
+                return Int32(VF_OK.rawValue)
+            },
+            on_replace_last_commit: nil,
+            on_hud_update: nil,
+            on_clipboard_fallback: nil,
+            destroy: nil
+        )
+
+        var handle: OpaquePointer?
+        let createRC = withUnsafePointer(to: &vtable) { vtPtr in
+            withUnsafePointer(to: &callbacks) { cbPtr in
+                vf_session_create(vtPtr, cbPtr, &handle)
+            }
+        }
+        guard createRC == Int32(VF_OK.rawValue), let session = handle else {
+            vf_clear_last_error()
+            return trimmed
+        }
+        defer { vf_session_destroy(session) }
+
+        let localeStr = Locale.current.identifier
+        let hasSelection = !selectedText.isEmpty
+        localeStr.withCString { localePtr in
+            selectedText.withCString { selPtr in
+                "".withCString { emptyPtr in
+                    var cCtx = VfContextSnapshot(
+                        profile_tag: profileTag,
+                        chinese_script_tag: 0,
+                        app_name: emptyPtr,
+                        app_id: emptyPtr,
+                        window_title: emptyPtr,
+                        locale: localePtr,
+                        language_hint: nil,
+                        cursor_before: emptyPtr,
+                        cursor_after: emptyPtr,
+                        selected_text: hasSelection ? selPtr : nil,
+                        screen_context: nil,
+                        is_secure_field: false,
+                        supports_inline_preedit: true
+                    )
+                    _ = withUnsafePointer(to: &cCtx) { ptr in
+                        vf_session_trigger_down(session, 1_000, ptr)
+                    }
+                }
+            }
+        }
+        let dummyAudio = [Float](repeating: 0.12, count: 1_600)
+        dummyAudio.withUnsafeBufferPointer { buf in
+            _ = vf_session_push_audio(session, buf.baseAddress, buf.count, 16_000, 1_100)
+        }
+        _ = vf_session_trigger_up(session, 1_450)
+        vf_clear_last_error()
+
+        return box.committedText.isEmpty ? trimmed : box.committedText
     }
 }
