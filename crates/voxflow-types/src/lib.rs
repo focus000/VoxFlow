@@ -4,6 +4,7 @@
 //! and pure boundary traits for VoxFlow.
 
 pub mod bean;
+pub mod debug;
 pub mod error;
 pub mod hardware;
 pub mod primitives;
@@ -14,6 +15,10 @@ pub mod traits;
 pub use bean::{
     BeanBindingCredentials, BeanCaptureMode, BeanMac, BeanPairingRecord, BeanPhaseTag,
     BeanTelemetry,
+};
+pub use debug::{
+    AsrModelSelection, AudioCaptureSourceKind, BeanStreamDebugStats, PipelineOverrideConfig,
+    QwenBackendSelection, QwenPolishMode,
 };
 pub use error::{VoxError, VoxResult};
 pub use hardware::{

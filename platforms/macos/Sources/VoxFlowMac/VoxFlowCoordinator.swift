@@ -303,11 +303,11 @@ public final class VoxFlowCoordinator {
     public static let shared = VoxFlowCoordinator()
     public static let openWelcomeNotificationName = Notification.Name("com.voxflow.macos.openWelcome")
 
-    /// Semantic release version formatted as `vX.Y.Z` from `CFBundleShortVersionString` (falling back to `"v0.1.10"` in unbundled SPM tests).
+    /// Semantic release version formatted as `vX.Y.Z` from `CFBundleShortVersionString` (falling back to `"v0.1.11"` in unbundled SPM tests).
     public nonisolated static var appVersionDisplayString: String {
         let raw = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !raw.isEmpty else { return "v0.1.10" }
+        guard !raw.isEmpty else { return "v0.1.11" }
         return raw.hasPrefix("v") ? raw : "v\(raw)"
     }
 

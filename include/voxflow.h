@@ -600,6 +600,111 @@ int32_t vf_bean_get_status(
     VfBeanDriveOutcome *out_outcome
 );
 
+/** Runtime ASR model selection tags for Debug Inspector overrides (`0..=4`). */
+enum VfAsrModelTag {
+    VF_ASR_MODEL_AUTO = 0,
+    VF_ASR_MODEL_COREML_SENSE_VOICE_ANE = 1,
+    VF_ASR_MODEL_NCNN_SENSE_VOICE_INT8 = 2,
+    VF_ASR_MODEL_NCNN_ZIPFORMER_BILINGUAL = 3,
+    VF_ASR_MODEL_APPLE_ON_DEVICE_SPEECH = 4
+};
+
+/** Runtime Qwen3-0.6B neural polish mode tags (`0..=3`). */
+enum VfQwenModeTag {
+    VF_QWEN_MODE_AUTO = 0,
+    VF_QWEN_MODE_FORCE_ON = 1,
+    VF_QWEN_MODE_OFF_DETERMINISTIC = 2,
+    VF_QWEN_MODE_BYPASS_RAW = 3
+};
+
+/** Runtime Qwen3-0.6B backend engine selection tags (`0..=2`). */
+enum VfQwenBackendTag {
+    VF_QWEN_BACKEND_AUTO = 0,
+    VF_QWEN_BACKEND_COREML_ANE = 1,
+    VF_QWEN_BACKEND_NCNN_INT8 = 2
+};
+
+/** Post-ASR polish tier discriminant tags (`0..=3`). */
+enum VfPolishTierTag {
+    VF_POLISH_TIER_BYPASS = 0,
+    VF_POLISH_TIER_1_DETERMINISTIC = 1,
+    VF_POLISH_TIER_2_EDIT_TAGGER = 2,
+    VF_POLISH_TIER_3_SLM = 3
+};
+
+/** Live Anker Soundcore Work (`D3200`) Opus packet and unconditioned raw PCM debug telemetry. */
+typedef struct VfBeanDebugStats {
+    bool has_active_file;
+    bool has_last_sequence;
+    uint32_t active_file_id;
+    uint32_t last_sequence;
+    uint64_t opus_packets_decoded;
+    uint32_t opus_corrupt_packets;
+    float raw_rms_dbfs;
+    float conditioned_rms_dbfs;
+    size_t buffered_raw_samples;
+} VfBeanDebugStats;
+
+/** Reads live `D3200` Opus packet counters, active file ID, raw vs conditioned RMS dBFS, and buffered raw sample count. */
+int32_t vf_bean_get_debug_stats(
+    const VfBeanHandle *handle,
+    VfBeanDebugStats *out_stats
+);
+
+/** Enables or disables buffering of unconditioned `16 kHz` Opus-decoded raw `D3200` audio samples (`false` during secure fields). */
+int32_t vf_bean_set_raw_capture_enabled(
+    VfBeanHandle *handle,
+    bool enabled
+);
+
+/** Returns the number of unconditioned `16 kHz` mono `f32` Anker Bean PCM samples currently buffered. */
+size_t vf_bean_raw_utterance_len(const VfBeanHandle *handle);
+
+/** Copies and drains up to `cap_samples` unconditioned `16 kHz` mono `f32` Anker Bean raw samples into `out_pcm_f32`. */
+int32_t vf_bean_take_raw_utterance_pcm(
+    VfBeanHandle *handle,
+    float *out_pcm_f32,
+    size_t cap_samples,
+    size_t *out_written
+);
+
+/** Clears any buffered unconditioned Anker Bean raw PCM samples without copying. */
+int32_t vf_bean_clear_raw_utterance(VfBeanHandle *handle);
+
+/** Overrides the active `QwenPolishMode` (`VF_QWEN_MODE_*`) on `handle`. */
+int32_t vf_session_set_qwen_polish_mode(
+    VfSessionHandle *handle,
+    uint32_t qwen_mode_tag
+);
+
+/** Returns the active `VfQwenModeTag` configured on `handle` (`VF_QWEN_MODE_AUTO` if `handle` is `NULL`). */
+uint32_t vf_session_get_qwen_polish_mode(const VfSessionHandle *handle);
+
+/** Switches the active `ncnn` ASR recognizer inside `handle` (`VF_ASR_MODEL_AUTO`, `NCNN_SENSE_VOICE_INT8`, or `NCNN_ZIPFORMER_BILINGUAL`). */
+int32_t vf_multilingual_asr_set_model_choice(
+    VfMultilingualAsrHandle *handle,
+    uint32_t asr_model_tag
+);
+
+/** Returns the active `VfAsrModelTag` configured on `handle`. */
+uint32_t vf_multilingual_asr_get_model_choice(const VfMultilingualAsrHandle *handle);
+
+/** Evaluates `FastPolishEngine` + optional `ncnn Qwen3-0.6B-INT8` under `qwen_mode_tag` for Debug Inspector A/B comparison. */
+int32_t vf_ncnn_polish_preview(
+    const char *models_dir_utf8,
+    const char *raw_utf8,
+    size_t raw_len,
+    uint32_t profile_tag,
+    const char *selected_utf8,
+    size_t selected_len,
+    uint32_t qwen_mode_tag,
+    char *out_polished_utf8,
+    size_t out_cap,
+    size_t *out_written,
+    uint32_t *out_tier_tag,
+    uint64_t *out_latency_ms
+);
+
 #ifdef __cplusplus
 }
 #endif

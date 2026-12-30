@@ -25,6 +25,9 @@ use voxflow_polish::{
     resolve_self_corrections, strip_meta_commentary, FastPolishEngine, SafetyValidator,
 };
 
+mod debug_ffi;
+pub use debug_ffi::*;
+
 pub const VF_ABI_VERSION: u32 = 1;
 pub const VF_HUD_GHOST_BUF_CAP: usize = 512;
 pub const VF_HUD_LABEL_BUF_CAP: usize = 16;
