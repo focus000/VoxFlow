@@ -1130,4 +1130,189 @@ mod tests {
             vec![encode_delete_file(real_new_id)]
         );
     }
+
+    #[test]
+    fn raw_opus_pcm_preserves_unconditioned_samples_preroll_overflow_and_password_shield() {
+        let opus_vec = decode_hex(REAL_0488_OPUS_FRAME_HEX);
+        let mut opus_160 = [0_u8; 160];
+        opus_160.copy_from_slice(&opus_vec);
+
+        let mut pipeline = BeanAudioPipeline::try_new().unwrap();
+        let first_frame = pipeline.decode_and_condition(&opus_160).unwrap();
+        assert_eq!(first_frame.raw_pcm_16khz.len(), BEAN_PCM_FRAME_SAMPLES_16K);
+        assert_eq!(first_frame.pcm_16khz.len(), BEAN_PCM_FRAME_SAMPLES_16K);
+        assert_ne!(
+            first_frame.raw_pcm_16khz, first_frame.pcm_16khz,
+            "raw_pcm_16khz must be captured prior to Butterworth/AGC/Limiter conditioning"
+        );
+        assert!(first_frame.raw_rms_db.as_f32() > -90.0);
+        assert_eq!(pipeline.decoded_packets(), 1);
+        assert_eq!(pipeline.corrupt_packets(), 0);
+
+        for _ in 0..3 {
+            assert!(pipeline.decode_and_condition(&[0xFF, 0xFF, 0xFF]).is_err());
+        }
+        assert_eq!(pipeline.consecutive_corrupt_frames(), 0);
+        let _ = pipeline.decode_and_condition(&opus_160).unwrap();
+        assert_eq!(pipeline.decoded_packets(), 2);
+        assert_eq!(pipeline.corrupt_packets(), 3);
+
+        let dir = temp_store_dir();
+        let store = BeanPairingStore::in_dir(&dir);
+        let mut ctrl = BeanController::try_new(store).unwrap();
+        let dev_kp = device_test_keypair();
+
+        ctrl.on_connected("uuid-raw-debug", 247, Millis::new(1_000));
+        let _ = collect_written_frames(&mut ctrl);
+        ctrl.on_gatt_notify(
+            &decode_hex(REAL_0488_INFO_RECORDING_FALSE_HEX),
+            Millis::new(1_020),
+        );
+        let hs = collect_written_frames(&mut ctrl);
+        let (dev_pub, dev_shared, session_key) = compute_device_ecdh_reply(&dev_kp, &hs[0][9..74]);
+        ctrl.on_gatt_notify(
+            &build_rx_frame(
+                0x01,
+                0x2E,
+                0x01,
+                &[dev_pub.as_slice(), dev_shared.as_slice()].concat(),
+            ),
+            Millis::new(1_040),
+        );
+        let _ = collect_written_frames(&mut ctrl);
+        ctrl.on_gatt_notify(&decode_hex(REAL_0488_FILE_LIST_92B_HEX), Millis::new(1_060));
+        assert_eq!(ctrl.phase_tag(), BeanPhaseTag::ReadyIdle);
+
+        let mut orch = VoxOrchestrator::builder()
+            .speech_engine(Box::new(CountingSpeechEngine { samples_seen: 0 }))
+            .build();
+
+        ctrl.set_hot_mic_standby(true, Millis::new(2_000)).unwrap();
+        let _ = collect_written_frames(&mut ctrl);
+        let standby_file_id: u32 = 1_736_088_001;
+        ctrl.on_gatt_notify(
+            &build_rx_frame(0x01, 0x1A, 0x06, &standby_file_id.to_le_bytes()),
+            Millis::new(2_020),
+        );
+        let _ = collect_written_frames(&mut ctrl);
+        let file_key = [0x51_u8; 32];
+        let file_nonce = [0x62_u8; 16];
+        ctrl.on_gatt_notify(
+            &build_encrypted_file_head_rx(standby_file_id, &session_key, &file_key, &file_nonce),
+            Millis::new(2_040),
+        );
+        assert_eq!(ctrl.phase_tag(), BeanPhaseTag::StreamingLive);
+
+        for seq in 0..20_u32 {
+            ctrl.on_gatt_notify(
+                &build_encrypted_slice_rx(seq, 0x02, &file_key, &file_nonce, &opus_160),
+                Millis::new(2_060 + u64::from(seq) * 20),
+            );
+        }
+        let _ = ctrl.drive_orchestrator(&mut orch, false, Millis::new(2_500));
+        assert_eq!(
+            ctrl.raw_utterance_len(),
+            0,
+            "idle HotMicStandby must only populate 300ms pre-roll, not raw_utterance_pcm_16k"
+        );
+        let standby_stats = ctrl.debug_stats();
+        assert_eq!(standby_stats.active_file_id, Some(standby_file_id));
+        assert_eq!(standby_stats.last_sequence, Some(19));
+        assert_eq!(standby_stats.opus_packets_decoded, 20);
+        assert_eq!(standby_stats.opus_corrupt_packets, 0);
+        assert_eq!(standby_stats.buffered_raw_samples, 0);
+        assert!(standby_stats.raw_rms_db.as_f32() > -90.0);
+        assert!(standby_stats.conditioned_rms_db.as_f32() > -90.0);
+
+        orch.trigger_down(
+            Millis::new(2_600),
+            AppContextProfile::ProseDocument,
+            SurroundingContext::default(),
+        )
+        .unwrap();
+        for seq in 20..22_u32 {
+            ctrl.on_gatt_notify(
+                &build_encrypted_slice_rx(seq, 0x02, &file_key, &file_nonce, &opus_160),
+                Millis::new(2_600 + u64::from(seq - 20) * 20),
+            );
+        }
+        let _ = ctrl.drive_orchestrator(&mut orch, true, Millis::new(2_650));
+        assert_eq!(
+            ctrl.raw_utterance_len(),
+            4_800 + 640,
+            "active capture must promote 4,800-sample (300ms) raw pre-roll plus 2 live frames"
+        );
+        orch.trigger_up(Millis::new(2_900)).unwrap();
+        let _ = ctrl.drive_orchestrator(&mut orch, false, Millis::new(2_900));
+        assert_eq!(ctrl.raw_utterance_len(), 5_440);
+
+        let chunk = ctrl.take_raw_utterance_pcm(320);
+        assert_eq!(chunk.len(), 320);
+        assert_ne!(chunk, first_frame.pcm_16khz);
+        assert_eq!(ctrl.raw_utterance_len(), 5_120);
+
+        orch.trigger_down(
+            Millis::new(3_000),
+            AppContextProfile::ProseDocument,
+            SurroundingContext {
+                is_secure_field: true,
+                ..SurroundingContext::default()
+            },
+        )
+        .unwrap();
+        ctrl.on_gatt_notify(
+            &build_encrypted_slice_rx(22, 0x02, &file_key, &file_nonce, &opus_160),
+            Millis::new(3_020),
+        );
+        let _ = ctrl.drive_orchestrator(&mut orch, true, Millis::new(3_030));
+        assert_eq!(
+            ctrl.raw_utterance_len(),
+            0,
+            "Password Shield must immediately purge and suppress raw Bean PCM capture on secure fields"
+        );
+        orch.cancel(Millis::new(3_050)).unwrap();
+        let _ = ctrl.drive_orchestrator(&mut orch, false, Millis::new(3_050));
+
+        orch.trigger_down(
+            Millis::new(3_200),
+            AppContextProfile::ProseDocument,
+            SurroundingContext::default(),
+        )
+        .unwrap();
+        ctrl.on_gatt_notify(
+            &build_encrypted_slice_rx(23, 0x02, &file_key, &file_nonce, &opus_160),
+            Millis::new(3_220),
+        );
+        let _ = ctrl.drive_orchestrator(&mut orch, true, Millis::new(3_230));
+        assert_eq!(ctrl.raw_utterance_len(), 320);
+
+        ctrl.set_raw_capture_enabled(false);
+        assert_eq!(ctrl.raw_utterance_len(), 0);
+        ctrl.on_gatt_notify(
+            &build_encrypted_slice_rx(24, 0x02, &file_key, &file_nonce, &opus_160),
+            Millis::new(3_250),
+        );
+        let _ = ctrl.drive_orchestrator(&mut orch, true, Millis::new(3_260));
+        assert_eq!(ctrl.raw_utterance_len(), 0);
+
+        ctrl.set_raw_capture_enabled(true);
+        for seq in 25..6_035_u32 {
+            ctrl.on_gatt_notify(
+                &build_encrypted_slice_rx(seq, 0x02, &file_key, &file_nonce, &opus_160),
+                Millis::new(3_300 + u64::from(seq - 25)),
+            );
+            if seq % 200 == 0 {
+                let _ = ctrl.drive_orchestrator(&mut orch, true, Millis::new(3_300 + u64::from(seq - 25)));
+            }
+        }
+        let _ = ctrl.drive_orchestrator(&mut orch, true, Millis::new(10_000));
+        assert_eq!(
+            ctrl.raw_utterance_len(),
+            16_000 * 120,
+            "raw utterance buffer must cap at 1,920,000 samples (120s @ 16 kHz)"
+        );
+
+        ctrl.clear_raw_utterance_pcm();
+        assert_eq!(ctrl.raw_utterance_len(), 0);
+    }
 }

@@ -3,8 +3,8 @@ use std::collections::VecDeque;
 use voxflow_types::{
     AppContextProfile, CommitObservation, ContextProvider, Decibels, InjectionOutcome,
     LexiconEntry, Millis, PolishBackend, PolishRequest, PolishResult, PolishTierUsed,
-    RawTranscript, SampleRateHz, SideEffect, SpeechEngine, SurroundingContext, TextInjector,
-    VadEngine, VoxError, VoxEvent, VoxResult, VoxSessionState,
+    QwenPolishMode, RawTranscript, SampleRateHz, SideEffect, SpeechEngine, SurroundingContext,
+    TextInjector, VadEngine, VoxError, VoxEvent, VoxResult, VoxSessionState,
 };
 
 use crate::hud::HudViewModel;
@@ -123,6 +123,7 @@ pub struct VoxOrchestratorBuilder {
     context_provider: Option<Box<dyn ContextProvider>>,
     injector: Option<Box<dyn TextInjector>>,
     observer: Option<Box<dyn OrchestratorObserver>>,
+    qwen_polish_mode: QwenPolishMode,
     auto_drive_polish: bool,
 }
 
@@ -143,6 +144,7 @@ impl VoxOrchestratorBuilder {
             context_provider: None,
             injector: None,
             observer: None,
+            qwen_polish_mode: QwenPolishMode::Auto,
             auto_drive_polish: true,
         }
     }
@@ -187,6 +189,11 @@ impl VoxOrchestratorBuilder {
         self
     }
 
+    pub fn qwen_polish_mode(mut self, mode: QwenPolishMode) -> Self {
+        self.qwen_polish_mode = mode;
+        self
+    }
+
     pub fn auto_drive_polish(mut self, enabled: bool) -> Self {
         self.auto_drive_polish = enabled;
         self
@@ -203,6 +210,7 @@ impl VoxOrchestratorBuilder {
             context_provider: self.context_provider,
             injector: self.injector,
             observer: self.observer,
+            qwen_polish_mode: self.qwen_polish_mode,
             auto_drive_polish: self.auto_drive_polish,
             mic_active: false,
             vad_frame_buf: Vec::with_capacity(1_024),
@@ -225,6 +233,7 @@ pub struct VoxOrchestrator {
     context_provider: Option<Box<dyn ContextProvider>>,
     injector: Option<Box<dyn TextInjector>>,
     observer: Option<Box<dyn OrchestratorObserver>>,
+    qwen_polish_mode: QwenPolishMode,
     auto_drive_polish: bool,
     mic_active: bool,
     vad_frame_buf: Vec<f32>,
@@ -273,6 +282,16 @@ impl VoxOrchestrator {
 
     pub fn set_custom_meter_bars(&mut self, bars: Option<[f32; 9]>) {
         self.custom_bars = bars;
+    }
+
+    /// Updates the active [`QwenPolishMode`] override (`BypassRaw` short-circuits any attached [`PolishBackend`]).
+    pub fn set_qwen_polish_mode(&mut self, mode: QwenPolishMode) {
+        self.qwen_polish_mode = mode;
+    }
+
+    /// Returns the active [`QwenPolishMode`] configured on this orchestrator.
+    pub const fn qwen_polish_mode(&self) -> QwenPolishMode {
+        self.qwen_polish_mode
     }
 
     pub fn recent_history(&self) -> &VecDeque<String> {
@@ -496,7 +515,11 @@ impl VoxOrchestrator {
                 request,
             } => {
                 if self.auto_drive_polish {
-                    let result = self.polish.polish(&request)?;
+                    let result = if self.qwen_polish_mode == QwenPolishMode::BypassRaw {
+                        PassthroughPolishBackend.polish(&request)?
+                    } else {
+                        self.polish.polish(&request)?
+                    };
                     follow_up_events.push_back(VoxEvent::PolishCompleted { session_id, result });
                 }
             }

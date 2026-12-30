@@ -2,10 +2,10 @@ use std::collections::{BTreeSet, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use voxflow_audio::WAVEFORM_BAR_COUNT;
-use voxflow_core::VoxOrchestrator;
+use voxflow_core::{PreRollRingBuffer, VoxOrchestrator};
 use voxflow_types::{
     BeanBindingCredentials, BeanCaptureMode, BeanMac, BeanPairingRecord, BeanPhaseTag,
-    BeanTelemetry, Millis, SampleRateHz, VoxResult,
+    BeanStreamDebugStats, BeanTelemetry, Decibels, Millis, SampleRateHz, VoxResult,
 };
 use zeroize::Zeroizing;
 
@@ -42,7 +42,113 @@ const LISTEN_IN_RELINK_BACKOFF_MS: u64 = 150;
 const DISCONNECT_INITIAL_BACKOFF_MS: u64 = 500;
 const MIN_BLE_WRITE_CHUNK: usize = 20;
 const MAX_PENDING_AUDIO_FRAMES: usize = 250;
+const MAX_RAW_UTTERANCE_SAMPLES_16K: usize = 16_000 * 120;
+const RAW_PREROLL_SAMPLES_16K: usize = 4_800;
 const EARLIEST_PLAUSIBLE_EPOCH_MS: u64 = 1_577_836_800_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RawBufferState {
+    Standby,
+    Capturing,
+}
+
+struct BeanRawAudioInspector {
+    raw_capture_enabled: bool,
+    buffer_state: RawBufferState,
+    raw_preroll_16k: PreRollRingBuffer,
+    raw_utterance_pcm_16k: Vec<f32>,
+    last_active_file_id: Option<u32>,
+    last_sequence: Option<u32>,
+    last_raw_rms_db: Decibels,
+    last_conditioned_rms_db: Decibels,
+}
+
+impl BeanRawAudioInspector {
+    fn new() -> Self {
+        Self {
+            raw_capture_enabled: true,
+            buffer_state: RawBufferState::Standby,
+            raw_preroll_16k: PreRollRingBuffer::new(
+                SampleRateHz::PCM_16KHZ,
+                Millis::PRE_ROLL_WINDOW,
+            ),
+            raw_utterance_pcm_16k: Vec::new(),
+            last_active_file_id: None,
+            last_sequence: None,
+            last_raw_rms_db: Decibels::SILENCE_FLOOR,
+            last_conditioned_rms_db: Decibels::SILENCE_FLOOR,
+        }
+    }
+
+    fn set_enabled(&mut self, enabled: bool) {
+        self.raw_capture_enabled = enabled;
+        if !enabled {
+            self.purge_raw_buffers();
+        }
+    }
+
+    fn purge_raw_buffers(&mut self) {
+        self.raw_utterance_pcm_16k.clear();
+        self.raw_preroll_16k.clear();
+        self.buffer_state = RawBufferState::Standby;
+    }
+
+    fn reset_all(&mut self) {
+        self.purge_raw_buffers();
+        self.last_active_file_id = None;
+        self.last_sequence = None;
+        self.last_raw_rms_db = Decibels::SILENCE_FLOOR;
+        self.last_conditioned_rms_db = Decibels::SILENCE_FLOOR;
+    }
+
+    fn sync_capture_window(&mut self, active_dictation: bool) {
+        if active_dictation {
+            if self.buffer_state == RawBufferState::Standby {
+                let preroll = self.raw_preroll_16k.drain_recent(RAW_PREROLL_SAMPLES_16K);
+                if !preroll.is_empty() {
+                    self.append_utterance_samples(&preroll);
+                }
+                self.buffer_state = RawBufferState::Capturing;
+            }
+        } else {
+            self.buffer_state = RawBufferState::Standby;
+        }
+    }
+
+    fn ingest_frame_raw_samples(&mut self, active_dictation: bool, raw_pcm_16khz: &[f32]) {
+        if active_dictation {
+            self.append_utterance_samples(raw_pcm_16khz);
+        } else {
+            self.raw_preroll_16k.push_samples(raw_pcm_16khz);
+        }
+    }
+
+    fn append_utterance_samples(&mut self, samples: &[f32]) {
+        if samples.is_empty() {
+            return;
+        }
+        if samples.len() >= MAX_RAW_UTTERANCE_SAMPLES_16K {
+            self.raw_utterance_pcm_16k.clear();
+            self.raw_utterance_pcm_16k
+                .extend_from_slice(&samples[samples.len() - MAX_RAW_UTTERANCE_SAMPLES_16K..]);
+            return;
+        }
+        let total = self.raw_utterance_pcm_16k.len() + samples.len();
+        if total > MAX_RAW_UTTERANCE_SAMPLES_16K {
+            let overflow = total - MAX_RAW_UTTERANCE_SAMPLES_16K;
+            self.raw_utterance_pcm_16k.drain(..overflow);
+        }
+        self.raw_utterance_pcm_16k.extend_from_slice(samples);
+    }
+
+    fn take_samples(&mut self, max_samples: usize) -> Vec<f32> {
+        let take = max_samples.min(self.raw_utterance_pcm_16k.len());
+        if take == 0 {
+            return Vec::new();
+        }
+        self.raw_utterance_pcm_16k.drain(..take).collect()
+    }
+}
 
 /// Downward BLE GATT action emitted by [`BeanController`] for platform transports to execute.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -292,6 +398,7 @@ pub struct BeanController {
     transport_cmds: VecDeque<BeanTransportCmd>,
     pending_host_actions: VecDeque<BeanHostAction>,
     pending_audio_frames: VecDeque<DecodedBeanAudioFrame>,
+    raw_inspector: BeanRawAudioInspector,
     latest_bars: Option<[f32; WAVEFORM_BAR_COUNT]>,
     pending_stream_lost: bool,
 }
@@ -325,6 +432,7 @@ impl BeanController {
             transport_cmds,
             pending_host_actions: VecDeque::new(),
             pending_audio_frames: VecDeque::new(),
+            raw_inspector: BeanRawAudioInspector::new(),
             latest_bars: None,
             pending_stream_lost: false,
         })
@@ -409,8 +517,10 @@ impl BeanController {
         self.paired = None;
         self.staged_credentials = None;
         self.assembler.reset();
+        self.audio_pipeline.reset_counters();
         self.pending_audio_frames.clear();
         self.pending_host_actions.clear();
+        self.raw_inspector.reset_all();
         self.latest_bars = None;
         self.pending_stream_lost = false;
         self.phase = LinkPhase::Unpaired {
@@ -805,6 +915,50 @@ impl BeanController {
         }
     }
 
+    /// Returns live BLE Opus packet counters, active file/sequence metadata, raw vs conditioned RMS dBFS, and buffered raw sample count.
+    pub fn debug_stats(&self) -> BeanStreamDebugStats {
+        let live_file_id = match &self.phase {
+            LinkPhase::Active(conn) => match &conn.flow {
+                ActiveFlow::StreamingLive(live) => Some(live.file_id),
+                ActiveFlow::StartingStream(st) => match st.step {
+                    StartingStep::AwaitingFileHead { file_id, .. } if file_id != 0 => Some(file_id),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        BeanStreamDebugStats {
+            active_file_id: live_file_id.or(self.raw_inspector.last_active_file_id),
+            last_sequence: self.raw_inspector.last_sequence,
+            opus_packets_decoded: self.audio_pipeline.decoded_packets(),
+            opus_corrupt_packets: self.audio_pipeline.corrupt_packets(),
+            raw_rms_db: self.raw_inspector.last_raw_rms_db,
+            conditioned_rms_db: self.raw_inspector.last_conditioned_rms_db,
+            buffered_raw_samples: self.raw_inspector.raw_utterance_pcm_16k.len(),
+        }
+    }
+
+    /// Enables or disables buffering of unconditioned `16 kHz` Opus-decoded raw samples, purging buffered samples immediately when `false`.
+    pub fn set_raw_capture_enabled(&mut self, enabled: bool) {
+        self.raw_inspector.set_enabled(enabled);
+    }
+
+    /// Returns the number of unconditioned `16 kHz` mono `f32` PCM samples currently buffered.
+    pub fn raw_utterance_len(&self) -> usize {
+        self.raw_inspector.raw_utterance_pcm_16k.len()
+    }
+
+    /// Copies and drains up to `max_samples` unconditioned `16 kHz` mono `f32` PCM samples from the front of the utterance buffer.
+    pub fn take_raw_utterance_pcm(&mut self, max_samples: usize) -> Vec<f32> {
+        self.raw_inspector.take_samples(max_samples)
+    }
+
+    /// Clears all buffered unconditioned `16 kHz` raw utterance and pre-roll PCM samples.
+    pub fn clear_raw_utterance_pcm(&mut self) {
+        self.raw_inspector.purge_raw_buffers();
+    }
+
     /// Advances timers, synchronizes capture start/stop with `host_wants_capture`, and pumps `16 kHz` conditioned PCM into `orchestrator`.
     pub fn drive_orchestrator(
         &mut self,
@@ -812,7 +966,22 @@ impl BeanController {
         host_wants_capture: bool,
         now: Millis,
     ) -> BeanDriveOutcome {
+        let is_secure_field = orchestrator.machine().active_is_secure_field();
+        let active_dictation = host_wants_capture
+            || orchestrator.state().is_capturing_audio()
+            || self.is_bean_owning_capture();
+
+        if is_secure_field || !self.raw_inspector.raw_capture_enabled {
+            self.raw_inspector.purge_raw_buffers();
+        } else {
+            self.raw_inspector.sync_capture_window(active_dictation);
+        }
+
         while let Some(frame) = self.pending_audio_frames.pop_front() {
+            if !is_secure_field && self.raw_inspector.raw_capture_enabled {
+                self.raw_inspector
+                    .ingest_frame_raw_samples(active_dictation, &frame.raw_pcm_16khz);
+            }
             self.latest_bars = Some(frame.bars);
             if orchestrator.state().is_capturing_audio() {
                 orchestrator.set_custom_meter_bars(Some(frame.bars));
@@ -1870,6 +2039,7 @@ impl BeanController {
                 };
                 conn.telemetry.device_recording = true;
                 conn.latest_file_id = Some(ev.file_id);
+                self.raw_inspector.last_active_file_id = Some(ev.file_id);
 
                 match &mut conn.flow {
                     ActiveFlow::ReadyIdle { cleanup, .. } => {
@@ -2098,6 +2268,7 @@ impl BeanController {
                         ) else {
                             return LinkPhase::Active(conn);
                         };
+                        self.raw_inspector.last_active_file_id = Some(head.file_id);
                         conn.flow = ActiveFlow::StreamingLive(LiveStream {
                             mode: st.mode,
                             origin: st.origin,
@@ -2116,10 +2287,12 @@ impl BeanController {
                 };
                 match &mut conn.flow {
                     ActiveFlow::StreamingLive(live) => {
+                        self.raw_inspector.last_active_file_id = Some(live.file_id);
                         for slice in slices {
                             if !live.seen_sequences.insert(slice.sequence) {
                                 continue;
                             }
+                            self.raw_inspector.last_sequence = Some(slice.sequence);
                             if let Ok(plain_opus) = decrypt_audio_slice(
                                 &live.file_key,
                                 &live.file_nonce,
@@ -2144,6 +2317,7 @@ impl BeanController {
                             if !drain.seen_sequences.insert(slice.sequence) {
                                 continue;
                             }
+                            self.raw_inspector.last_sequence = Some(slice.sequence);
                             if let Ok(plain_opus) = decrypt_audio_slice(
                                 file_key,
                                 file_nonce,
@@ -2187,6 +2361,8 @@ impl BeanController {
     }
 
     fn push_decoded_audio(&mut self, frame: DecodedBeanAudioFrame) {
+        self.raw_inspector.last_raw_rms_db = frame.raw_rms_db;
+        self.raw_inspector.last_conditioned_rms_db = frame.rms_db;
         if self.pending_audio_frames.len() >= MAX_PENDING_AUDIO_FRAMES {
             self.pending_audio_frames.pop_front();
         }

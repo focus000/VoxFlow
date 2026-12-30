@@ -25,7 +25,9 @@ pub use structure::{apply_cjk_latin_spacing, format_structure_and_punctuation};
 pub use validator::{SafetyRuleViolation, SafetyValidator, ValidationReport};
 pub use voxflow_ctx::{AppContextProfile, SurroundingContext};
 pub use voxflow_dict::{is_cjk_han, LexiconEntry, UserLexicon};
-pub use voxflow_types::{Millis, PolishBackend, PolishRequest, PolishResult, PolishTierUsed, VoxResult};
+pub use voxflow_types::{
+    Millis, PolishBackend, PolishRequest, PolishResult, PolishTierUsed, QwenPolishMode, VoxResult,
+};
 
 /// Maps an [`AppContextProfile`] to its numeric C99/CoreML profile tag (`0..=5`).
 pub const fn profile_to_slm_tag(profile: &AppContextProfile) -> u32 {
@@ -106,24 +108,49 @@ pub fn should_invoke_slm_polish(request: &PolishRequest, fast_resolved_backtrack
 #[derive(Default, Clone)]
 pub struct FastPolishEngine {
     slm_hook: Option<Arc<dyn Tier3SlmRewriter>>,
+    qwen_mode: QwenPolishMode,
 }
 
 impl FastPolishEngine {
     /// Creates a standalone deterministic + rule-AST [`FastPolishEngine`].
     pub fn new() -> Self {
-        Self { slm_hook: None }
+        Self {
+            slm_hook: None,
+            qwen_mode: QwenPolishMode::Auto,
+        }
     }
 
     /// Creates a [`FastPolishEngine`] wired with an optional Tier-3 neural SLM rewrite hook.
     pub fn with_slm_hook(hook: Arc<dyn Tier3SlmRewriter>) -> Self {
         Self {
             slm_hook: Some(hook),
+            qwen_mode: QwenPolishMode::Auto,
         }
     }
-}
 
-impl PolishBackend for FastPolishEngine {
-    fn polish(&self, request: &PolishRequest) -> VoxResult<PolishResult> {
+    /// Configures the active [`QwenPolishMode`] using builder syntax.
+    #[must_use]
+    pub fn with_qwen_mode(mut self, mode: QwenPolishMode) -> Self {
+        self.qwen_mode = mode;
+        self
+    }
+
+    /// Updates the active [`QwenPolishMode`] at runtime.
+    pub fn set_qwen_mode(&mut self, mode: QwenPolishMode) {
+        self.qwen_mode = mode;
+    }
+
+    /// Returns the active [`QwenPolishMode`].
+    pub const fn qwen_mode(&self) -> QwenPolishMode {
+        self.qwen_mode
+    }
+
+    /// Refines `request` under an explicit [`QwenPolishMode`] override.
+    pub fn polish_with_mode(
+        &self,
+        request: &PolishRequest,
+        mode: QwenPolishMode,
+    ) -> VoxResult<PolishResult> {
         let start = Instant::now();
         let clean_surrounding = voxflow_ctx::sanitize_surrounding_context(&request.surrounding);
         let script_variant = voxflow_ctx::infer_chinese_script(
@@ -131,13 +158,42 @@ impl PolishBackend for FastPolishEngine {
             clean_surrounding.chinese_script,
         );
 
+        if mode == QwenPolishMode::BypassRaw {
+            let raw_trimmed = request.raw.text.trim();
+            let polished_text = if raw_trimmed.is_empty() {
+                String::new()
+            } else if let Some(explicit_script) = clean_surrounding.chinese_script {
+                enforce_chinese_script(raw_trimmed, explicit_script)
+            } else if !clean_surrounding.locale.trim().is_empty() {
+                enforce_chinese_script(raw_trimmed, script_variant)
+            } else {
+                raw_trimmed.to_owned()
+            };
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            return Ok(PolishResult {
+                polished_text,
+                tier_used: PolishTierUsed::BypassPassthrough,
+                latency: Millis::new(elapsed_ms),
+                applied_lexicon_terms: Vec::new(),
+                stripped_filler_count: 0,
+                resolved_backtrack: false,
+            });
+        }
+
         if let AppContextProfile::SelectedTextCommand { ref selected_text } = request.profile {
+            let active_slm = if request.surrounding.is_secure_field
+                || mode == QwenPolishMode::OffDeterministicOnly
+            {
+                None
+            } else {
+                self.slm_hook.as_deref()
+            };
             let (rewritten, used_slm) = execute_selected_text_command(
                 selected_text,
                 &request.raw.text,
                 &clean_surrounding.locale,
                 request.budget.as_u64(),
-                self.slm_hook.as_deref(),
+                active_slm,
             );
             let script_locked = enforce_chinese_script(&rewritten, script_variant);
             let elapsed_ms = start.elapsed().as_millis() as u64;
@@ -204,8 +260,16 @@ impl PolishBackend for FastPolishEngine {
             PolishTierUsed::Tier1DeterministicAst
         };
 
-        if let Some(hook) = self.slm_hook.as_deref() {
-            if should_invoke_slm_polish(request, backtracked.resolved_any) {
+        let invoke_slm = match mode {
+            QwenPolishMode::BypassRaw | QwenPolishMode::OffDeterministicOnly => false,
+            QwenPolishMode::Auto => should_invoke_slm_polish(request, backtracked.resolved_any),
+            QwenPolishMode::ForceOn => {
+                !request.surrounding.is_secure_field && !request.raw.text.trim().is_empty()
+            }
+        };
+
+        if invoke_slm {
+            if let Some(hook) = self.slm_hook.as_deref() {
                 let slm_budget_ms = request.budget.as_u64().max(1_800);
                 if let Some(slm_raw) = hook.polish_dictation(
                     profile_to_slm_tag(&request.profile),
@@ -233,7 +297,9 @@ impl PolishBackend for FastPolishEngine {
                         if !slm_report.reverted_to_safe_fallback {
                             approved_text = slm_report.approved_text;
                             tier_used = PolishTierUsed::Tier3SpeculativeSlm;
-                            resolved_any_backtrack = true;
+                            if mode == QwenPolishMode::Auto {
+                                resolved_any_backtrack = true;
+                            }
                         }
                     }
                 }
@@ -249,6 +315,12 @@ impl PolishBackend for FastPolishEngine {
             stripped_filler_count: pruned.stripped_count,
             resolved_backtrack: resolved_any_backtrack,
         })
+    }
+}
+
+impl PolishBackend for FastPolishEngine {
+    fn polish(&self, request: &PolishRequest) -> VoxResult<PolishResult> {
+        self.polish_with_mode(request, self.qwen_mode)
     }
 }
 
@@ -597,5 +669,139 @@ mod tests {
         let cmd_res = hooked.polish(&cmd_req).unwrap();
         assert_eq!(cmd_res.tier_used, PolishTierUsed::Tier3SpeculativeSlm);
         assert_eq!(cmd_res.polished_text, "SHIP LOCAL IME");
+    }
+
+    #[test]
+    fn qwen_polish_modes_route_bypass_deterministic_auto_and_force_on_with_safety_shield() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        struct RecordingSlm {
+            dictation_calls: AtomicUsize,
+            selection_calls: AtomicUsize,
+            dictation_reply: Mutex<String>,
+        }
+
+        impl Tier3SlmRewriter for RecordingSlm {
+            fn rewrite_selection(
+                &self,
+                selected_text: &str,
+                _spoken_instruction: &str,
+                _locale: &str,
+                _budget_ms: u64,
+            ) -> Option<String> {
+                self.selection_calls.fetch_add(1, Ordering::SeqCst);
+                Some(format!("SLM[{selected_text}]"))
+            }
+
+            fn polish_dictation(
+                &self,
+                _profile_tag: u32,
+                _raw_transcript: &str,
+                _locale: &str,
+                _budget_ms: u64,
+            ) -> Option<String> {
+                self.dictation_calls.fetch_add(1, Ordering::SeqCst);
+                Some(self.dictation_reply.lock().unwrap().clone())
+            }
+        }
+
+        let slm = Arc::new(RecordingSlm {
+            dictation_calls: AtomicUsize::new(0),
+            selection_calls: AtomicUsize::new(0),
+            dictation_reply: Mutex::new("Ship VoxFlow today.".to_owned()),
+        });
+
+        let mut engine = FastPolishEngine::with_slm_hook(Arc::clone(&slm) as Arc<dyn Tier3SlmRewriter>);
+        assert_eq!(engine.qwen_mode(), QwenPolishMode::Auto);
+
+        let short_req = PolishRequest {
+            session_id: SessionId::INITIAL,
+            raw: RawTranscript::from_plain_text("  um ship voxflow today  ", true),
+            profile: AppContextProfile::ProseDocument,
+            surrounding: SurroundingContext {
+                locale: "en-US".to_owned(),
+                ..SurroundingContext::default()
+            },
+            lexicon: vec![LexiconEntry::simple("VoxFlow")],
+            budget: Millis::FAST_POLISH_BUDGET,
+        };
+
+        let bypass_res = engine
+            .polish_with_mode(&short_req, QwenPolishMode::BypassRaw)
+            .unwrap();
+        assert_eq!(bypass_res.tier_used, PolishTierUsed::BypassPassthrough);
+        assert_eq!(bypass_res.polished_text, "um ship voxflow today");
+        assert_eq!(slm.dictation_calls.load(Ordering::SeqCst), 0);
+
+        let auto_short = engine.polish(&short_req).unwrap();
+        assert_eq!(auto_short.tier_used, PolishTierUsed::Tier1DeterministicAst);
+        assert_eq!(auto_short.polished_text, "Ship VoxFlow today.");
+        assert_eq!(slm.dictation_calls.load(Ordering::SeqCst), 0);
+
+        engine.set_qwen_mode(QwenPolishMode::ForceOn);
+        assert_eq!(engine.qwen_mode(), QwenPolishMode::ForceOn);
+        *slm.dictation_reply.lock().unwrap() =
+            "<think>cleanup</think>Ship VoxFlow right today.".to_owned();
+        let forced_short = engine.polish(&short_req).unwrap();
+        assert_eq!(forced_short.tier_used, PolishTierUsed::Tier3SpeculativeSlm);
+        assert_eq!(forced_short.polished_text, "Ship VoxFlow right today.");
+        assert_eq!(slm.dictation_calls.load(Ordering::SeqCst), 1);
+
+        let mut secure_req = short_req.clone();
+        secure_req.surrounding.is_secure_field = true;
+        let forced_secure = engine.polish(&secure_req).unwrap();
+        assert_eq!(forced_secure.tier_used, PolishTierUsed::Tier1DeterministicAst);
+        assert_eq!(
+            slm.dictation_calls.load(Ordering::SeqCst),
+            1,
+            "ForceOn must never invoke SLM when is_secure_field is true"
+        );
+
+        let num_req = PolishRequest {
+            raw: RawTranscript::from_plain_text("check order 849201 today", true),
+            ..short_req.clone()
+        };
+        *slm.dictation_reply.lock().unwrap() = "Check order 849999 today.".to_owned();
+        let forced_unsafe = engine.polish(&num_req).unwrap();
+        assert_eq!(forced_unsafe.tier_used, PolishTierUsed::Tier1DeterministicAst);
+        assert_eq!(forced_unsafe.polished_text, "Check order 849201 today.");
+        assert_eq!(slm.dictation_calls.load(Ordering::SeqCst), 2);
+
+        let repair_req = PolishRequest {
+            raw: RawTranscript::from_plain_text(
+                "呃我们下午三点开会吧，我是说四点在305会议室",
+                true,
+            ),
+            surrounding: SurroundingContext {
+                locale: "zh-CN".to_owned(),
+                ..SurroundingContext::default()
+            },
+            ..short_req.clone()
+        };
+        assert!(should_invoke_slm_polish(&repair_req, false));
+        let det_only = engine
+            .clone()
+            .with_qwen_mode(QwenPolishMode::OffDeterministicOnly);
+        let det_repair = det_only.polish(&repair_req).unwrap();
+        assert_ne!(det_repair.tier_used, PolishTierUsed::Tier3SpeculativeSlm);
+        assert_eq!(slm.dictation_calls.load(Ordering::SeqCst), 2);
+
+        let sel_req = PolishRequest {
+            raw: RawTranscript::from_plain_text("turn into bullet points", true),
+            profile: AppContextProfile::SelectedTextCommand {
+                selected_text: "First item. Second item.".to_owned(),
+            },
+            ..short_req
+        };
+        let det_sel = det_only.polish(&sel_req).unwrap();
+        assert_eq!(det_sel.tier_used, PolishTierUsed::Tier2NeuralEditTagger);
+        assert!(det_sel.polished_text.contains("- First item."));
+        assert_eq!(slm.selection_calls.load(Ordering::SeqCst), 0);
+
+        let force_sel = engine.polish(&sel_req).unwrap();
+        assert_eq!(force_sel.tier_used, PolishTierUsed::Tier3SpeculativeSlm);
+        assert_eq!(force_sel.polished_text, "SLM[First item. Second item.]");
+        assert_eq!(slm.selection_calls.load(Ordering::SeqCst), 1);
     }
 }

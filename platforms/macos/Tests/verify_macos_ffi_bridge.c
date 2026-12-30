@@ -23,6 +23,7 @@ typedef struct MockMacOSHost {
     uint32_t replace_calls;
     uint32_t hud_update_calls;
     uint32_t clipboard_fallback_calls;
+    uint32_t neural_polish_calls;
     uint32_t neural_destroy_calls;
     uint32_t client_destroy_calls;
 
@@ -115,6 +116,7 @@ static int32_t mock_ane_neural_polish(
     (void)profile_tag;
     (void)selected_utf8;
     (void)selected_len;
+    host->neural_polish_calls += 1;
 
     const char *src = raw_utf8;
     size_t len = raw_len;
@@ -398,12 +400,135 @@ int main(void) {
     assert(vf_session_is_mic_active(session) == false);
     assert(host.active_preedit[0] == '\0');
 
+    assert(vf_session_get_qwen_polish_mode(session) == VF_QWEN_MODE_AUTO);
+    assert(vf_session_set_qwen_polish_mode(session, 99u) == VF_ERR_INVALID_VALUE);
+
+    uint32_t polish_calls_before_modes = host.neural_polish_calls;
+    VfContextSnapshot mode_ctx = imk_ctx;
+    mode_ctx.cursor_before = "";
+    snprintf(host.simulated_streaming_partial, sizeof(host.simulated_streaming_partial), "um ship vox flow now");
+    snprintf(host.simulated_final_transcript, sizeof(host.simulated_final_transcript), "um ship vox flow now");
+    snprintf(host.simulated_polished_override, sizeof(host.simulated_polished_override), "Ship VoxFlow immediately.");
+
+    assert(vf_session_set_qwen_polish_mode(session, VF_QWEN_MODE_BYPASS_RAW) == VF_OK);
+    assert(vf_session_get_qwen_polish_mode(session) == VF_QWEN_MODE_BYPASS_RAW);
+    assert(vf_session_trigger_down(session, 50000, &mode_ctx) == VF_OK);
+    assert(vf_session_push_audio(session, speech_pcm, 1600, 16000, 50100) == VF_OK);
+    assert(vf_session_trigger_up(session, 50400) == VF_OK);
+    assert(strcmp(host.editor_buffer, "um ship vox flow now") == 0);
+    assert(host.neural_polish_calls == polish_calls_before_modes);
+
+    assert(vf_session_set_qwen_polish_mode(session, VF_QWEN_MODE_OFF_DETERMINISTIC) == VF_OK);
+    assert(vf_session_get_qwen_polish_mode(session) == VF_QWEN_MODE_OFF_DETERMINISTIC);
+    assert(vf_session_trigger_down(session, 52000, &mode_ctx) == VF_OK);
+    assert(vf_session_push_audio(session, speech_pcm, 1600, 16000, 52100) == VF_OK);
+    assert(vf_session_trigger_up(session, 52400) == VF_OK);
+    assert(strcmp(host.editor_buffer, "Ship VoxFlow now.") == 0);
+    assert(host.neural_polish_calls == polish_calls_before_modes);
+
+    assert(vf_session_set_qwen_polish_mode(session, VF_QWEN_MODE_FORCE_ON) == VF_OK);
+    assert(vf_session_get_qwen_polish_mode(session) == VF_QWEN_MODE_FORCE_ON);
+    assert(vf_session_trigger_down(session, 54000, &mode_ctx) == VF_OK);
+    assert(vf_session_push_audio(session, speech_pcm, 1600, 16000, 54100) == VF_OK);
+    assert(vf_session_trigger_up(session, 54400) == VF_OK);
+    assert(strcmp(host.editor_buffer, "Ship VoxFlow immediately.") == 0);
+    assert(host.neural_polish_calls == polish_calls_before_modes + 1u);
+
     vf_session_destroy(session);
     assert(host.neural_destroy_calls == 1);
     assert(host.client_destroy_calls == 1);
 
+    const char *preview_raw = "um send it at 3 wait no 4 pm";
+    char tiny_preview[4];
+    size_t preview_needed = 0;
+    uint32_t preview_tier = 99u;
+    uint64_t preview_latency_ms = 0;
+    assert(
+        vf_ncnn_polish_preview(
+            NULL,
+            preview_raw,
+            strlen(preview_raw),
+            VF_CONTEXT_PROSE_DOCUMENT,
+            NULL,
+            0,
+            VF_QWEN_MODE_OFF_DETERMINISTIC,
+            tiny_preview,
+            sizeof(tiny_preview),
+            &preview_needed,
+            &preview_tier,
+            &preview_latency_ms
+        ) == VF_ERR_BUFFER_TOO_SMALL
+    );
+    assert(preview_needed > sizeof(tiny_preview));
+
+    char preview_out[128];
+    size_t preview_written = 0;
+    assert(
+        vf_ncnn_polish_preview(
+            NULL,
+            preview_raw,
+            strlen(preview_raw),
+            VF_CONTEXT_PROSE_DOCUMENT,
+            NULL,
+            0,
+            VF_QWEN_MODE_OFF_DETERMINISTIC,
+            preview_out,
+            sizeof(preview_out),
+            &preview_written,
+            &preview_tier,
+            &preview_latency_ms
+        ) == VF_OK
+    );
+    assert(preview_written == preview_needed);
+    assert(preview_tier == VF_POLISH_TIER_2_EDIT_TAGGER);
+    assert(strcmp(preview_out, "Send it at 4:00 PM.") == 0);
+
+    assert(
+        vf_ncnn_polish_preview(
+            NULL,
+            preview_raw,
+            strlen(preview_raw),
+            VF_CONTEXT_PROSE_DOCUMENT,
+            NULL,
+            0,
+            VF_QWEN_MODE_BYPASS_RAW,
+            preview_out,
+            sizeof(preview_out),
+            &preview_written,
+            &preview_tier,
+            &preview_latency_ms
+        ) == VF_OK
+    );
+    assert(preview_tier == VF_POLISH_TIER_BYPASS);
+    assert(strcmp(preview_out, preview_raw) == 0);
+
+    VfBeanHandle *bean = NULL;
+    assert(vf_bean_create("/tmp/vf_c_bridge_bean_debug", &bean) == VF_OK && bean != NULL);
+    VfBeanDebugStats bean_stats;
+    memset(&bean_stats, 0, sizeof(bean_stats));
+    assert(vf_bean_get_debug_stats(bean, &bean_stats) == VF_OK);
+    assert(bean_stats.has_active_file == false);
+    assert(bean_stats.opus_packets_decoded == 0u);
+    assert(vf_bean_raw_utterance_len(bean) == 0u);
+    float raw_drain[16];
+    size_t raw_drained = 99u;
+    assert(vf_bean_take_raw_utterance_pcm(bean, raw_drain, 16, &raw_drained) == VF_OK);
+    assert(raw_drained == 0u);
+    assert(vf_bean_set_raw_capture_enabled(bean, false) == VF_OK);
+    assert(vf_bean_set_raw_capture_enabled(bean, true) == VF_OK);
+    assert(vf_bean_clear_raw_utterance(bean) == VF_OK);
+    assert(vf_bean_unpair(bean, 100) == VF_OK);
+    vf_bean_destroy(bean);
+
     VfMultilingualAsrHandle *multilingual_asr = NULL;
     if (vf_multilingual_asr_create(NULL, &multilingual_asr) == VF_OK && multilingual_asr != NULL) {
+        assert(vf_multilingual_asr_get_model_choice(multilingual_asr) == VF_ASR_MODEL_AUTO);
+        assert(vf_multilingual_asr_set_model_choice(multilingual_asr, 99u) == VF_ERR_INVALID_VALUE);
+        assert(vf_multilingual_asr_set_model_choice(multilingual_asr, VF_ASR_MODEL_NCNN_ZIPFORMER_BILINGUAL) == VF_OK);
+        assert(vf_multilingual_asr_get_model_choice(multilingual_asr) == VF_ASR_MODEL_NCNN_ZIPFORMER_BILINGUAL);
+        assert(vf_multilingual_asr_set_model_choice(multilingual_asr, VF_ASR_MODEL_NCNN_SENSE_VOICE_INT8) == VF_OK);
+        assert(vf_multilingual_asr_get_model_choice(multilingual_asr) == VF_ASR_MODEL_NCNN_SENSE_VOICE_INT8);
+        assert(vf_multilingual_asr_set_model_choice(multilingual_asr, VF_ASR_MODEL_AUTO) == VF_OK);
         float silence_512[512];
         memset(silence_512, 0, sizeof(silence_512));
         float silence_prob = 1.0f;
@@ -421,6 +546,7 @@ int main(void) {
     printf("  [PASS] 5. MicDisconnected mid-utterance rescue commits captured speech & closes mic\n");
     printf("  [PASS] 6. 380x88 Ghost HUD CJK/Vietnamese/Emoji UTF-8 & <1ms Esc cancel\n");
     printf("  [PASS] 7. Local multilingual Silero VAD + Zipformer + SenseVoiceSmall C99 ABI\n");
-    printf("All 7/7 macOS FFI & UX invariant tests passed.\n");
+    printf("  [PASS] 8. Debug Inspector QwenPolishMode, ncnn preview, ASR model switcher & Bean raw PCM ABI\n");
+    printf("All 8/8 macOS FFI & UX invariant tests passed.\n");
     return 0;
 }

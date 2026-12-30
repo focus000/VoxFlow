@@ -1218,3 +1218,560 @@ fn ffi_slm_polish_router_gates_clean_speech_and_runs_real_qwen3_selection_comman
         vf_session_destroy(handle);
     }
 }
+
+#[test]
+fn ffi_debug_inspector_qwen_modes_polish_preview_asr_switcher_and_bean_raw_audio() {
+    use voxflow_ffi::{
+        vf_bean_clear_raw_utterance, vf_bean_create, vf_bean_destroy, vf_bean_drive_session,
+        vf_bean_get_debug_stats, vf_bean_on_connected, vf_bean_on_gatt_notify,
+        vf_bean_poll_transport_cmd, vf_bean_raw_utterance_len, vf_bean_set_raw_capture_enabled,
+        vf_bean_take_raw_utterance_pcm, vf_ncnn_polish_preview, vf_session_get_qwen_polish_mode,
+        vf_session_set_qwen_polish_mode, VfBeanDebugStats, VfBeanDriveOutcome, VfBeanHandle,
+        VfBeanTransportCmd, VF_POLISH_TIER_1_DETERMINISTIC, VF_POLISH_TIER_2_EDIT_TAGGER,
+        VF_POLISH_TIER_3_SLM, VF_POLISH_TIER_BYPASS, VF_QWEN_MODE_AUTO, VF_QWEN_MODE_BYPASS_RAW,
+        VF_QWEN_MODE_FORCE_ON, VF_QWEN_MODE_OFF_DETERMINISTIC,
+    };
+
+    struct ModeProbeCtx {
+        spoken: String,
+        neural_calls: usize,
+    }
+
+    unsafe extern "C" fn probe_final_transcribe(
+        user_data: *mut c_void,
+        out_final_utf8: *mut c_char,
+        out_cap: usize,
+        out_written: *mut usize,
+    ) -> i32 {
+        let ctx = unsafe { &*user_data.cast::<ModeProbeCtx>() };
+        let bytes = ctx.spoken.as_bytes();
+        unsafe {
+            *out_written = bytes.len();
+        }
+        if bytes.len() >= out_cap {
+            return VF_ERR_BUFFER_TOO_SMALL;
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), out_final_utf8.cast::<u8>(), bytes.len());
+            *out_final_utf8.add(bytes.len()) = 0;
+        }
+        VF_OK
+    }
+
+    unsafe extern "C" fn probe_neural_polish(
+        user_data: *mut c_void,
+        _raw_utf8: *const c_char,
+        _raw_len: usize,
+        _profile_tag: u32,
+        _selected_utf8: *const c_char,
+        _selected_len: usize,
+        _is_secure_field: bool,
+        out_polished_utf8: *mut c_char,
+        out_cap: usize,
+        out_written: *mut usize,
+    ) -> i32 {
+        let ctx = unsafe { &mut *user_data.cast::<ModeProbeCtx>() };
+        ctx.neural_calls += 1;
+        let reply = "Ship VoxFlow right away.";
+        let bytes = reply.as_bytes();
+        unsafe {
+            *out_written = bytes.len();
+        }
+        if bytes.len() >= out_cap {
+            return VF_ERR_BUFFER_TOO_SMALL;
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), out_polished_utf8.cast::<u8>(), bytes.len());
+            *out_polished_utf8.add(bytes.len()) = 0;
+        }
+        VF_OK
+    }
+
+    let client_destroys = AtomicUsize::new(0);
+    let mut probe_ctx = ModeProbeCtx {
+        spoken: "um ship voxflow today".to_owned(),
+        neural_calls: 0,
+    };
+    let mut host = Box::new(MockHostClient {
+        preedit: String::new(),
+        editor: String::new(),
+        clipboard: String::new(),
+        reject_commit: false,
+        commits: Vec::new(),
+        replacements: Vec::new(),
+        hud_snapshots: Vec::new(),
+        destroy_counter: &client_destroys as *const AtomicUsize,
+    });
+    let vt = VfNeuralBackendVTable {
+        user_data: (&mut probe_ctx as *mut ModeProbeCtx).cast::<c_void>(),
+        vad_frame_samples: 512,
+        vad_sample_rate_hz: 16_000,
+        vad_prob: Some(mock_ane_vad_prob),
+        stream_push_pcm: None,
+        stream_reset: None,
+        final_transcribe: Some(probe_final_transcribe),
+        neural_polish: Some(probe_neural_polish),
+        destroy: None,
+    };
+    let cbs = make_client_callbacks(&mut *host as *mut MockHostClient);
+    let mut session: *mut VfSessionHandle = ptr::null_mut();
+    assert_eq!(unsafe { vf_session_create(&vt, &cbs, &mut session) }, VF_OK);
+    assert_eq!(
+        unsafe { vf_session_get_qwen_polish_mode(session) },
+        VF_QWEN_MODE_AUTO
+    );
+    assert_eq!(
+        unsafe { vf_session_set_qwen_polish_mode(session, 99) },
+        VF_ERR_INVALID_VALUE
+    );
+
+    let pcm = vec![0.2f32; 1_024];
+    assert_eq!(
+        unsafe { vf_session_set_qwen_polish_mode(session, VF_QWEN_MODE_BYPASS_RAW) },
+        VF_OK
+    );
+    assert_eq!(
+        unsafe { vf_session_get_qwen_polish_mode(session) },
+        VF_QWEN_MODE_BYPASS_RAW
+    );
+    assert_eq!(
+        unsafe { vf_session_trigger_down(session, 100, ptr::null()) },
+        VF_OK
+    );
+    assert_eq!(
+        unsafe { vf_session_push_audio(session, pcm.as_ptr(), pcm.len(), 16_000, 150) },
+        VF_OK
+    );
+    assert_eq!(unsafe { vf_session_trigger_up(session, 400) }, VF_OK);
+    assert_eq!(host.editor, "um ship voxflow today");
+    assert_eq!(probe_ctx.neural_calls, 0);
+
+    host.editor.clear();
+    assert_eq!(
+        unsafe { vf_session_set_qwen_polish_mode(session, VF_QWEN_MODE_OFF_DETERMINISTIC) },
+        VF_OK
+    );
+    assert_eq!(
+        unsafe { vf_session_trigger_down(session, 600, ptr::null()) },
+        VF_OK
+    );
+    assert_eq!(
+        unsafe { vf_session_push_audio(session, pcm.as_ptr(), pcm.len(), 16_000, 650) },
+        VF_OK
+    );
+    assert_eq!(unsafe { vf_session_trigger_up(session, 900) }, VF_OK);
+    assert_eq!(host.editor, "Ship voxflow today.");
+    assert_eq!(probe_ctx.neural_calls, 0);
+
+    host.editor.clear();
+    assert_eq!(
+        unsafe { vf_session_set_qwen_polish_mode(session, VF_QWEN_MODE_FORCE_ON) },
+        VF_OK
+    );
+    assert_eq!(
+        unsafe { vf_session_trigger_down(session, 1_100, ptr::null()) },
+        VF_OK
+    );
+    assert_eq!(
+        unsafe { vf_session_push_audio(session, pcm.as_ptr(), pcm.len(), 16_000, 1_150) },
+        VF_OK
+    );
+    assert_eq!(unsafe { vf_session_trigger_up(session, 1_400) }, VF_OK);
+    assert_eq!(host.editor, "Ship VoxFlow right away.");
+    assert_eq!(probe_ctx.neural_calls, 1);
+
+    let raw_sample = "um send it at 3 wait no 4 pm";
+    let mut tiny_out = [0 as c_char; 4];
+    let mut needed = 0usize;
+    let mut tier_tag = 99u32;
+    let mut latency_ms = 0u64;
+    assert_eq!(
+        unsafe {
+            vf_ncnn_polish_preview(
+                ptr::null(),
+                raw_sample.as_ptr().cast::<c_char>(),
+                raw_sample.len(),
+                VF_CONTEXT_PROSE_DOCUMENT,
+                ptr::null(),
+                0,
+                VF_QWEN_MODE_OFF_DETERMINISTIC,
+                tiny_out.as_mut_ptr(),
+                tiny_out.len(),
+                &mut needed,
+                &mut tier_tag,
+                &mut latency_ms,
+            )
+        },
+        VF_ERR_BUFFER_TOO_SMALL
+    );
+    assert!(needed > 4);
+
+    let mut preview_buf = vec![0 as c_char; needed + 2];
+    let mut written = 0usize;
+    assert_eq!(
+        unsafe {
+            vf_ncnn_polish_preview(
+                ptr::null(),
+                raw_sample.as_ptr().cast::<c_char>(),
+                raw_sample.len(),
+                VF_CONTEXT_PROSE_DOCUMENT,
+                ptr::null(),
+                0,
+                VF_QWEN_MODE_OFF_DETERMINISTIC,
+                preview_buf.as_mut_ptr(),
+                preview_buf.len(),
+                &mut written,
+                &mut tier_tag,
+                &mut latency_ms,
+            )
+        },
+        VF_OK
+    );
+    assert_eq!(written, needed);
+    assert_eq!(tier_tag, VF_POLISH_TIER_2_EDIT_TAGGER);
+    let preview_str = unsafe { CStr::from_ptr(preview_buf.as_ptr()) }
+        .to_str()
+        .unwrap();
+    assert_eq!(preview_str, "Send it at 4:00 PM.");
+
+    let mut bypass_buf = [0 as c_char; 128];
+    assert_eq!(
+        unsafe {
+            vf_ncnn_polish_preview(
+                ptr::null(),
+                raw_sample.as_ptr().cast::<c_char>(),
+                raw_sample.len(),
+                VF_CONTEXT_PROSE_DOCUMENT,
+                ptr::null(),
+                0,
+                VF_QWEN_MODE_BYPASS_RAW,
+                bypass_buf.as_mut_ptr(),
+                bypass_buf.len(),
+                &mut written,
+                &mut tier_tag,
+                &mut latency_ms,
+            )
+        },
+        VF_OK
+    );
+    assert_eq!(tier_tag, VF_POLISH_TIER_BYPASS);
+    assert_eq!(
+        unsafe { CStr::from_ptr(bypass_buf.as_ptr()) }
+            .to_str()
+            .unwrap(),
+        raw_sample
+    );
+
+    #[cfg(not(target_os = "ios"))]
+    {
+        use voxflow_asr::PcmWav;
+        use voxflow_ffi::{
+            vf_multilingual_asr_create, vf_multilingual_asr_destroy, vf_multilingual_asr_finalize,
+            vf_multilingual_asr_get_model_choice, vf_multilingual_asr_push_pcm,
+            vf_multilingual_asr_reset, vf_multilingual_asr_set_model_choice,
+            VfMultilingualAsrHandle, VF_ASR_MODEL_AUTO, VF_ASR_MODEL_NCNN_SENSE_VOICE_INT8,
+            VF_ASR_MODEL_NCNN_ZIPFORMER_BILINGUAL,
+        };
+        use voxflow_hw::{auto_profile, ModelBundlePaths};
+
+        if let Ok((_, profile)) = auto_profile() {
+            if let Ok(bundles) = ModelBundlePaths::auto_discover(&profile) {
+                if bundles.has_qwen3_slm() {
+                    let short_clean = "um ship local voice input";
+                    let mut slm_buf = [0 as c_char; 256];
+                    assert_eq!(
+                        unsafe {
+                            vf_ncnn_polish_preview(
+                                ptr::null(),
+                                short_clean.as_ptr().cast::<c_char>(),
+                                short_clean.len(),
+                                VF_CONTEXT_PROSE_DOCUMENT,
+                                ptr::null(),
+                                0,
+                                VF_QWEN_MODE_AUTO,
+                                slm_buf.as_mut_ptr(),
+                                slm_buf.len(),
+                                &mut written,
+                                &mut tier_tag,
+                                &mut latency_ms,
+                            )
+                        },
+                        VF_OK
+                    );
+                    assert_eq!(tier_tag, VF_POLISH_TIER_1_DETERMINISTIC);
+
+                    assert_eq!(
+                        unsafe {
+                            vf_ncnn_polish_preview(
+                                ptr::null(),
+                                short_clean.as_ptr().cast::<c_char>(),
+                                short_clean.len(),
+                                VF_CONTEXT_PROSE_DOCUMENT,
+                                ptr::null(),
+                                0,
+                                VF_QWEN_MODE_FORCE_ON,
+                                slm_buf.as_mut_ptr(),
+                                slm_buf.len(),
+                                &mut written,
+                                &mut tier_tag,
+                                &mut latency_ms,
+                            )
+                        },
+                        VF_OK
+                    );
+                    assert_eq!(tier_tag, VF_POLISH_TIER_3_SLM);
+                    assert!(written > 0);
+                }
+
+                let mut asr: *mut VfMultilingualAsrHandle = ptr::null_mut();
+                assert_eq!(
+                    unsafe { vf_multilingual_asr_create(ptr::null(), &mut asr) },
+                    VF_OK
+                );
+                assert_eq!(
+                    unsafe { vf_multilingual_asr_get_model_choice(asr) },
+                    VF_ASR_MODEL_AUTO
+                );
+                assert_eq!(
+                    unsafe { vf_multilingual_asr_set_model_choice(asr, 99) },
+                    VF_ERR_INVALID_VALUE
+                );
+                assert_eq!(
+                    unsafe {
+                        vf_multilingual_asr_set_model_choice(
+                            asr,
+                            VF_ASR_MODEL_NCNN_ZIPFORMER_BILINGUAL,
+                        )
+                    },
+                    VF_OK
+                );
+                assert_eq!(
+                    unsafe { vf_multilingual_asr_get_model_choice(asr) },
+                    VF_ASR_MODEL_NCNN_ZIPFORMER_BILINGUAL
+                );
+
+                let en_wav = PcmWav::read_from_path(
+                    &bundles.models_root.join("sense-voice-int8/test_wavs/en.wav"),
+                )
+                .unwrap();
+                let mut p_buf = [0 as c_char; 512];
+                for chunk in en_wav.samples.chunks(1_600) {
+                    let mut pw = 0usize;
+                    assert_eq!(
+                        unsafe {
+                            vf_multilingual_asr_push_pcm(
+                                asr,
+                                chunk.as_ptr(),
+                                chunk.len(),
+                                en_wav.sample_rate.as_u32(),
+                                p_buf.as_mut_ptr(),
+                                p_buf.len(),
+                                &mut pw,
+                            )
+                        },
+                        VF_OK
+                    );
+                }
+                let mut zf_out = [0 as c_char; 1024];
+                let mut zf_len = 0usize;
+                assert_eq!(
+                    unsafe {
+                        vf_multilingual_asr_finalize(
+                            asr,
+                            zf_out.as_mut_ptr(),
+                            zf_out.len(),
+                            &mut zf_len,
+                        )
+                    },
+                    VF_OK
+                );
+                let zf_str = unsafe { CStr::from_ptr(zf_out.as_ptr()) }
+                    .to_str()
+                    .unwrap()
+                    .to_lowercase();
+                assert!(zf_str.contains("chief"));
+
+                assert_eq!(
+                    unsafe {
+                        vf_multilingual_asr_set_model_choice(
+                            asr,
+                            VF_ASR_MODEL_NCNN_SENSE_VOICE_INT8,
+                        )
+                    },
+                    VF_OK
+                );
+                assert_eq!(
+                    unsafe { vf_multilingual_asr_get_model_choice(asr) },
+                    VF_ASR_MODEL_NCNN_SENSE_VOICE_INT8
+                );
+                assert_eq!(unsafe { vf_multilingual_asr_reset(asr) }, VF_OK);
+                unsafe {
+                    vf_multilingual_asr_destroy(asr);
+                }
+            }
+        }
+    }
+
+    let bean_dir = std::env::temp_dir().join(format!("vf_debug_bean_ffi_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&bean_dir);
+    std::fs::create_dir_all(&bean_dir).unwrap();
+    let bean_dir_c = CString::new(bean_dir.to_str().unwrap()).unwrap();
+    let mut bean: *mut VfBeanHandle = ptr::null_mut();
+    assert_eq!(unsafe { vf_bean_create(bean_dir_c.as_ptr(), &mut bean) }, VF_OK);
+
+    let mut stats = VfBeanDebugStats::default();
+    assert_eq!(unsafe { vf_bean_get_debug_stats(bean, &mut stats) }, VF_OK);
+    assert!(!stats.has_active_file);
+    assert!(!stats.has_last_sequence);
+    assert_eq!(stats.opus_packets_decoded, 0);
+    assert_eq!(unsafe { vf_bean_raw_utterance_len(bean) }, 0);
+
+    let decode_hex = |hex: &str| -> Vec<u8> {
+        hex.as_bytes()
+            .chunks_exact(2)
+            .map(|p| u8::from_str_radix(core::str::from_utf8(p).unwrap(), 16).unwrap())
+            .collect()
+    };
+    let rx_frame = |status: u8, cmd_type: u8, cmd_id: u8, payload: &[u8]| -> Vec<u8> {
+        let total = 10 + payload.len();
+        let mut raw = Vec::with_capacity(total);
+        raw.extend_from_slice(&voxflow_bean::RX_MAGIC);
+        raw.push(status);
+        raw.push(cmd_type);
+        raw.push(cmd_id);
+        raw.extend_from_slice(&(total as u16).to_le_bytes());
+        raw.extend_from_slice(payload);
+        raw.push(voxflow_bean::additive_checksum(&raw));
+        raw
+    };
+
+    let periph_c = CString::new("DBG-BEAN-1").unwrap();
+    let mut cmd = VfBeanTransportCmd::default();
+    let mut payload = [0_u8; 512];
+    unsafe {
+        assert_eq!(vf_bean_on_connected(bean, periph_c.as_ptr(), 247, 1_000), VF_OK);
+        assert_eq!(
+            vf_bean_poll_transport_cmd(bean, &mut cmd, payload.as_mut_ptr(), payload.len()),
+            VF_OK
+        );
+        let info = decode_hex(concat!(
+            "09FF00000101014B00",
+            "01090130342E383833323030303037663164336539663466",
+            "00F1A3030070A30300312E322E3207212121212121320001",
+            "00000030332E303601000000000000000021"
+        ));
+        assert_eq!(vf_bean_on_gatt_notify(bean, info.as_ptr(), info.len(), 1_020), VF_OK);
+        assert_eq!(
+            vf_bean_poll_transport_cmd(bean, &mut cmd, payload.as_mut_ptr(), payload.len()),
+            VF_OK
+        );
+    }
+
+    let mut dev_scalar = [0_u8; 32];
+    dev_scalar[31] = 0x0B;
+    let dev_kp = voxflow_bean::P256KeyPair::from_secret_bytes(&dev_scalar).unwrap();
+    let dev_pub = dev_kp.public_key_bytes();
+    let shared = dev_kp.diffie_hellman_raw(&payload[9..74]).unwrap();
+    let session_key = voxflow_bean::derive_hkdf_key(&shared);
+
+    unsafe {
+        let hs = rx_frame(0x01, 0x2E, 0x01, &[dev_pub.as_slice(), &*shared].concat());
+        assert_eq!(vf_bean_on_gatt_notify(bean, hs.as_ptr(), hs.len(), 1_040), VF_OK);
+        let _ = vf_bean_poll_transport_cmd(bean, &mut cmd, payload.as_mut_ptr(), payload.len());
+        let e1 = rx_frame(0x01, 0x1B, 0x0E, &[]);
+        assert_eq!(vf_bean_on_gatt_notify(bean, e1.as_ptr(), e1.len(), 1_060), VF_OK);
+        let _ = vf_bean_poll_transport_cmd(bean, &mut cmd, payload.as_mut_ptr(), payload.len());
+        let e2 = rx_frame(0x01, 0x1A, 0x0E, &[]);
+        assert_eq!(vf_bean_on_gatt_notify(bean, e2.as_ptr(), e2.len(), 1_080), VF_OK);
+
+        let mut outcome = VfBeanDriveOutcome::default();
+        assert_eq!(vf_session_trigger_down(session, 2_000, ptr::null()), VF_OK);
+        assert_eq!(
+            vf_bean_drive_session(bean, session, true, 2_000, &mut outcome),
+            VF_OK
+        );
+        let _ = vf_bean_poll_transport_cmd(bean, &mut cmd, payload.as_mut_ptr(), payload.len());
+
+        let fid: u32 = 1_736_222_333;
+        let rec = rx_frame(0x01, 0x1A, 0x06, &fid.to_le_bytes());
+        assert_eq!(vf_bean_on_gatt_notify(bean, rec.as_ptr(), rec.len(), 2_020), VF_OK);
+        let _ = vf_bean_poll_transport_cmd(bean, &mut cmd, payload.as_mut_ptr(), payload.len());
+
+        let file_key = [0xAA_u8; 32];
+        let file_nonce = [0xBB_u8; 16];
+        let session_nonce = [0xCC_u8; 16];
+        let mut mat = Vec::from(&b"soundcored3200"[..]);
+        mat.extend_from_slice(&file_key);
+        let wrapped = voxflow_bean::aes_256_ctr_apply(&session_key, &session_nonce, &mat);
+        let mut head = Vec::with_capacity(87);
+        head.extend_from_slice(&fid.to_le_bytes());
+        head.extend_from_slice(&u32::MAX.to_le_bytes());
+        head.extend_from_slice(&file_nonce);
+        head.extend_from_slice(&wrapped);
+        head.extend_from_slice(&session_nonce);
+        head.push(0);
+        let head_rx = rx_frame(0x01, 0x1A, 0x07, &head);
+        assert_eq!(
+            vf_bean_on_gatt_notify(bean, head_rx.as_ptr(), head_rx.len(), 2_040),
+            VF_OK
+        );
+
+        let opus_plain = decode_hex(concat!(
+            "bc8969551dfbfc0e91c70d123c75e36ca7ca01d7a25152ea21b963e663f3fa4e",
+            "abcb21a6b16c4592bad85620995e55437f8f6b2bc6c1cdd60b77e85c5eae846d",
+            "e3585a664fa86144290ed9ee9978ff6c4c637b108ee6b5e017f94a01715731d1",
+            "f291ee86d07cec90bf115d8b009cc79214592bc61f864df06fe99d66e23427d4",
+            "cd6ff47197e78b0586a3c876fd475eac5cf33959121bedba0696b055f77f81cf"
+        ));
+        for seq in 0..2_u32 {
+            let iv = voxflow_bean::audio_slice_iv(&file_nonce, seq).unwrap();
+            let ct = voxflow_bean::aes_256_ctr_apply(&file_key, &iv, &opus_plain);
+            let mut unit = Vec::with_capacity(166);
+            unit.extend_from_slice(&seq.to_le_bytes());
+            unit.push(0x02);
+            unit.extend_from_slice(&ct);
+            unit.push(0);
+            let srx = rx_frame(0x01, 0x1A, 0x08, &unit);
+            assert_eq!(
+                vf_bean_on_gatt_notify(bean, srx.as_ptr(), srx.len(), 2_060 + u64::from(seq) * 20),
+                VF_OK
+            );
+        }
+
+        assert_eq!(
+            vf_bean_drive_session(bean, session, true, 2_100, &mut outcome),
+            VF_OK
+        );
+        assert_eq!(vf_bean_raw_utterance_len(bean), 640);
+        assert_eq!(vf_bean_get_debug_stats(bean, &mut stats), VF_OK);
+        assert!(stats.has_active_file);
+        assert_eq!(stats.active_file_id, fid);
+        assert!(stats.has_last_sequence);
+        assert_eq!(stats.last_sequence, 1);
+        assert_eq!(stats.opus_packets_decoded, 2);
+        assert_eq!(stats.buffered_raw_samples, 640);
+
+        let mut raw_out = [0.0_f32; 320];
+        let mut raw_written = 0usize;
+        assert_eq!(
+            vf_bean_take_raw_utterance_pcm(
+                bean,
+                raw_out.as_mut_ptr(),
+                raw_out.len(),
+                &mut raw_written
+            ),
+            VF_OK
+        );
+        assert_eq!(raw_written, 320);
+        assert!(raw_out.iter().any(|s| s.abs() > 1.0e-5));
+        assert_eq!(vf_bean_raw_utterance_len(bean), 320);
+
+        assert_eq!(vf_bean_clear_raw_utterance(bean), VF_OK);
+        assert_eq!(vf_bean_raw_utterance_len(bean), 0);
+        assert_eq!(vf_bean_set_raw_capture_enabled(bean, false), VF_OK);
+
+        vf_bean_destroy(bean);
+        vf_session_destroy(session);
+    }
+    let _ = std::fs::remove_dir_all(&bean_dir);
+}

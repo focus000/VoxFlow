@@ -29,7 +29,8 @@ pub use orchestrator::{
 pub use voxflow_types::{
     AppContextProfile, ChineseScriptVariant, CommitObservation, ContextProvider, Decibels,
     HardwareCapabilities, HardwareTier, InjectionOutcome, LexiconEntry, Millis, NoticeKind,
-    PolishBackend, PolishRequest, PolishResult, PolishTierUsed, RawTranscript, RuntimeProfile,
-    SampleRateHz, SessionId, SideEffect, SpeechEngine, SurroundingContext, TextInjector,
-    TriggerMode, UndoStage, VadDecision, VadEngine, VoxError, VoxEvent, VoxResult, VoxSessionState,
+    PolishBackend, PolishRequest, PolishResult, PolishTierUsed, QwenPolishMode, RawTranscript,
+    RuntimeProfile, SampleRateHz, SessionId, SideEffect, SpeechEngine, SurroundingContext,
+    TextInjector, TriggerMode, UndoStage, VadDecision, VadEngine, VoxError, VoxEvent, VoxResult,
+    VoxSessionState,
 };

@@ -1058,3 +1058,71 @@ fn short_sub_256ms_ptt_speech_commits_while_quiet_fan_noise_cancels() {
         "Polished: deploy voxflow (3200) samples"
     );
 }
+
+#[test]
+fn orchestrator_qwen_polish_mode_bypass_raw_short_circuits_polish_backend() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use voxflow_core::{PolishBackend, PolishRequest, QwenPolishMode};
+
+    struct CountingPolish(Arc<AtomicUsize>);
+    impl PolishBackend for CountingPolish {
+        fn polish(&self, request: &PolishRequest) -> VoxResult<voxflow_core::PolishResult> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(mock_polish_result(&format!(
+                "REFINED[{}]",
+                request.raw.text.trim()
+            )))
+        }
+    }
+
+    let polish_calls = Arc::new(AtomicUsize::new(0));
+    let sink_state = Arc::new(Mutex::new(SharedSinkState::default()));
+    let sink = MockHostSink(Arc::clone(&sink_state));
+
+    let mut orch = VoxOrchestrator::builder()
+        .speech_engine(Box::new(MockAsr { samples_seen: 0 }))
+        .polish_backend(Box::new(CountingPolish(Arc::clone(&polish_calls))))
+        .text_injector(Box::new(sink.clone()))
+        .observer(Box::new(sink))
+        .build();
+
+    assert_eq!(orch.qwen_polish_mode(), QwenPolishMode::Auto);
+
+    let speech_pcm = vec![0.08f32; 3_200];
+    orch.trigger_down(
+        Millis::new(1_000),
+        AppContextProfile::ProseDocument,
+        make_surrounding(true, false, None),
+    )
+    .unwrap();
+    orch.push_audio(&speech_pcm, SampleRateHz::PCM_16KHZ, Millis::new(1_100))
+        .unwrap();
+    orch.trigger_up(Millis::new(1_400)).unwrap();
+    assert_eq!(polish_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        sink_state.lock().unwrap().committed.last().unwrap().0,
+        "REFINED[uh deploy voxflow (3200) samples]"
+    );
+
+    orch.set_qwen_polish_mode(QwenPolishMode::BypassRaw);
+    assert_eq!(orch.qwen_polish_mode(), QwenPolishMode::BypassRaw);
+
+    orch.trigger_down(
+        Millis::new(2_000),
+        AppContextProfile::ProseDocument,
+        make_surrounding(true, false, None),
+    )
+    .unwrap();
+    orch.push_audio(&speech_pcm, SampleRateHz::PCM_16KHZ, Millis::new(2_100))
+        .unwrap();
+    orch.trigger_up(Millis::new(2_400)).unwrap();
+    assert_eq!(
+        polish_calls.load(Ordering::SeqCst),
+        1,
+        "BypassRaw must bypass PolishBackend::polish completely"
+    );
+    assert_eq!(
+        sink_state.lock().unwrap().committed.last().unwrap().0,
+        "uh deploy voxflow (3200) samples"
+    );
+}

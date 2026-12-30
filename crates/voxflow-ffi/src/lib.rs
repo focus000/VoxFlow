@@ -7,6 +7,7 @@ use std::ffi::CString;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use voxflow_bean::{
@@ -16,8 +17,8 @@ use voxflow_core::{
     sanitize_meter_bars, truncate_utf8_grapheme_safe, AppContextProfile, ChineseScriptVariant,
     CommitObservation, HudViewModel, InjectionOutcome, LexiconEntry, Millis, OrchestratorObserver,
     PassthroughPolishBackend, PolishBackend, PolishRequest, PolishResult, PolishTierUsed,
-    RawTranscript, SampleRateHz, SpeechEngine, SurroundingContext, TextInjector, TriggerMode,
-    VadDecision, VadEngine, VoxError, VoxOrchestrator, VoxResult, VoxSessionState,
+    QwenPolishMode, RawTranscript, SampleRateHz, SpeechEngine, SurroundingContext, TextInjector,
+    TriggerMode, VadDecision, VadEngine, VoxError, VoxOrchestrator, VoxResult, VoxSessionState,
 };
 use voxflow_dict::UserLexicon;
 use voxflow_polish::{
@@ -631,18 +632,20 @@ impl SpeechEngine for VTableSpeechAdapter {
 
 struct VTablePolishAdapter {
     shared: Option<Arc<SharedNeuralVTable>>,
+    qwen_mode: Arc<AtomicU32>,
     fast_only_engine: FastPolishEngine,
     ncnn_fallback_engine: FastPolishEngine,
 }
 
 impl VTablePolishAdapter {
-    fn new(shared: Option<Arc<SharedNeuralVTable>>) -> Self {
+    fn new(shared: Option<Arc<SharedNeuralVTable>>, qwen_mode: Arc<AtomicU32>) -> Self {
         #[cfg(not(target_os = "ios"))]
         let ncnn_fallback_engine = voxflow_asr::build_local_polish_engine_auto();
         #[cfg(target_os = "ios")]
         let ncnn_fallback_engine = FastPolishEngine::new();
         Self {
             shared,
+            qwen_mode,
             fast_only_engine: FastPolishEngine::new(),
             ncnn_fallback_engine,
         }
@@ -651,25 +654,34 @@ impl VTablePolishAdapter {
 
 impl PolishBackend for VTablePolishAdapter {
     fn polish(&self, request: &PolishRequest) -> VoxResult<PolishResult> {
-        if request.surrounding.is_secure_field {
+        let mode = QwenPolishMode::from_u32(self.qwen_mode.load(Ordering::Acquire))
+            .unwrap_or(QwenPolishMode::Auto);
+        if request.surrounding.is_secure_field || mode == QwenPolishMode::BypassRaw {
             return PassthroughPolishBackend.polish(request);
+        }
+        if mode == QwenPolishMode::OffDeterministicOnly {
+            return self
+                .fast_only_engine
+                .polish_with_mode(request, QwenPolishMode::OffDeterministicOnly);
         }
 
         let start = std::time::Instant::now();
-        let fast_result = self.fast_only_engine.polish(request)?;
-        let slm_needed =
-            voxflow_polish::should_invoke_slm_polish(request, fast_result.resolved_backtrack);
+        let fast_result = self
+            .fast_only_engine
+            .polish_with_mode(request, QwenPolishMode::OffDeterministicOnly)?;
+        let slm_needed = mode == QwenPolishMode::ForceOn
+            || voxflow_polish::should_invoke_slm_polish(request, fast_result.resolved_backtrack);
 
         let Some(shared) = self.shared.as_ref() else {
             return if slm_needed {
-                self.ncnn_fallback_engine.polish(request)
+                self.ncnn_fallback_engine.polish_with_mode(request, mode)
             } else {
                 Ok(fast_result)
             };
         };
         let Some(polish_fn) = shared.0.neural_polish else {
             return if slm_needed {
-                self.ncnn_fallback_engine.polish(request)
+                self.ncnn_fallback_engine.polish_with_mode(request, mode)
             } else {
                 Ok(fast_result)
             };
@@ -710,7 +722,7 @@ impl PolishBackend for VTablePolishAdapter {
         let raw_trimmed = request.raw.text.trim();
         if neural_trimmed.is_empty() {
             return if slm_needed {
-                self.ncnn_fallback_engine.polish(request)
+                self.ncnn_fallback_engine.polish_with_mode(request, mode)
             } else {
                 Ok(fast_result)
             };
@@ -730,7 +742,7 @@ impl PolishBackend for VTablePolishAdapter {
         if matches!(request.profile, AppContextProfile::SelectedTextCommand { .. }) {
             if locked.is_empty() {
                 return if slm_needed {
-                    self.ncnn_fallback_engine.polish(request)
+                    self.ncnn_fallback_engine.polish_with_mode(request, mode)
                 } else {
                     Ok(fast_result)
                 };
@@ -773,7 +785,8 @@ impl PolishBackend for VTablePolishAdapter {
             latency: Millis::new(start.elapsed().as_millis() as u64),
             applied_lexicon_terms: fast_result.applied_lexicon_terms,
             stripped_filler_count: fast_result.stripped_filler_count,
-            resolved_backtrack: fast_result.resolved_backtrack || slm_needed,
+            resolved_backtrack: fast_result.resolved_backtrack
+                || (slm_needed && mode == QwenPolishMode::Auto),
         })
     }
 }
@@ -872,13 +885,18 @@ impl OrchestratorObserver for ClientCallbackAdapter {
 
 /// Opaque FFI session handle owning a [`VoxOrchestrator`].
 pub struct VfSessionHandle {
-    orchestrator: VoxOrchestrator,
+    pub(crate) orchestrator: VoxOrchestrator,
+    pub(crate) qwen_mode_atomic: Arc<AtomicU32>,
 }
 
 impl VfSessionHandle {
     /// Wraps a pre-configured Rust [`VoxOrchestrator`] into a heap-allocated FFI handle.
     pub fn into_raw(orchestrator: VoxOrchestrator) -> *mut Self {
-        Box::into_raw(Box::new(Self { orchestrator }))
+        let initial_tag = orchestrator.qwen_polish_mode().discriminant_u32();
+        Box::into_raw(Box::new(Self {
+            orchestrator,
+            qwen_mode_atomic: Arc::new(AtomicU32::new(initial_tag)),
+        }))
     }
 
     pub const fn orchestrator(&self) -> &VoxOrchestrator {
@@ -971,7 +989,7 @@ fn project_c_hud_snapshot(
     out
 }
 
-unsafe fn parse_opt_cstr(
+pub(crate) unsafe fn parse_opt_cstr(
     ptr: *const c_char,
     field: &'static str,
 ) -> Result<Option<String>, (i32, String)> {
@@ -988,7 +1006,7 @@ unsafe fn parse_opt_cstr(
     Ok(Some(utf8.to_owned()))
 }
 
-unsafe fn parse_utf8_slice<'a>(
+pub(crate) unsafe fn parse_utf8_slice<'a>(
     ptr: *const c_char,
     len: usize,
     field: &'static str,
@@ -1206,6 +1224,7 @@ pub unsafe extern "C" fn vf_session_create(
         }
 
         let mut builder = VoxOrchestrator::builder();
+        let qwen_mode_atomic = Arc::new(AtomicU32::new(VF_QWEN_MODE_AUTO));
 
         if !neural_vtable.is_null() {
             let vt = unsafe { *neural_vtable };
@@ -1236,9 +1255,15 @@ pub unsafe extern "C" fn vf_session_create(
                     last_partial: String::new(),
                 }));
             }
-            builder = builder.polish_backend(Box::new(VTablePolishAdapter::new(Some(shared))));
+            builder = builder.polish_backend(Box::new(VTablePolishAdapter::new(
+                Some(shared),
+                Arc::clone(&qwen_mode_atomic),
+            )));
         } else {
-            builder = builder.polish_backend(Box::new(VTablePolishAdapter::new(None)));
+            builder = builder.polish_backend(Box::new(VTablePolishAdapter::new(
+                None,
+                Arc::clone(&qwen_mode_atomic),
+            )));
         }
 
         if !client_callbacks.is_null() {
@@ -1251,7 +1276,10 @@ pub unsafe extern "C" fn vf_session_create(
                 .observer(Box::new(adapter));
         }
 
-        let handle_ptr = VfSessionHandle::into_raw(builder.build());
+        let handle_ptr = Box::into_raw(Box::new(VfSessionHandle {
+            orchestrator: builder.build(),
+            qwen_mode_atomic,
+        }));
         unsafe {
             *out_handle = handle_ptr;
         }
@@ -1739,7 +1767,7 @@ fn write_ffi_utf8_output(
 #[cfg(not(target_os = "ios"))]
 pub struct VfMultilingualAsrHandle {
     frame_vad: voxflow_asr::NcnnSileroVad,
-    engine: voxflow_asr::NcnnSpeechEngine,
+    pub(crate) engine: voxflow_asr::NcnnSpeechEngine,
     pending_overflow_partial: Option<String>,
     pending_overflow_final: Option<String>,
 }
@@ -2118,7 +2146,7 @@ pub unsafe extern "C" fn vf_multilingual_asr_set_hotwords_json(
 
 /// Opaque FFI handle owning a pure-Rust [`BeanController`] (`Anker Soundcore Work` / `D3200`).
 pub struct VfBeanHandle {
-    controller: BeanController,
+    pub(crate) controller: BeanController,
 }
 
 /// C99 BLE GATT transport command polled by platform adapters (`CoreBluetooth`, `BlueZ`, `WinRT`).

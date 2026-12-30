@@ -15,7 +15,9 @@ pub use ncnn_engine::NcnnSpeechEngine;
 pub use slm::{build_local_polish_engine, build_local_polish_engine_auto, NcnnSlmRewriter};
 pub use vad::NcnnSileroVad;
 pub use voxflow_ncnn_sys::VF_NCNN_STATUS_OK;
-pub use voxflow_types::{RawTranscript, SpeechEngine, TokenSpan, VadDecision, VadEngine};
+pub use voxflow_types::{
+    AsrModelSelection, RawTranscript, SpeechEngine, TokenSpan, VadDecision, VadEngine,
+};
 pub use vtable_engine::{
     ExternalVTableSpeechEngine, ExternalVTableVadEngine, VfExternalSpeechVTable,
     VfExternalVadVTable,
