@@ -31,7 +31,7 @@ impl NcnnSlmRewriter {
 
     /// Resolves `qwen3-0.6b-int8` from an already-discovered [`ModelBundlePaths`].
     pub fn from_bundle(profile: &RuntimeProfile, bundles: &ModelBundlePaths) -> Option<Arc<Self>> {
-        if !profile.enable_tier3_slm || !bundles.has_qwen3_slm() {
+        if !bundles.has_qwen3_slm() {
             return None;
         }
         let mut opt = ExecOptions::for_batch_final(profile);
@@ -118,17 +118,24 @@ pub fn build_local_polish_engine_auto() -> FastPolishEngine {
 #[cfg(test)]
 mod tests {
     use super::NcnnSlmRewriter;
+    use std::path::PathBuf;
     use voxflow_hw::{auto_profile, ModelBundlePaths};
+    use voxflow_types::HardwareTier;
 
     #[test]
-    fn from_bundle_skips_qwen3_slm_when_tier3_slm_disabled_in_profile() {
+    fn from_bundle_loads_lazy_qwen3_on_2core_ci_profile_and_skips_missing_dir() {
         let Ok((_, mut profile)) = auto_profile() else {
             return;
         };
-        let Ok(bundles) = ModelBundlePaths::auto_discover(&profile) else {
+        let Ok(mut bundles) = ModelBundlePaths::auto_discover(&profile) else {
             return;
         };
+        profile.tier = HardwareTier::ELowResourceCpu;
         profile.enable_tier3_slm = false;
+        if bundles.has_qwen3_slm() {
+            assert!(NcnnSlmRewriter::from_bundle(&profile, &bundles).is_some());
+        }
+        bundles.qwen3_slm_dir = PathBuf::from("/nonexistent/qwen3-0.6b-int8");
         assert!(NcnnSlmRewriter::from_bundle(&profile, &bundles).is_none());
     }
 }
