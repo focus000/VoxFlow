@@ -2136,24 +2136,21 @@ struct MacV017LiveRegressionTests {
             profile: .selectedTextCommand,
             selectedText: "Please ship the release binary before Friday noon so the QA team can verify Wayland focus behavior.",
             maxNewTokens: 64,
-            budgetMillis: 4_000,
-            useFrozenProfileState: false
+            budgetMillis: 4_000
         )
         let frozenFirst = try engine.rewrite(
             rawText: "把这句话翻译成自然流畅的中文",
             profile: .selectedTextCommand,
             selectedText: "Please ship the release binary before Friday noon so the QA team can verify Wayland focus behavior.",
             maxNewTokens: 64,
-            budgetMillis: 4_000,
-            useFrozenProfileState: true
+            budgetMillis: 4_000
         )
         let frozenSecond = try engine.rewrite(
             rawText: "把这句话翻译成自然流畅的中文",
             profile: .selectedTextCommand,
             selectedText: "Please ship the release binary before Friday noon so the QA team can verify Wayland focus behavior.",
             maxNewTokens: 64,
-            budgetMillis: 4_000,
-            useFrozenProfileState: true
+            budgetMillis: 4_000
         )
         print("[QWEN3-ANE-PARITY | load=\(String(format: "%.1f", loadMs))ms] fresh='\(freshOut.text)' (prefill=\(Double(freshOut.prefillMicros)/1000.0)ms) | frozen='\(frozenSecond.text)' (prefill=\(Double(frozenSecond.prefillMicros)/1000.0)ms, decode=\(Double(frozenSecond.decodeMicros)/1000.0)ms, gen=\(frozenSecond.generatedTokens))")
         #expect(!freshOut.text.isEmpty)
@@ -2166,8 +2163,7 @@ struct MacV017LiveRegressionTests {
             profile: .selectedTextCommand,
             selectedText: "我们这套语音输入法完全在本地运行，不需要配置任何大模型服务器。在苹果芯片上我们调用神经网络引擎加速，在 Linux 和 Windows 上我们用 ncnn 驱动显卡推理。",
             maxNewTokens: 96,
-            budgetMillis: 4_000,
-            useFrozenProfileState: true
+            budgetMillis: 4_000
         )
         print("[QWEN3-ANE-BULLETS] gen=\(bulletsOut.generatedTokens) prefill=\(String(format: "%.1f", Double(bulletsOut.prefillMicros)/1000.0))ms decode=\(String(format: "%.1f", Double(bulletsOut.decodeMicros)/1000.0))ms:\n\(bulletsOut.text)")
         let lowBullets = bulletsOut.text.lowercased()
@@ -2184,8 +2180,7 @@ struct MacV017LiveRegressionTests {
                 profile: .chatMessaging,
                 selectedText: "",
                 maxNewTokens: 48,
-                budgetMillis: 3_000,
-                useFrozenProfileState: true
+                budgetMillis: 3_000
             )
             latenciesMs.append(Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0)
         }

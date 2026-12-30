@@ -139,7 +139,7 @@ public enum ANEPolishProfile: UInt32, CaseIterable, Sendable, Equatable {
     case email = 4
     case selectedTextCommand = 5
 
-    /// Static system-prompt prefix cached into a frozen `MLState` KV snapshot at startup.
+    /// Concise scene instruction prefix used by speculative token-bucket SLM evaluation.
     public var frozenSystemPrompt: String {
         switch self {
         case .proseDocument:
@@ -308,17 +308,17 @@ public final class CoreMLANERunner: @unchecked Sendable {
         }
     }
 
-    /// Runtime ASR model override discriminant (`0` = Auto, `1` = CoreML ANE SenseVoiceSmall-INT8, `2` = ncnn SenseVoiceSmall-INT8, `3` = ncnn Streaming Zipformer Bilingual, `4` = Apple On-Device Speech).
+    /// Runtime ASR model override discriminant (`0` = Auto, `1` = CoreML ANE SenseVoiceSmall-INT8, `2` = ncnn SenseVoiceSmall-INT8, `3` = ncnn Streaming Zipformer Bilingual, `4` = Apple On-Device Speech, `5` = ncnn Qwen3-ASR-0.6B-INT8, `6` = ncnn Qwen3-ASR-1.7B-INT8).
     public var asrModelOverrideRaw: UInt32 {
         get { debugStateBox.withLock { $0.asrModelOverrideRaw } }
         set {
-            let clamped = newValue <= 4 ? newValue : 0
+            let clamped = newValue <= 6 ? newValue : 0
             debugStateBox.withLock { $0.asrModelOverrideRaw = clamped }
             refreshRuntimeStatusForOverride(clamped)
         }
     }
 
-    /// Runtime Qwen3-0.6B neural polish mode discriminant (`0` = Auto, `1` = Force On, `2` = Off Deterministic, `3` = Bypass Raw).
+    /// Runtime Qwen neural polish mode discriminant (`0` = Auto, `1` = Force On, `2` = Off Deterministic, `3` = Bypass Raw).
     public var qwenPolishModeRaw: UInt32 {
         get { debugStateBox.withLock { $0.qwenPolishModeRaw } }
         set {
@@ -327,11 +327,11 @@ public final class CoreMLANERunner: @unchecked Sendable {
         }
     }
 
-    /// Runtime Qwen3-0.6B backend override discriminant (`0` = Auto, `1` = CoreML ANE LUT6, `2` = ncnn CPU INT8).
+    /// Runtime Qwen backend override discriminant (`0` = Auto, `1` = CoreML ANE Qwen3-0.6B-LUT6, `2` = ncnn Qwen3-0.6B-INT8, `3` = CoreML ANE Qwen3-4B-LUT4, `4` = ncnn Qwen3.5-2B-INT8, `5` = ncnn Qwen3.5-4B-INT8).
     public var qwenBackendOverrideRaw: UInt32 {
         get { debugStateBox.withLock { $0.qwenBackendOverrideRaw } }
         set {
-            let clamped = newValue <= 2 ? newValue : 0
+            let clamped = newValue <= 5 ? newValue : 0
             debugStateBox.withLock { $0.qwenBackendOverrideRaw = clamped }
         }
     }
@@ -341,7 +341,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
         debugStateBox.withLock { $0.latestVADProbability }
     }
 
-    /// Stage-by-stage backend names, latencies in milliseconds, and optional Qwen3-0.6B rewrite output for the most recent utterance.
+    /// Stage-by-stage backend names, latencies in milliseconds, and optional Qwen SLM rewrite output for the most recent utterance.
     public var lastTranscriptionDiagnostics: (
         asrBackendUsed: String,
         asrLatencyMs: Double,
@@ -449,18 +449,22 @@ public final class CoreMLANERunner: @unchecked Sendable {
     private struct QwenSLMState: @unchecked Sendable {
         var engine: AnyObject?
         var loading: Bool = false
-        var failed: Bool = false
+        var failedRootPath: String?
     }
 
     private struct QwenSLMHolder: @unchecked Sendable {
         let engine: AnyObject?
     }
 
+    private struct QwenSLMMapHolder: @unchecked Sendable {
+        let engines: [AnyObject]
+    }
+
     private let aneSerialQueue = DispatchQueue(
         label: "com.voxflow.ane.serial",
         qos: .userInteractive
     )
-    private let qwenStateBox = OSAllocatedUnfairLock(initialState: QwenSLMState())
+    private let qwenStateBox = OSAllocatedUnfairLock(initialState: [QwenANEModelSpec: QwenSLMState]())
     private let speechCallbackQueue: OperationQueue
     private let speechOverride: SpeechTranscriberOverride?
 
@@ -701,6 +705,103 @@ public final class CoreMLANERunner: @unchecked Sendable {
         return true
     }
 
+    /// Default user-writable `~/Library/Application Support/VoxFlow/models/coreml-ane` root for on-demand CoreML ANE SLM bundles (such as `qwen3-4b-ane`).
+    public static func defaultUserDownloadedCoreMLDirectory(
+        userApplicationSupportDirectory: URL? = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+    ) -> URL {
+        (userApplicationSupportDirectory ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true))
+            .appendingPathComponent("VoxFlow", isDirectory: true)
+            .appendingPathComponent("models", isDirectory: true)
+            .appendingPathComponent("coreml-ane", isDirectory: true)
+    }
+
+    /// Verifies that all compiled `.mlmodelc` chunks and BPE files for `CoreML ANE · Qwen3-4B-LUT4` (`qwen3-4b-ane`) exist under `coremlRootDirectory`.
+    public static func hasCompleteCoreMLQwen4BBundle(at coremlRootDirectory: URL) -> Bool {
+        if #available(macOS 15.0, *) {
+            return CoreMLQwenANEEngine.hasCompleteBundle(at: coremlRootDirectory, spec: .qwen3_4b)
+        }
+        return false
+    }
+
+    /// Verifies that `silero-vad` and all `ncnn` audio-LLM weights for `subdir` (`qwen3-asr-0.6b-int8` or `qwen3-asr-1.7b-int8`) exist and are non-empty under `modelsDirectory`.
+    public static func hasCompleteQwen3AsrBundle(
+        at modelsDirectory: URL,
+        subdir: String
+    ) -> Bool {
+        guard !subdir.isEmpty else { return false }
+        let requiredFiles = [
+            "silero-vad/silero.ncnn.param",
+            "silero-vad/silero.ncnn.bin",
+            "\(subdir)/model.json",
+            "\(subdir)/vocab.txt",
+            "\(subdir)/merges.txt",
+            "\(subdir)/qwen3_asr_mel.ncnn.param",
+            "\(subdir)/qwen3_asr_mel.ncnn.bin",
+            "\(subdir)/qwen3_asr_audio_conv.ncnn.param",
+            "\(subdir)/qwen3_asr_audio_conv.ncnn.bin",
+            "\(subdir)/qwen3_asr_audio_encoder.ncnn.param",
+            "\(subdir)/qwen3_asr_audio_encoder.ncnn.bin",
+            "\(subdir)/qwen3_asr_text_embed.ncnn.param",
+            "\(subdir)/qwen3_asr_text_embed.ncnn.bin",
+            "\(subdir)/qwen3_asr_decoder.ncnn.param",
+            "\(subdir)/qwen3_asr_decoder.ncnn.bin",
+            "\(subdir)/qwen3_asr_lm_head.ncnn.param"
+        ]
+        let fm = FileManager.default
+        for rel in requiredFiles {
+            let fileURL = modelsDirectory.appendingPathComponent(rel, isDirectory: false)
+            guard let attrs = try? fm.attributesOfItem(atPath: fileURL.path),
+                  let size = attrs[.size] as? NSNumber,
+                  size.int64Value > 0
+            else {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Verifies that all `ncnn` text SLM weights and BPE files for `subdir` (`qwen3-0.6b-int8`, `qwen3.5-2b-int8`, or `qwen3.5-4b-int8`) exist and are non-empty under `modelsDirectory`.
+    public static func hasCompleteNcnnSlmBundle(
+        at modelsDirectory: URL,
+        subdir: String
+    ) -> Bool {
+        guard !subdir.isEmpty else { return false }
+        let prefix: String
+        switch subdir {
+        case "qwen3-0.6b-int8":
+            prefix = "qwen3"
+        case "qwen3.5-2b-int8":
+            prefix = "qwen3.5_2b"
+        case "qwen3.5-4b-int8":
+            prefix = "qwen3.5_4b"
+        default:
+            prefix = subdir
+                .replacingOccurrences(of: "-int8", with: "")
+                .replacingOccurrences(of: "-", with: "_")
+        }
+        let requiredFiles = [
+            "\(subdir)/model.json",
+            "\(subdir)/vocab.txt",
+            "\(subdir)/merges.txt",
+            "\(subdir)/\(prefix)_embed_token.ncnn.param",
+            "\(subdir)/\(prefix)_embed_token.ncnn.bin",
+            "\(subdir)/\(prefix)_decoder.ncnn.param",
+            "\(subdir)/\(prefix)_decoder.ncnn.bin",
+            "\(subdir)/\(prefix)_proj_out.ncnn.param"
+        ]
+        let fm = FileManager.default
+        for rel in requiredFiles {
+            let fileURL = modelsDirectory.appendingPathComponent(rel, isDirectory: false)
+            guard let attrs = try? fm.attributesOfItem(atPath: fileURL.path),
+                  let size = attrs[.size] as? NSNumber,
+                  size.int64Value > 0
+            else {
+                return false
+            }
+        }
+        return true
+    }
+
     /// Auto-resolves the local `ncnn` model bundle across `VOXFLOW_MODELS_DIR`, `~/Library/Application Support/VoxFlow/models`, `/Library/Application Support/VoxFlow/models`, app bundle resources, and repository `models/`.
     public static func resolveNcnnModelsDirectory(
         explicitDirectory: URL? = nil,
@@ -766,6 +867,15 @@ public final class CoreMLANERunner: @unchecked Sendable {
             return candidate
         }
         for candidate in candidates where hasCompleteNcnnASRBundle(at: candidate) {
+            return candidate
+        }
+        for candidate in candidates where
+            hasCompleteQwen3AsrBundle(at: candidate, subdir: "qwen3-asr-0.6b-int8")
+            || hasCompleteQwen3AsrBundle(at: candidate, subdir: "qwen3-asr-1.7b-int8")
+            || hasCompleteNcnnSlmBundle(at: candidate, subdir: "qwen3.5-2b-int8")
+            || hasCompleteNcnnSlmBundle(at: candidate, subdir: "qwen3.5-4b-int8")
+            || hasCompleteNcnnSlmBundle(at: candidate, subdir: "qwen3-0.6b-int8")
+        {
             return candidate
         }
         return nil
@@ -1030,7 +1140,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
         }
     }
 
-    /// Path A Streaming ASR callback (`VfStreamPushPcmFn`): buffers zero-drop PCM while `aned` warms up, then runs sliding-window CoreML ANE (`<= 7.5 s` bucket 128), `ncnn` Bilingual Zipformer, or On-Device `SFSpeechRecognizer`.
+    /// Path A Streaming ASR callback (`VfStreamPushPcmFn`): buffers zero-drop PCM while `aned` warms up, then runs sliding-window CoreML ANE (`<= 7.5 s` bucket 128), `ncnn` (`SenseVoiceSmall`, `StreamingZipformer`, or `Qwen3-ASR`), or On-Device `SFSpeechRecognizer`.
     public func pushStreamingPCM(pcm: UnsafeBufferPointer<Float>, sampleRateHz: UInt32) -> String {
         guard !pcm.isEmpty else { return "" }
         let asrOverride = debugStateBox.withLock { $0.asrModelOverrideRaw }
@@ -1051,17 +1161,24 @@ public final class CoreMLANERunner: @unchecked Sendable {
                 return latestPartialText
             }
 
-            if asrOverride == 2 || asrOverride == 3 {
+            if asrOverride == 2 || asrOverride == 3 || asrOverride == 5 || asrOverride == 6 {
                 if let handle = ensureMultilingualASRLocked(forceNcnn: true) {
-                    _ = vf_multilingual_asr_set_model_choice(handle, asrOverride)
+                    let setRc = vf_multilingual_asr_set_model_choice(handle, asrOverride)
+                    if setRc != Int32(VF_OK.rawValue) {
+                        vf_clear_last_error()
+                    }
                     publishRuntimeStatusLocked(.ncnnSIMD)
-                    let partial = pushToMultilingualASRLocked(
-                        handle: handle,
-                        pcm: pcm,
-                        sampleRateHz: sampleRateHz
-                    )
-                    if !partial.isEmpty {
-                        latestPartialText = partial
+                    if setRc == Int32(VF_OK.rawValue) {
+                        let partial = pushToMultilingualASRLocked(
+                            handle: handle,
+                            pcm: pcm,
+                            sampleRateHz: sampleRateHz
+                        )
+                        if !partial.isEmpty {
+                            latestPartialText = partial
+                        }
+                    } else {
+                        accumulatedSegmentPCM.append(contentsOf: normalized)
                     }
                     return latestPartialText
                 }
@@ -1189,7 +1306,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
         }
     }
 
-    /// Path B Final Utterance ASR callback (`VfFinalTranscribeFn`): runs CoreML ANE `SenseVoiceSmall_int8.mlmodelc`, `ncnn` `SenseVoiceSmall` / `StreamingZipformer`, or On-Device `SFSpeechRecognizer`.
+    /// Path B Final Utterance ASR callback (`VfFinalTranscribeFn`): runs CoreML ANE `SenseVoiceSmall_int8.mlmodelc`, `ncnn` (`SenseVoiceSmall`, `StreamingZipformer`, or `Qwen3-ASR`), or On-Device `SFSpeechRecognizer`.
     public func transcribeFinalUtterance() -> String {
         let startNs = DispatchTime.now().uptimeNanoseconds
         let asrOverride = debugStateBox.withLock { $0.asrModelOverrideRaw }
@@ -1217,9 +1334,16 @@ public final class CoreMLANERunner: @unchecked Sendable {
                 return (resolved, Self.asrBackendLabel(forOverrideRaw: asrOverride, isMockOverride: true))
             }
 
-            if asrOverride == 2 || asrOverride == 3 {
+            if asrOverride == 2 || asrOverride == 3 || asrOverride == 5 || asrOverride == 6 {
                 if let handle = multilingualASRHandle ?? ensureMultilingualASRLocked(forceNcnn: true) {
-                    _ = vf_multilingual_asr_set_model_choice(handle, asrOverride)
+                    let setRc = vf_multilingual_asr_set_model_choice(handle, asrOverride)
+                    if setRc != Int32(VF_OK.rawValue) {
+                        vf_clear_last_error()
+                        if asrOverride == 5 || asrOverride == 6 {
+                            accumulatedSegmentPCM.removeAll(keepingCapacity: true)
+                            return ("", "\(Self.ncnnASRBackendLabel(forChoiceRaw: asrOverride)) Not Installed")
+                        }
+                    }
                     publishRuntimeStatusLocked(.ncnnSIMD)
                     if !accumulatedSegmentPCM.isEmpty {
                         let bufferedCopy = accumulatedSegmentPCM
@@ -1237,10 +1361,11 @@ public final class CoreMLANERunner: @unchecked Sendable {
                         fallbackPartial: latestPartialText
                     )
                     latestPartialText = resolved
-                    let label = (asrOverride == 3)
-                        ? "ncnn · Streaming Zipformer Bilingual"
-                        : "ncnn · SenseVoiceSmall-INT8"
-                    return (resolved, label)
+                    return (resolved, Self.ncnnASRBackendLabel(forChoiceRaw: asrOverride))
+                }
+                if asrOverride == 5 || asrOverride == 6 {
+                    accumulatedSegmentPCM.removeAll(keepingCapacity: true)
+                    return ("", "\(Self.ncnnASRBackendLabel(forChoiceRaw: asrOverride)) Not Installed")
                 }
             }
 
@@ -1359,7 +1484,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
         return outcome.text
     }
 
-    /// Stage 2 Neural Polish ANE callback (`VfNeuralPolishFn`): honors `qwenPolishModeRaw` and `qwenBackendOverrideRaw` across CoreML ANE `Qwen3-0.6B-LUT6`, `ncnn` `Qwen3-0.6B-INT8`, deterministic `FastPolishEngine`, and raw bypass.
+    /// Stage 2 Neural Polish ANE callback (`VfNeuralPolishFn`): honors `qwenPolishModeRaw` (`0..=3`) and `qwenBackendOverrideRaw` (`0..=5`) across CoreML ANE (`Qwen3-4B-LUT4`, `Qwen3-0.6B-LUT6`), `ncnn` (`Qwen3-0.6B-INT8`, `Qwen3.5-2B-INT8`, `Qwen3.5-4B-INT8`), deterministic `FastPolishEngine`, and raw bypass.
     public func polishTranscript(
         rawText: String,
         profileTag: UInt32,
@@ -1383,9 +1508,10 @@ public final class CoreMLANERunner: @unchecked Sendable {
             return ""
         }
 
-        let (qwenMode, qwenBackend) = debugStateBox.withLock {
+        let (qwenMode, rawQwenBackend) = debugStateBox.withLock {
             ($0.qwenPolishModeRaw, $0.qwenBackendOverrideRaw)
         }
+        let qwenBackend = rawQwenBackend <= 5 ? rawQwenBackend : 0
 
         if qwenMode == 2 {
             let ms = Double(DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000.0
@@ -1419,7 +1545,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
             }
         }
 
-        if qwenBackend == 2 {
+        if qwenBackend == 2 || qwenBackend == 4 || qwenBackend == 5 {
             guard shouldRunSLM else {
                 let ms = Double(DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000.0
                 recordPolishDiagnostics(
@@ -1429,20 +1555,21 @@ public final class CoreMLANERunner: @unchecked Sendable {
                 )
                 return ""
             }
-            let effectiveTag: UInt32 = (qwenMode == 1) ? 1 : 0
+            let effectiveModeTag: UInt32 = (qwenMode == 1) ? 1 : 0
             if let preview = Self.invokeNcnnPolishPreviewFFI(
                 modelsDirectory: ncnnModelsDirectory,
                 rawText: trimmedRaw,
                 profileTag: profileTag,
                 selectedText: selectedText,
-                qwenModeTag: effectiveTag
+                qwenModeTag: effectiveModeTag,
+                qwenBackendTag: qwenBackend
             ),
             !preview.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             {
                 let ms = Double(DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000.0
                 let usedSLM = (preview.tierRaw == 3)
                 recordPolishDiagnostics(
-                    engine: usedSLM ? "ncnn CPU · Qwen3-0.6B-INT8" : "ncnn · Tier-1 FastPolish",
+                    engine: usedSLM ? Self.ncnnSLMBackendLabel(forBackendRaw: qwenBackend) : "ncnn · Tier-1 FastPolish",
                     latencyMs: ms,
                     qwenOutput: usedSLM ? preview.text : nil
                 )
@@ -1465,27 +1592,38 @@ public final class CoreMLANERunner: @unchecked Sendable {
            hardwareProfile.supportsTier3SpeculativeSLM,
            Self.hostHasNeuralEngineComputeDevice
         {
-            let shouldBlockLoad = (profile == .selectedTextCommand) || (qwenMode == 1) || (qwenBackend == 1)
-            if let qwenEngine = resolveOrLoadQwenANEEngine(blockingForSelectionCommand: shouldBlockLoad) {
-                let maxTokens = (profile == .selectedTextCommand) ? 128 : 96
-                let budgetMs: UInt64 = (profile == .selectedTextCommand) ? 3_500 : 2_000
-                if let result = try? qwenEngine.rewrite(
-                    rawText: trimmedRaw,
-                    profile: profile,
-                    selectedText: selectedText,
-                    maxNewTokens: maxTokens,
-                    budgetMillis: budgetMs,
-                    useFrozenProfileState: true
-                ),
-                !result.text.isEmpty
-                {
-                    let ms = Double(DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000.0
-                    recordPolishDiagnostics(
-                        engine: "CoreML ANE · Qwen3-0.6B-LUT6",
-                        latencyMs: ms,
-                        qwenOutput: result.text
+            let shouldBlockLoad = (profile == .selectedTextCommand)
+                || (qwenMode == 1)
+                || (qwenBackend == 1)
+                || (qwenBackend == 3)
+            let candidateSpecs = preferredCoreMLQwenSpecs(forBackendRaw: qwenBackend)
+            for spec in candidateSpecs {
+                if let qwenEngine = resolveOrLoadQwenANEEngine(
+                    spec: spec,
+                    blockingForSelectionCommand: shouldBlockLoad
+                ) {
+                    let (maxTokens, budgetMs) = Self.coreMLQwenLimits(
+                        for: spec,
+                        profile: profile,
+                        isDebugEvaluation: false
                     )
-                    return result.text
+                    if let result = try? qwenEngine.rewrite(
+                        rawText: trimmedRaw,
+                        profile: profile,
+                        selectedText: selectedText,
+                        maxNewTokens: maxTokens,
+                        budgetMillis: budgetMs
+                    ),
+                    !result.text.isEmpty
+                    {
+                        let ms = Double(DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000.0
+                        recordPolishDiagnostics(
+                            engine: spec.displayName,
+                            latencyMs: ms,
+                            qwenOutput: result.text
+                        )
+                        return result.text
+                    }
                 }
             }
         }
@@ -1498,6 +1636,28 @@ public final class CoreMLANERunner: @unchecked Sendable {
                 qwenOutput: nil
             )
             return ""
+        }
+
+        if qwenBackend == 0,
+           speechOverride == nil,
+           let preview = Self.invokeNcnnPolishPreviewFFI(
+               modelsDirectory: ncnnModelsDirectory,
+               rawText: trimmedRaw,
+               profileTag: profileTag,
+               selectedText: selectedText,
+               qwenModeTag: (qwenMode == 1) ? 1 : 0,
+               qwenBackendTag: 0
+           ),
+           !preview.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            let ms = Double(DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000.0
+            let usedSLM = (preview.tierRaw == 3)
+            recordPolishDiagnostics(
+                engine: usedSLM ? Self.ncnnSLMBackendLabel(forBackendRaw: 0, modelsDirectory: ncnnModelsDirectory) : "ncnn · Tier-1 FastPolish",
+                latencyMs: ms,
+                qwenOutput: usedSLM ? preview.text : nil
+            )
+            return preview.text
         }
 
         let fallbackOut: (text: String, engine: String) = aneSerialQueue.sync {
@@ -1546,7 +1706,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
         return fallbackOut.text
     }
 
-    /// Re-evaluates `16 kHz` mono PCM samples under an isolated ASR model and Qwen3-0.6B configuration without mutating active IME session state.
+    /// Re-evaluates `16 kHz` mono PCM samples under an isolated ASR model (`0..=6`) and Qwen SLM configuration (`0..=5`) without mutating active IME session state.
     public func evaluateSamplesForDebug(
         samples16k: [Float],
         asrModelRaw: UInt32,
@@ -1563,9 +1723,9 @@ public final class CoreMLANERunner: @unchecked Sendable {
         asrLatencyMs: Double,
         polishLatencyMs: Double
     ) {
-        let clampedASR = asrModelRaw <= 4 ? asrModelRaw : 0
+        let clampedASR = asrModelRaw <= 6 ? asrModelRaw : 0
         let clampedQwenMode = qwenModeRaw <= 3 ? qwenModeRaw : 0
-        let clampedQwenBackend = qwenBackendRaw <= 2 ? qwenBackendRaw : 0
+        let clampedQwenBackend = qwenBackendRaw <= 5 ? qwenBackendRaw : 0
 
         let asrStartNs = DispatchTime.now().uptimeNanoseconds
         let asrResult = evaluateIsolatedASRForDebug(
@@ -1645,20 +1805,21 @@ public final class CoreMLANERunner: @unchecked Sendable {
             )
         }
 
-        if clampedQwenBackend == 2 {
-            let effectiveTag: UInt32 = (clampedQwenMode == 1) ? 1 : 0
+        if clampedQwenBackend == 2 || clampedQwenBackend == 4 || clampedQwenBackend == 5 {
+            let effectiveModeTag: UInt32 = (clampedQwenMode == 1) ? 1 : 0
             if let preview = Self.invokeNcnnPolishPreviewFFI(
                 modelsDirectory: ncnnModelsDirectory,
                 rawText: rawTranscript,
                 profileTag: profileTag,
                 selectedText: selectedText,
-                qwenModeTag: effectiveTag
+                qwenModeTag: effectiveModeTag,
+                qwenBackendTag: clampedQwenBackend
             ),
             !preview.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             {
                 let polishMs = Double(DispatchTime.now().uptimeNanoseconds &- polishStartNs) / 1_000_000.0
                 let engineLabel = (preview.tierRaw == 3)
-                    ? "ncnn CPU · Qwen3-0.6B-INT8"
+                    ? Self.ncnnSLMBackendLabel(forBackendRaw: clampedQwenBackend)
                     : "ncnn · Tier-1 FastPolish"
                 return (
                     rawTranscript: rawTranscript,
@@ -1687,32 +1848,41 @@ public final class CoreMLANERunner: @unchecked Sendable {
         if #available(macOS 15.0, *),
            allowCoreMLQwen,
            hardwareProfile.supportsTier3SpeculativeSLM,
-           Self.hostHasNeuralEngineComputeDevice,
-           let qwenEngine = resolveOrLoadQwenANEEngine(blockingForSelectionCommand: true)
+           Self.hostHasNeuralEngineComputeDevice
         {
             let profile = ANEPolishProfile(rawValue: profileTag) ?? .proseDocument
-            let maxTokens = (profile == .selectedTextCommand) ? 128 : 96
-            let budgetMs: UInt64 = (profile == .selectedTextCommand) ? 3_500 : 2_500
-            if let rewritten = try? qwenEngine.rewrite(
-                rawText: rawTranscript,
-                profile: profile,
-                selectedText: selectedText,
-                maxNewTokens: maxTokens,
-                budgetMillis: budgetMs,
-                useFrozenProfileState: true
-            ),
-            !rewritten.text.isEmpty
-            {
-                let polishMs = Double(DispatchTime.now().uptimeNanoseconds &- polishStartNs) / 1_000_000.0
-                return (
-                    rawTranscript: rawTranscript,
-                    deterministicText: deterministicText,
-                    finalText: rewritten.text,
-                    asrBackendUsed: asrResult.backendUsed,
-                    polishEngineUsed: "CoreML ANE · Qwen3-0.6B-LUT6",
-                    asrLatencyMs: asrLatencyMs,
-                    polishLatencyMs: polishMs
-                )
+            let candidateSpecs = preferredCoreMLQwenSpecs(forBackendRaw: clampedQwenBackend)
+            for spec in candidateSpecs {
+                if let qwenEngine = resolveOrLoadQwenANEEngine(
+                    spec: spec,
+                    blockingForSelectionCommand: true
+                ) {
+                    let (maxTokens, budgetMs) = Self.coreMLQwenLimits(
+                        for: spec,
+                        profile: profile,
+                        isDebugEvaluation: true
+                    )
+                    if let rewritten = try? qwenEngine.rewrite(
+                        rawText: rawTranscript,
+                        profile: profile,
+                        selectedText: selectedText,
+                        maxNewTokens: maxTokens,
+                        budgetMillis: budgetMs
+                    ),
+                    !rewritten.text.isEmpty
+                    {
+                        let polishMs = Double(DispatchTime.now().uptimeNanoseconds &- polishStartNs) / 1_000_000.0
+                        return (
+                            rawTranscript: rawTranscript,
+                            deterministicText: deterministicText,
+                            finalText: rewritten.text,
+                            asrBackendUsed: asrResult.backendUsed,
+                            polishEngineUsed: spec.displayName,
+                            asrLatencyMs: asrLatencyMs,
+                            polishLatencyMs: polishMs
+                        )
+                    }
+                }
             }
         }
         #endif
@@ -1723,13 +1893,14 @@ public final class CoreMLANERunner: @unchecked Sendable {
                rawText: rawTranscript,
                profileTag: profileTag,
                selectedText: selectedText,
-               qwenModeTag: (clampedQwenMode == 1) ? 1 : 0
+               qwenModeTag: (clampedQwenMode == 1) ? 1 : 0,
+               qwenBackendTag: 0
            ),
            !preview.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         {
             let polishMs = Double(DispatchTime.now().uptimeNanoseconds &- polishStartNs) / 1_000_000.0
             let engineLabel = (preview.tierRaw == 3)
-                ? "ncnn CPU · Qwen3-0.6B-INT8"
+                ? Self.ncnnSLMBackendLabel(forBackendRaw: 0, modelsDirectory: ncnnModelsDirectory)
                 : "ncnn · Tier-1 FastPolish"
             return (
                 rawTranscript: rawTranscript,
@@ -1754,18 +1925,121 @@ public final class CoreMLANERunner: @unchecked Sendable {
         )
     }
 
+    /// True when `spec` is installed in any CoreML ANE search root visible to this runner (`modelDirectory` or `~/Library/Application Support/VoxFlow/models/coreml-ane`).
     @available(macOS 15.0, *)
-    private func scheduleQwenANELoadIfAvailable(at directory: URL) {
-        guard speechOverride == nil,
+    public func hasInstalledCoreMLQwenBundle(spec: QwenANEModelSpec) -> Bool {
+        resolveCoreMLQwenRootDirectory(for: spec) != nil
+    }
+
+    @available(macOS 15.0, *)
+    private func candidateCoreMLQwenRootDirectories() -> [URL] {
+        var candidates: [URL] = []
+        let primaryDir = aneSerialQueue.sync { activeModelDirectoryLocked() }
+        candidates.append(primaryDir)
+
+        if let explicitNcnn = debugStateBox.withLock({ $0.explicitNcnnModelsDirectory }) {
+            candidates.append(explicitNcnn.appendingPathComponent("coreml-ane", isDirectory: true))
+        }
+
+        if explicitModelDirectory == nil {
+            candidates.append(Self.defaultUserDownloadedCoreMLDirectory())
+            if let userSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+                candidates.append(
+                    userSupport
+                        .appendingPathComponent("VoxFlow", isDirectory: true)
+                        .appendingPathComponent("CoreMLModels", isDirectory: true)
+                )
+            }
+            if let resolvedNcnn = ncnnModelsDirectory {
+                candidates.append(resolvedNcnn.appendingPathComponent("coreml-ane", isDirectory: true))
+            }
+        }
+
+        var unique: [URL] = []
+        var seenPaths = Set<String>()
+        for candidate in candidates {
+            let norm = candidate.standardizedFileURL.path
+            if seenPaths.insert(norm).inserted {
+                unique.append(candidate)
+            }
+        }
+        return unique
+    }
+
+    @available(macOS 15.0, *)
+    private func resolveCoreMLQwenRootDirectory(for spec: QwenANEModelSpec) -> URL? {
+        for candidate in candidateCoreMLQwenRootDirectories()
+            where CoreMLQwenANEEngine.hasCompleteBundle(at: candidate, spec: spec)
+        {
+            return candidate
+        }
+        return nil
+    }
+
+    @available(macOS 15.0, *)
+    private func preferredCoreMLQwenSpecs(forBackendRaw backendRaw: UInt32) -> [QwenANEModelSpec] {
+        switch backendRaw {
+        case 1:
+            return [.qwen3_0_6b]
+        case 3:
+            return [.qwen3_4b]
+        case 0:
+            var ordered: [QwenANEModelSpec] = []
+            if resolveCoreMLQwenRootDirectory(for: .qwen3_4b) != nil {
+                ordered.append(.qwen3_4b)
+            }
+            if resolveCoreMLQwenRootDirectory(for: .qwen3_0_6b) != nil {
+                ordered.append(.qwen3_0_6b)
+            }
+            return ordered
+        default:
+            return []
+        }
+    }
+
+    @available(macOS 15.0, *)
+    private static func coreMLQwenLimits(
+        for spec: QwenANEModelSpec,
+        profile: ANEPolishProfile,
+        isDebugEvaluation: Bool
+    ) -> (maxTokens: Int, budgetMillis: UInt64) {
+        if spec == .qwen3_4b {
+            let maxTok = (profile == .selectedTextCommand) ? 160 : 128
+            let budget: UInt64 = (profile == .selectedTextCommand) ? 6_000 : 4_500
+            return (maxTok, budget)
+        }
+        let maxTok = (profile == .selectedTextCommand) ? 128 : 96
+        let budget: UInt64 = (profile == .selectedTextCommand) ? 3_500 : (isDebugEvaluation ? 2_500 : 2_000)
+        return (maxTok, budget)
+    }
+
+    @available(macOS 15.0, *)
+    private func schedulePreferredQwenANELoadIfAvailable() {
+        if resolveCoreMLQwenRootDirectory(for: .qwen3_4b) != nil {
+            scheduleQwenANELoadIfAvailable(spec: .qwen3_4b)
+        } else if resolveCoreMLQwenRootDirectory(for: .qwen3_0_6b) != nil {
+            scheduleQwenANELoadIfAvailable(spec: .qwen3_0_6b)
+        }
+    }
+
+    @available(macOS 15.0, *)
+    private func scheduleQwenANELoadIfAvailable(spec: QwenANEModelSpec) {
+        guard (speechOverride == nil || explicitModelDirectory != nil),
               hardwareProfile.supportsTier3SpeculativeSLM,
               Self.hostHasNeuralEngineComputeDevice,
-              CoreMLQwenANEEngine.hasCompleteBundle(at: directory)
+              let rootDir = resolveCoreMLQwenRootDirectory(for: spec)
         else {
             return
         }
-        let shouldStart = qwenStateBox.withLock { state -> Bool in
-            guard state.engine == nil, !state.loading, !state.failed else { return false }
-            state.loading = true
+        let rootPath = rootDir.standardizedFileURL.path
+        let shouldStart = qwenStateBox.withLock { stateMap -> Bool in
+            var entry = stateMap[spec] ?? QwenSLMState()
+            guard entry.engine == nil, !entry.loading, entry.failedRootPath != rootPath else {
+                return false
+            }
+            entry.loading = true
+            entry.failedRootPath = nil
+            stateMap[spec] = entry
             return true
         }
         guard shouldStart else { return }
@@ -1776,49 +2050,57 @@ public final class CoreMLANERunner: @unchecked Sendable {
             guard let self else { return }
             do {
                 let loaded = try CoreMLQwenANEEngine(
-                    coremlRootDirectory: directory,
+                    coremlRootDirectory: rootDir,
+                    spec: spec,
                     computeUnits: units
                 )
-                self.qwenStateBox.withLock { state in
-                    state.engine = loaded
-                    state.loading = false
-                    state.failed = false
+                self.qwenStateBox.withLock { stateMap in
+                    var entry = stateMap[spec] ?? QwenSLMState()
+                    entry.engine = loaded
+                    entry.loading = false
+                    entry.failedRootPath = nil
+                    stateMap[spec] = entry
                 }
-                log.info("Loaded CoreML ANE Qwen3-0.6B-LUT6 SLM engine in background")
+                log.info("Loaded \(spec.displayName, privacy: .public) SLM engine in background")
             } catch {
-                self.qwenStateBox.withLock { state in
-                    state.loading = false
-                    state.failed = true
+                self.qwenStateBox.withLock { stateMap in
+                    var entry = stateMap[spec] ?? QwenSLMState()
+                    entry.loading = false
+                    entry.failedRootPath = rootPath
+                    stateMap[spec] = entry
                 }
-                log.error("Failed loading CoreML ANE Qwen3-0.6B-LUT6: \(error.localizedDescription, privacy: .public)")
+                log.error("Failed loading \(spec.displayName, privacy: .public): \(error.localizedDescription, privacy: .public)")
             }
         }
     }
 
     @available(macOS 15.0, *)
-    private func resolveOrLoadQwenANEEngine(blockingForSelectionCommand: Bool) -> CoreMLQwenANEEngine? {
-        let current = qwenStateBox.withLock { $0 }
+    private func resolveOrLoadQwenANEEngine(
+        spec: QwenANEModelSpec,
+        blockingForSelectionCommand: Bool
+    ) -> CoreMLQwenANEEngine? {
+        let current = qwenStateBox.withLock { $0[spec] ?? QwenSLMState() }
         if let ready = current.engine as? CoreMLQwenANEEngine {
             return ready
         }
-        if current.failed {
+        guard let rootDir = resolveCoreMLQwenRootDirectory(for: spec) else {
             return nil
         }
-        let dir = aneSerialQueue.sync { activeModelDirectoryLocked() }
-        guard CoreMLQwenANEEngine.hasCompleteBundle(at: dir) else {
+        let rootPath = rootDir.standardizedFileURL.path
+        if current.failedRootPath == rootPath {
             return nil
         }
         if !blockingForSelectionCommand {
-            scheduleQwenANELoadIfAvailable(at: dir)
+            scheduleQwenANELoadIfAvailable(spec: spec)
             return nil
         }
         if current.loading {
             slmLoaderQueue.sync {}
-            return qwenStateBox.withLock { QwenSLMHolder(engine: $0.engine) }.engine as? CoreMLQwenANEEngine
+            return qwenStateBox.withLock { QwenSLMHolder(engine: $0[spec]?.engine) }.engine as? CoreMLQwenANEEngine
         }
-        scheduleQwenANELoadIfAvailable(at: dir)
+        scheduleQwenANELoadIfAvailable(spec: spec)
         slmLoaderQueue.sync {}
-        return qwenStateBox.withLock { QwenSLMHolder(engine: $0.engine) }.engine as? CoreMLQwenANEEngine
+        return qwenStateBox.withLock { QwenSLMHolder(engine: $0[spec]?.engine) }.engine as? CoreMLQwenANEEngine
     }
 
     /// Builds a Kaldi-scaled (`x 32768.0`) `[1, N]` FP32 `MLMultiArray` padded to `SenseVoicePreprocessor` `RangeDims [3200, 480000]`.
@@ -2496,7 +2778,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
 
         #if arch(arm64)
         if #available(macOS 15.0, *) {
-            scheduleQwenANELoadIfAvailable(at: snapshot.dir)
+            schedulePreferredQwenANELoadIfAvailable()
         }
         #endif
     }
@@ -3048,15 +3330,10 @@ public final class CoreMLANERunner: @unchecked Sendable {
         editTaggerModels.removeAll()
         polishSLMModels.removeAll()
         if #available(macOS 15.0, *) {
-            let previousQwen = qwenStateBox.withLock { state -> QwenSLMHolder in
-                let old = state.engine
-                state.engine = nil
-                state.loading = false
-                state.failed = false
-                return QwenSLMHolder(engine: old)
-            }
-            if let qwen = previousQwen.engine as? CoreMLQwenANEEngine {
-                qwen.evictStates()
+            _ = qwenStateBox.withLock { stateMap -> QwenSLMMapHolder in
+                let oldEngines = stateMap.values.compactMap(\.engine)
+                stateMap.removeAll()
+                return QwenSLMMapHolder(engines: oldEngines)
             }
         }
         pingPongPools.removeAll()
@@ -3523,7 +3800,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
 
     private func refreshRuntimeStatusForOverride(_ overrideRaw: UInt32) {
         switch overrideRaw {
-        case 2, 3:
+        case 2, 3, 5, 6:
             publishRuntimeStatusLocked(.ncnnSIMD)
         case 4:
             publishRuntimeStatusLocked(.speechFrameworkFallback)
@@ -3602,6 +3879,43 @@ public final class CoreMLANERunner: @unchecked Sendable {
         }
     }
 
+    private static func ncnnASRBackendLabel(forChoiceRaw raw: UInt32) -> String {
+        switch raw {
+        case 3:
+            return "ncnn · Streaming Zipformer Bilingual"
+        case 5:
+            return "ncnn · Qwen3-ASR-0.6B-INT8"
+        case 6:
+            return "ncnn · Qwen3-ASR-1.7B-INT8"
+        default:
+            return "ncnn · SenseVoiceSmall-INT8"
+        }
+    }
+
+    private static func ncnnSLMBackendLabel(
+        forBackendRaw raw: UInt32,
+        modelsDirectory: URL? = nil
+    ) -> String {
+        switch raw {
+        case 4:
+            return "ncnn CPU · Qwen3.5-2B-INT8"
+        case 5:
+            return "ncnn CPU · Qwen3.5-4B-INT8"
+        case 0:
+            if let dir = modelsDirectory {
+                if hasCompleteNcnnSlmBundle(at: dir, subdir: "qwen3.5-4b-int8") {
+                    return "ncnn CPU · Qwen3.5-4B-INT8"
+                }
+                if hasCompleteNcnnSlmBundle(at: dir, subdir: "qwen3.5-2b-int8") {
+                    return "ncnn CPU · Qwen3.5-2B-INT8"
+                }
+            }
+            return "ncnn CPU · Qwen3-0.6B-INT8"
+        default:
+            return "ncnn CPU · Qwen3-0.6B-INT8"
+        }
+    }
+
     private static func asrBackendLabel(forOverrideRaw raw: UInt32, isMockOverride: Bool) -> String {
         let base: String
         switch raw {
@@ -3613,6 +3927,10 @@ public final class CoreMLANERunner: @unchecked Sendable {
             base = "ncnn · Streaming Zipformer Bilingual"
         case 4:
             base = "Apple On-Device Speech"
+        case 5:
+            base = "ncnn · Qwen3-ASR-0.6B-INT8"
+        case 6:
+            base = "ncnn · Qwen3-ASR-1.7B-INT8"
         default:
             base = "Auto · CoreML ANE SenseVoiceSmall-INT8"
         }
@@ -3780,13 +4098,19 @@ public final class CoreMLANERunner: @unchecked Sendable {
             }
         }
 
-        if asrModelRaw == 2 || asrModelRaw == 3 || asrModelRaw == 0 {
-            let targetChoice: UInt32 = (asrModelRaw == 3) ? 3 : 2
+        if asrModelRaw == 2 || asrModelRaw == 3 || asrModelRaw == 5 || asrModelRaw == 6 || asrModelRaw == 0 {
+            let targetChoice: UInt32
+            switch asrModelRaw {
+            case 3, 5, 6:
+                targetChoice = asrModelRaw
+            default:
+                targetChoice = 2
+            }
             if let ncnnTx = evaluateIsolatedNcnnASR(samples16k: samples16k, choiceRaw: targetChoice) {
-                let label = (targetChoice == 3)
-                    ? "ncnn · Streaming Zipformer Bilingual"
-                    : "ncnn · SenseVoiceSmall-INT8"
-                return (ncnnTx, label)
+                return (ncnnTx, Self.ncnnASRBackendLabel(forChoiceRaw: targetChoice))
+            }
+            if asrModelRaw == 5 || asrModelRaw == 6 {
+                return ("", "\(Self.ncnnASRBackendLabel(forChoiceRaw: targetChoice)) Not Installed")
             }
             if asrModelRaw == 2 || asrModelRaw == 3 {
                 return ("", "ncnn Models Not Installed")
@@ -3841,7 +4165,11 @@ public final class CoreMLANERunner: @unchecked Sendable {
             applyHotwordsLocked(handle: handle, json: hotwords)
         }
         _ = vf_multilingual_asr_reset(handle)
-        _ = vf_multilingual_asr_set_model_choice(handle, choiceRaw)
+        let setRc = vf_multilingual_asr_set_model_choice(handle, choiceRaw)
+        guard setRc == Int32(VF_OK.rawValue) else {
+            vf_clear_last_error()
+            return nil
+        }
 
         var latestPartial = ""
         let step = 4_800
@@ -3997,7 +4325,8 @@ public final class CoreMLANERunner: @unchecked Sendable {
         rawText: String,
         profileTag: UInt32,
         selectedText: String,
-        qwenModeTag: UInt32
+        qwenModeTag: UInt32,
+        qwenBackendTag: UInt32 = 2
     ) -> (text: String, tierRaw: UInt32, latencyMs: UInt64)? {
         let rawUTF8 = Array(rawText.utf8)
         let selUTF8 = Array(selectedText.utf8)
@@ -4015,7 +4344,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
                         selUTF8.withUnsafeBufferPointer { selSlice in
                             let rawPtr = rawSlice.baseAddress?.withMemoryRebound(to: CChar.self, capacity: rawSlice.count) { $0 }
                             let selPtr = selSlice.baseAddress?.withMemoryRebound(to: CChar.self, capacity: selSlice.count) { $0 }
-                            return vf_ncnn_polish_preview(
+                            return vf_ncnn_polish_preview_with_backend(
                                 dirPtr,
                                 rawPtr,
                                 rawSlice.count,
@@ -4023,6 +4352,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
                                 selPtr,
                                 selSlice.count,
                                 qwenModeTag,
+                                qwenBackendTag,
                                 outPtr,
                                 cap,
                                 &written,

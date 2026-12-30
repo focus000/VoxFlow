@@ -347,7 +347,7 @@ public final class VoxFlowCoordinator {
         {
             return buildInt
         }
-        return 111
+        return 112
     }
 
     nonisolated private static let modelAutoFetchGuard = OSAllocatedUnfairLock(initialState: false)
@@ -409,7 +409,7 @@ public final class VoxFlowCoordinator {
         }
     }
 
-    /// Runtime Qwen3-0.6B polish policy controlled from the Debug Inspector (`.auto` by default).
+    /// Runtime Qwen polish policy controlled from the Debug Inspector (`.auto` by default).
     public var debugQwenPolishMode: DebugQwenPolishMode = .auto {
         didSet {
             guard debugQwenPolishMode != oldValue else { return }
@@ -422,7 +422,17 @@ public final class VoxFlowCoordinator {
         }
     }
 
-    /// Runtime Qwen3-0.6B backend engine override controlled from the Debug Inspector (`.auto` by default).
+    /// Boolean projection backing the Debug Inspector `Qwen SLM` toggle (`true` when `.forceOn` or `.auto`; enabling sets `.forceOn` and disabling sets `.offDeterministic`).
+    public var isDebugQwenSwitchOn: Bool {
+        get {
+            debugQwenPolishMode == .forceOn || debugQwenPolishMode == .auto
+        }
+        set {
+            debugQwenPolishMode = newValue ? .forceOn : .offDeterministic
+        }
+    }
+
+    /// Runtime Qwen backend engine override controlled from the Debug Inspector (`.auto` by default).
     public var debugQwenBackendChoice: DebugQwenBackendChoice = .auto {
         didSet {
             guard debugQwenBackendChoice != oldValue else { return }
@@ -433,7 +443,7 @@ public final class VoxFlowCoordinator {
         }
     }
 
-    /// True whenever any ASR model, Qwen3-0.6B polish mode, or Qwen engine selector differs from `.auto`.
+    /// True whenever any ASR model, Qwen polish mode, or Qwen engine selector differs from `.auto`.
     public var hasActiveDebugOverrides: Bool {
         debugASRModelChoice != .auto || debugQwenPolishMode != .auto || debugQwenBackendChoice != .auto
     }
@@ -852,7 +862,7 @@ public final class VoxFlowCoordinator {
         syncCompanionWindowActivationPolicy()
     }
 
-    /// Restores ASR model, Qwen3-0.6B polish mode, and Qwen backend engine overrides to zero-config `.auto`.
+    /// Restores ASR model, Qwen polish mode, and Qwen backend engine overrides to zero-config `.auto`.
     public func resetDebugOverridesToAuto() {
         debugASRModelChoice = .auto
         debugQwenPolishMode = .auto
@@ -889,7 +899,16 @@ public final class VoxFlowCoordinator {
         }
     }
 
-    /// Re-runs any saved Anker Bean Raw WAV or Conditioned Pipeline WAV under the currently selected ASR model and Qwen3-0.6B settings, appending a `DebugABComparisonRun`.
+    /// Launches an on-demand atomic download for any optional ASR or Qwen SLM bundle from the Debug Inspector.
+    public func downloadOptionalModelBundleFromUI(_ bundle: DebugDownloadableModelBundle) {
+        let store = debugCaptureStore
+        let runner = aneRunner
+        Task { @MainActor in
+            _ = await store.downloadAndInstallOptionalBundle(bundle, aneRunner: runner)
+        }
+    }
+
+    /// Re-runs any saved Anker Bean Raw WAV or Conditioned Pipeline WAV under the currently selected ASR model and Qwen SLM settings, appending a `DebugABComparisonRun`.
     @discardableResult
     public func reprocessDebugRecord(
         _ recordID: UUID,

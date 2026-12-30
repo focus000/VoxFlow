@@ -358,13 +358,14 @@ public final class VoxCoreSession: @unchecked Sendable {
         return shadowQwenPolishMode
     }
 
-    /// Evaluates `FastPolishEngine` and optional `ncnn Qwen3-0.6B-INT8` under `qwenMode` via `vf_ncnn_polish_preview`, retrying dynamically on `VF_ERR_BUFFER_TOO_SMALL`.
+    /// Evaluates `FastPolishEngine` and optional `ncnn` Qwen SLM (`0.6B`, `2B`, or `4B`) under `qwenMode` and `qwenBackend` via `vf_ncnn_polish_preview_with_backend`, retrying dynamically on `VF_ERR_BUFFER_TOO_SMALL`.
     public static func previewNcnnPolish(
         modelsDirectory: URL?,
         rawText: String,
         profileTag: UInt32,
         selectedText: String = "",
-        qwenMode: DebugQwenPolishMode
+        qwenMode: DebugQwenPolishMode,
+        qwenBackend: DebugQwenBackendChoice = .ncnnQwenInt8
     ) -> (text: String, tier: DebugPolishTierTag, latencyMs: UInt64)? {
         let rawUTF8 = Array(rawText.utf8)
         let selectedUTF8 = Array(selectedText.utf8)
@@ -382,7 +383,7 @@ public final class VoxCoreSession: @unchecked Sendable {
                         selectedUTF8.withUnsafeBufferPointer { selSlice in
                             let rawPtr = rawSlice.baseAddress?.withMemoryRebound(to: CChar.self, capacity: rawSlice.count) { $0 }
                             let selPtr = selSlice.baseAddress?.withMemoryRebound(to: CChar.self, capacity: selSlice.count) { $0 }
-                            return vf_ncnn_polish_preview(
+                            return vf_ncnn_polish_preview_with_backend(
                                 dirPtr,
                                 rawPtr,
                                 rawSlice.count,
@@ -390,6 +391,7 @@ public final class VoxCoreSession: @unchecked Sendable {
                                 selPtr,
                                 selSlice.count,
                                 qwenMode.rawValue,
+                                qwenBackend.rawValue,
                                 outPtr,
                                 cap,
                                 &written,

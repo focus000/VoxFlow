@@ -291,6 +291,29 @@ public final class QwenBPETokenizer: Sendable {
         return symbols
     }
 
+    private static func isUnicodeLetterScalar(_ scalar: UnicodeScalar) -> Bool {
+        switch scalar.properties.generalCategory {
+        case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter:
+            return true
+        default:
+            return scalar.properties.isAlphabetic
+        }
+    }
+
+    private static func decodeLeadingScalar(from bytes: [UInt8], at index: Int) -> (scalar: UnicodeScalar?, length: Int) {
+        let n = bytes.count
+        guard index < n else { return (nil, 0) }
+        let step = min(n - index, utf8SequenceLength(bytes[index]))
+        var iter = bytes[index..<(index + step)].makeIterator()
+        var utf8Parser = UTF8()
+        switch utf8Parser.decode(&iter) {
+        case .scalarValue(let scalar):
+            return (scalar, step)
+        case .emptyInput, .error:
+            return (nil, max(1, step))
+        }
+    }
+
     private static func pretokenizeChunks(_ text: String) -> [String] {
         let bytes = Array(text.utf8)
         var chunks: [String] = []
@@ -330,16 +353,18 @@ public final class QwenBPETokenizer: Sendable {
                     continue
                 }
                 if nxt >= 0x80 {
-                    let start = i
-                    i += 1
-                    var scalars = 0
-                    while i < n && bytes[i] >= 0x80 && scalars < 8 {
-                        let step = utf8SequenceLength(bytes[i])
-                        i = min(n, i + step)
-                        scalars += 1
+                    let (firstScalar, firstLen) = decodeLeadingScalar(from: bytes, at: i + 1)
+                    if let firstScalar, isUnicodeLetterScalar(firstScalar) {
+                        let start = i
+                        i += 1 + firstLen
+                        while i < n && bytes[i] >= 0x80 {
+                            let (nextScalar, nextLen) = decodeLeadingScalar(from: bytes, at: i)
+                            guard let nextScalar, isUnicodeLetterScalar(nextScalar) else { break }
+                            i += nextLen
+                        }
+                        chunks.append(String(decoding: bytes[start..<i], as: UTF8.self))
+                        continue
                     }
-                    chunks.append(String(decoding: bytes[start..<i], as: UTF8.self))
-                    continue
                 }
             }
             if isAlpha(c) {
@@ -361,11 +386,14 @@ public final class QwenBPETokenizer: Sendable {
             }
             if c >= 0x80 {
                 let start = i
-                var scalars = 0
-                while i < n && bytes[i] >= 0x80 && scalars < 8 {
-                    let step = utf8SequenceLength(bytes[i])
-                    i = min(n, i + step)
-                    scalars += 1
+                let (firstScalar, firstLen) = decodeLeadingScalar(from: bytes, at: i)
+                i += max(1, firstLen)
+                if let firstScalar, isUnicodeLetterScalar(firstScalar) {
+                    while i < n && bytes[i] >= 0x80 {
+                        let (nextScalar, nextLen) = decodeLeadingScalar(from: bytes, at: i)
+                        guard let nextScalar, isUnicodeLetterScalar(nextScalar) else { break }
+                        i += nextLen
+                    }
                 }
                 chunks.append(String(decoding: bytes[start..<i], as: UTF8.self))
                 continue
@@ -385,42 +413,98 @@ public final class QwenBPETokenizer: Sendable {
     }
 }
 
-/// Stateful macOS 15+ Apple Neural Engine runner for `anemll-Qwen-Qwen3-0.6B-ctx512_0.3.4` (`LUT6` multifunction `prefill` + `infer` with frozen 64-token `MLState` system-prompt snapshots).
+/// Model architecture and bundle layout descriptor for multi-chunk CoreML Apple Neural Engine Qwen3 SLMs.
+public struct QwenANEModelSpec: Sendable, Equatable, Hashable {
+    public let subdirectoryName: String
+    public let displayName: String
+    public let contextLength: Int
+    public let ffnChunkNames: [String]
+    public let lmHeadName: String
+    public let enableHomophoneCorrection: Bool
+
+    public init(
+        subdirectoryName: String,
+        displayName: String,
+        contextLength: Int,
+        ffnChunkNames: [String],
+        lmHeadName: String,
+        enableHomophoneCorrection: Bool
+    ) {
+        self.subdirectoryName = subdirectoryName
+        self.displayName = displayName
+        self.contextLength = contextLength
+        self.ffnChunkNames = ffnChunkNames
+        self.lmHeadName = lmHeadName
+        self.enableHomophoneCorrection = enableHomophoneCorrection
+    }
+
+    /// Single-chunk `anemll-Qwen-Qwen3-0.6B-ctx512_0.3.4` (`LUT6`, `ctx512`, conservative disfluency cleanup).
+    public static let qwen3_0_6b = QwenANEModelSpec(
+        subdirectoryName: "qwen3-0.6b-ane",
+        displayName: "CoreML ANE · Qwen3-0.6B-LUT6",
+        contextLength: 512,
+        ffnChunkNames: ["qwen_FFN_PF_lut6_chunk_01of01.mlmodelc"],
+        lmHeadName: "qwen_lm_head_lut6.mlmodelc",
+        enableHomophoneCorrection: false
+    )
+
+    /// Two-chunk `anemll-Qwen3-4B-ctx1024_0.3.0` (`LUT4` FFN + `LUT8` LM head, `ctx1024`, ASR homophone & technical-term correction).
+    public static let qwen3_4b = QwenANEModelSpec(
+        subdirectoryName: "qwen3-4b-ane",
+        displayName: "CoreML ANE · Qwen3-4B-LUT4",
+        contextLength: 1_024,
+        ffnChunkNames: [
+            "qwen_FFN_PF_lut4_chunk_01of02.mlmodelc",
+            "qwen_FFN_PF_lut4_chunk_02of02.mlmodelc"
+        ],
+        lmHeadName: "qwen_lm_head_lut8.mlmodelc",
+        enableHomophoneCorrection: true
+    )
+
+    /// Required non-empty files relative to `coremlRootDirectory` for a complete CoreML ANE Qwen3 bundle.
+    public var requiredRelativeFiles: [String] {
+        var files: [String] = [
+            "\(subdirectoryName)/vocab.json",
+            "\(subdirectoryName)/merges.txt"
+        ]
+        let bundles = ["qwen_embeddings.mlmodelc"] + ffnChunkNames + [lmHeadName]
+        for bundle in bundles {
+            files.append("\(subdirectoryName)/\(bundle)/coremldata.bin")
+            files.append("\(subdirectoryName)/\(bundle)/model.mil")
+            files.append("\(subdirectoryName)/\(bundle)/weights/weight.bin")
+        }
+        return files
+    }
+}
+
+/// Stateful macOS 15+ Apple Neural Engine runner supporting single-chunk `Qwen3-0.6B-LUT6` and multi-chunk `Qwen3-4B-LUT4` (`prefill` + `infer`) with isolated per-call `MLState`.
 @available(macOS 15.0, *)
 public final class CoreMLQwenANEEngine: @unchecked Sendable {
-    public static let subdirectoryName = "qwen3-0.6b-ane"
-    public static let contextLength = 512
+    public static let subdirectoryName = QwenANEModelSpec.qwen3_0_6b.subdirectoryName
+    public static let contextLength = QwenANEModelSpec.qwen3_0_6b.contextLength
     public static let prefillBatchSize = 64
     public static let hiddenDim = 1_024
     public static let splitLMHeadChunks = 16
     public static let chunkVocabSize = 9_496
     public static let totalVocabSize = 151_936
 
-    public static let requiredRelativeFiles: [String] = [
-        "qwen3-0.6b-ane/vocab.json",
-        "qwen3-0.6b-ane/merges.txt",
-        "qwen3-0.6b-ane/qwen_embeddings.mlmodelc/coremldata.bin",
-        "qwen3-0.6b-ane/qwen_embeddings.mlmodelc/model.mil",
-        "qwen3-0.6b-ane/qwen_embeddings.mlmodelc/weights/weight.bin",
-        "qwen3-0.6b-ane/qwen_FFN_PF_lut6_chunk_01of01.mlmodelc/coremldata.bin",
-        "qwen3-0.6b-ane/qwen_FFN_PF_lut6_chunk_01of01.mlmodelc/model.mil",
-        "qwen3-0.6b-ane/qwen_FFN_PF_lut6_chunk_01of01.mlmodelc/weights/weight.bin",
-        "qwen3-0.6b-ane/qwen_lm_head_lut6.mlmodelc/coremldata.bin",
-        "qwen3-0.6b-ane/qwen_lm_head_lut6.mlmodelc/model.mil",
-        "qwen3-0.6b-ane/qwen_lm_head_lut6.mlmodelc/weights/weight.bin"
-    ]
+    public static let requiredRelativeFiles: [String] = QwenANEModelSpec.qwen3_0_6b.requiredRelativeFiles
+
+    private struct FFNChunkModels {
+        let prefill: MLModel
+        let infer: MLModel
+    }
 
     private static let fp16ZeroBits: UInt16 = 0x0000
     private static let fp16NegInfBits: UInt16 = 0xFC00
 
+    public let spec: QwenANEModelSpec
     public let bundleDirectory: URL
     public let tokenizer: QwenBPETokenizer
 
     private let embedModel: MLModel
-    private let prefillModel: MLModel
-    private let inferModel: MLModel
+    private let ffnChunks: [FFNChunkModels]
     private let lmHeadModel: MLModel
-    private let newlineTokenID: Int32
 
     private let prefillInputIDs64: MLMultiArray
     private let prefillPositionIDs64: MLMultiArray
@@ -435,12 +519,22 @@ public final class CoreMLQwenANEEngine: @unchecked Sendable {
     private let executionLock = NSLock()
     private var fp32ChunkScratch: [Float]
     private var stridedU16Scratch: [UInt16]
-    private var frozenProfileStates: [ANEPolishProfile: MLState] = [:]
 
     /// Verifies that all compiled `.mlmodelc` weights and BPE files for `qwen3-0.6b-ane` exist under `coremlRootDirectory`.
     public static func hasCompleteBundle(at coremlRootDirectory: URL) -> Bool {
+        hasCompleteBundle(at: coremlRootDirectory, spec: .qwen3_0_6b)
+    }
+
+    /// Verifies that all compiled `.mlmodelc` weights and BPE files for `spec` exist and are non-empty under `coremlRootDirectory`.
+    public static func hasCompleteBundle(
+        at coremlRootDirectory: URL,
+        spec: QwenANEModelSpec
+    ) -> Bool {
+        guard !spec.ffnChunkNames.isEmpty, spec.contextLength >= prefillBatchSize else {
+            return false
+        }
         let fm = FileManager.default
-        for rel in requiredRelativeFiles {
+        for rel in spec.requiredRelativeFiles {
             let url = coremlRootDirectory.appendingPathComponent(rel, isDirectory: false)
             guard let attrs = try? fm.attributesOfItem(atPath: url.path),
                   let size = attrs[.size] as? NSNumber,
@@ -452,8 +546,30 @@ public final class CoreMLQwenANEEngine: @unchecked Sendable {
         return true
     }
 
-    public init(coremlRootDirectory: URL, computeUnits: MLComputeUnits = .cpuAndNeuralEngine) throws {
-        let qwenDir = coremlRootDirectory.appendingPathComponent(Self.subdirectoryName, isDirectory: true)
+    public convenience init(
+        coremlRootDirectory: URL,
+        computeUnits: MLComputeUnits = .cpuAndNeuralEngine
+    ) throws {
+        try self.init(
+            coremlRootDirectory: coremlRootDirectory,
+            spec: .qwen3_0_6b,
+            computeUnits: computeUnits
+        )
+    }
+
+    public init(
+        coremlRootDirectory: URL,
+        spec: QwenANEModelSpec,
+        computeUnits: MLComputeUnits = .cpuAndNeuralEngine
+    ) throws {
+        guard !spec.ffnChunkNames.isEmpty, spec.contextLength >= Self.prefillBatchSize else {
+            throw NSError(
+                domain: "com.voxflow.coreml.qwen",
+                code: -15,
+                userInfo: [NSLocalizedDescriptionKey: "Invalid QwenANEModelSpec chunk list or contextLength"]
+            )
+        }
+        let qwenDir = coremlRootDirectory.appendingPathComponent(spec.subdirectoryName, isDirectory: true)
         let loadedTokenizer = try QwenBPETokenizer(directory: qwenDir)
 
         let baseCfg = MLModelConfiguration()
@@ -468,45 +584,45 @@ public final class CoreMLQwenANEEngine: @unchecked Sendable {
         inferCfg.functionName = "infer"
 
         let embedURL = qwenDir.appendingPathComponent("qwen_embeddings.mlmodelc", isDirectory: true)
-        let ffnURL = qwenDir.appendingPathComponent("qwen_FFN_PF_lut6_chunk_01of01.mlmodelc", isDirectory: true)
-        let lmHeadURL = qwenDir.appendingPathComponent("qwen_lm_head_lut6.mlmodelc", isDirectory: true)
+        var loadedChunks: [FFNChunkModels] = []
+        loadedChunks.reserveCapacity(spec.ffnChunkNames.count)
+        for chunkName in spec.ffnChunkNames {
+            let chunkURL = qwenDir.appendingPathComponent(chunkName, isDirectory: true)
+            let prefill = try MLModel(contentsOf: chunkURL, configuration: prefillCfg)
+            let infer = try MLModel(contentsOf: chunkURL, configuration: inferCfg)
+            loadedChunks.append(FFNChunkModels(prefill: prefill, infer: infer))
+        }
+        let lmHeadURL = qwenDir.appendingPathComponent(spec.lmHeadName, isDirectory: true)
 
+        self.spec = spec
         self.bundleDirectory = qwenDir
         self.tokenizer = loadedTokenizer
         self.embedModel = try MLModel(contentsOf: embedURL, configuration: baseCfg)
-        self.prefillModel = try MLModel(contentsOf: ffnURL, configuration: prefillCfg)
-        self.inferModel = try MLModel(contentsOf: ffnURL, configuration: inferCfg)
+        self.ffnChunks = loadedChunks
         self.lmHeadModel = try MLModel(contentsOf: lmHeadURL, configuration: baseCfg)
-        self.newlineTokenID = loadedTokenizer.encode("\n").first ?? 198
 
+        let ctxNum = NSNumber(value: spec.contextLength)
         self.prefillInputIDs64 = try MLMultiArray(shape: [1, 64], dataType: .int32)
         self.prefillPositionIDs64 = try MLMultiArray(shape: [64], dataType: .int32)
-        self.prefillCausalMask64 = try MLMultiArray(shape: [1, 1, 64, 512], dataType: .float16)
+        self.prefillCausalMask64 = try MLMultiArray(shape: [1, 1, 64, ctxNum], dataType: .float16)
         self.prefillCurrentPos1 = try MLMultiArray(shape: [1], dataType: .int32)
 
         self.inferInputID1 = try MLMultiArray(shape: [1, 1], dataType: .int32)
         self.inferPositionID1 = try MLMultiArray(shape: [1], dataType: .int32)
-        self.inferCausalMask1 = try MLMultiArray(shape: [1, 1, 1, 512], dataType: .float16)
+        self.inferCausalMask1 = try MLMultiArray(shape: [1, 1, 1, ctxNum], dataType: .float16)
         self.inferCurrentPos1 = try MLMultiArray(shape: [1], dataType: .int32)
 
         self.fp32ChunkScratch = [Float](repeating: 0.0, count: Self.chunkVocabSize)
         self.stridedU16Scratch = [UInt16](repeating: 0, count: Self.chunkVocabSize)
     }
 
-    public func evictStates() {
-        executionLock.lock()
-        defer { executionLock.unlock() }
-        frozenProfileStates.removeAll()
-    }
-
-    /// Generates non-thinking `Qwen3-0.6B-LUT6` output on the Apple Neural Engine, optionally reusing the frozen 64-token system-prompt `MLState` snapshot per `ANEPolishProfile`.
+    /// Generates non-thinking `Qwen3` output on the Apple Neural Engine using an isolated per-call `MLState`.
     public func rewrite(
         rawText: String,
         profile: ANEPolishProfile,
         selectedText: String,
         maxNewTokens: Int = 96,
-        budgetMillis: UInt64 = 3_000,
-        useFrozenProfileState: Bool = true
+        budgetMillis: UInt64 = 3_000
     ) throws -> QwenANEGenerationResult {
         executionLock.lock()
         defer { executionLock.unlock() }
@@ -522,15 +638,21 @@ public final class CoreMLQwenANEEngine: @unchecked Sendable {
         }
 
         let startNanos = DispatchTime.now().uptimeNanoseconds
-        let systemBlockTokens = makeAligned64SystemTokens(for: profile)
+        let systemPrompt = Self.systemPromptText(
+            for: profile,
+            enableHomophoneCorrection: spec.enableHomophoneCorrection
+        )
+        let systemTokens = tokenizer.encode("<|im_start|>system\n\(systemPrompt)<|im_end|>\n")
         let userTokens = makeUserTurnTokens(
             rawText: trimmedRaw,
             selectedText: selectedText,
             profile: profile
         )
 
-        let totalPromptTokens = systemBlockTokens.count + userTokens.count
-        guard totalPromptTokens >= 2, totalPromptTokens < Self.contextLength - 4 else {
+        let allPromptTokens = systemTokens + userTokens
+        let totalPromptTokens = allPromptTokens.count
+        let maxContextTokens = spec.contextLength
+        guard totalPromptTokens >= 2, totalPromptTokens < maxContextTokens - 4 else {
             return QwenANEGenerationResult(
                 text: "",
                 promptTokens: totalPromptTokens,
@@ -540,44 +662,25 @@ public final class CoreMLQwenANEEngine: @unchecked Sendable {
             )
         }
 
-        let state: MLState
-        let prefillStartBatchPos: Int
-        let allPromptTokens = systemBlockTokens + userTokens
+        // CoreML MLState is a reference-typed IOSurface KV buffer without copy semantics; allocate a fresh unified state per call and drain each ANE prediction inside autoreleasepool to release IOSurface ports immediately.
+        let state = ffnChunks[0].prefill.makeState()
 
-        if useFrozenProfileState, systemBlockTokens.count == Self.prefillBatchSize {
-            if let cachedState = frozenProfileStates[profile] {
-                state = cachedState
-                prefillStartBatchPos = Self.prefillBatchSize
-            } else {
-                let freshState = prefillModel.makeState()
-                try runPrefillBatch64(
-                    tokens: allPromptTokens,
-                    batchPos: 0,
-                    validEnd: Self.prefillBatchSize,
-                    using: freshState
-                )
-                frozenProfileStates[profile] = freshState
-                state = freshState
-                prefillStartBatchPos = Self.prefillBatchSize
-            }
-        } else {
-            state = prefillModel.makeState()
-            prefillStartBatchPos = 0
-        }
-
-        var batchPos = prefillStartBatchPos
+        var batchPos = 0
         let prefillLimit = totalPromptTokens - 1
         while batchPos < prefillLimit {
-            try runPrefillBatch64(
-                tokens: allPromptTokens,
-                batchPos: batchPos,
-                validEnd: totalPromptTokens,
-                using: state
-            )
+            let currentBatchPos = batchPos
+            try autoreleasepool {
+                try runPrefillBatch64(
+                    tokens: allPromptTokens,
+                    batchPos: currentBatchPos,
+                    validEnd: totalPromptTokens,
+                    using: state
+                )
+            }
             batchPos += Self.prefillBatchSize
         }
 
-        let cappedMaxTokens = max(1, min(maxNewTokens, Self.contextLength - totalPromptTokens - 1))
+        let cappedMaxTokens = max(1, min(maxNewTokens, maxContextTokens - totalPromptTokens - 1))
         var generatedIDs: [Int32] = []
         generatedIDs.reserveCapacity(cappedMaxTokens)
         var visibleIDs: [Int32] = []
@@ -585,12 +688,14 @@ public final class CoreMLQwenANEEngine: @unchecked Sendable {
 
         var currentPos = totalPromptTokens - 1
         var currentInputToken = allPromptTokens[currentPos]
-        var nextToken = try runSingleInferAndArgmax(
-            tokenID: currentInputToken,
-            position: currentPos,
-            generatedHistory: generatedIDs,
-            using: state
-        )
+        var nextToken: Int32 = try autoreleasepool {
+            try runSingleInferAndArgmax(
+                tokenID: currentInputToken,
+                position: currentPos,
+                generatedHistory: generatedIDs,
+                using: state
+            )
+        }
 
         let afterPrefillNanos = DispatchTime.now().uptimeNanoseconds
         let prefillMicros = (afterPrefillNanos - startNanos) / 1_000
@@ -610,7 +715,7 @@ public final class CoreMLQwenANEEngine: @unchecked Sendable {
                 visibleIDs.append(nextToken)
             }
 
-            if step + 1 >= cappedMaxTokens || currentPos + 1 >= Self.contextLength - 1 {
+            if step + 1 >= cappedMaxTokens || currentPos + 1 >= maxContextTokens - 1 {
                 break
             }
 
@@ -629,12 +734,17 @@ public final class CoreMLQwenANEEngine: @unchecked Sendable {
 
             currentPos += 1
             currentInputToken = nextToken
-            nextToken = try runSingleInferAndArgmax(
-                tokenID: currentInputToken,
-                position: currentPos,
-                generatedHistory: generatedIDs,
-                using: state
-            )
+            let stepPos = currentPos
+            let stepToken = currentInputToken
+            let historySnapshot = generatedIDs
+            nextToken = try autoreleasepool {
+                try runSingleInferAndArgmax(
+                    tokenID: stepToken,
+                    position: stepPos,
+                    generatedHistory: historySnapshot,
+                    using: state
+                )
+            }
         }
 
         let endNanos = DispatchTime.now().uptimeNanoseconds
@@ -650,7 +760,27 @@ public final class CoreMLQwenANEEngine: @unchecked Sendable {
         )
     }
 
-    private static func systemPromptText(for profile: ANEPolishProfile) -> String {
+    internal static func systemPromptText(
+        for profile: ANEPolishProfile,
+        enableHomophoneCorrection: Bool
+    ) -> String {
+        if enableHomophoneCorrection {
+            switch profile {
+            case .proseDocument:
+                return "你是本地语音输入法的ASR同音字纠错引擎。请删去口语语气词与口误自我纠正，并根据日常办公与软件技术语境把所有语音识别同音错别字、专业术语和英文技术词音译改为正确字词；严禁回答问题，保留人称（帮我保持帮我）、数字与否定语义。只输出修正后的纯文本，严禁输出任何前言、解释、引号或标签。"
+            case .codeIde:
+                return "你是代码编辑器语音输入法的ASR同音字纠错引擎。请删去口语语气词与口误，并根据编程与软件工程语境把所有语音识别同音错别字、开发术语和英文技术词音译改为正确字词；保留camelCase、snake_case、命令行参数、人称（帮我保持帮我）、数字与否定语义，严禁回答问题。只输出修正后的纯文本，严禁输出任何前言、解释、引号或标签。"
+            case .terminalCli:
+                return "你是终端命令行语音输入法的ASR同音字纠错引擎。删去语气词与口误，还原被同音误识或中文音译的CLI命令与参数（如给特改为git、给特哈布改为github、瑞丽斯改为release）；保留参数、路径、管道符、数字、否定和大小写，句尾不加句号，严禁回答问题。只输出最终命令，严禁输出任何前言、解释或引号。"
+            case .chatMessaging:
+                return "你是办公与技术沟通语音输入法的ASR同音字纠错引擎。请删去口语语气词与口误，并根据软件工程与工作沟通语境把所有语音识别同音错别字、开发术语和英文技术词音译改为正确字词；保留问句、人称（帮我保持帮我）、数字与否定语义，严禁回复或回答问题。只输出修正后的纯文本，严禁输出任何前言、解释、引号或标签。"
+            case .email:
+                return "你是商务与技术邮件语音输入法的ASR同音字纠错引擎。请删去口语语气词与口误自我纠正，规范标点，并根据办公与软件技术语境把所有语音识别同音错别字和英文技术词音译改为正确字词；严禁回答问题，保留人称（帮我保持帮我）、事实、数字、时间与否定语义。只输出修正后的纯文本，严禁输出任何前言、解释、引号或标签。"
+            case .selectedTextCommand:
+                return "严格按照<instruction>改写或转换<selected_text>，同时修正语音识别同音错别字与技术词音译（如借口文档改为接口文档、磨型改为模型、云端西埃改为云端CI、给特哈布改为GitHub、瑞丽斯改为Release）。完整保留所有明确的截止日期、时间、数字与否定含义。只输出最终文本，严禁输出任何前言、解释、引号或XML标签。"
+            }
+        }
+
         switch profile {
         case .proseDocument:
             return "You are a speech dictation cleanup engine. Remove spoken fillers and earlier aborted phrases when the speaker self-corrects mid-sentence. Never answer questions, never translate, and preserve all facts, numbers, names, and Chinese/English words verbatim. Output ONLY cleaned text."
@@ -667,19 +797,6 @@ public final class CoreMLQwenANEEngine: @unchecked Sendable {
         }
     }
 
-    private func makeAligned64SystemTokens(for profile: ANEPolishProfile) -> [Int32] {
-        var base = tokenizer.encode("<|im_start|>system\n\(Self.systemPromptText(for: profile))")
-        let suffix: [Int32] = [QwenBPETokenizer.imEndID, newlineTokenID]
-        let targetPrefixCount = Self.prefillBatchSize - suffix.count
-        if base.count < targetPrefixCount {
-            base.append(contentsOf: repeatElement(newlineTokenID, count: targetPrefixCount - base.count))
-        } else if base.count > targetPrefixCount {
-            base = Array(base.prefix(targetPrefixCount))
-        }
-        base.append(contentsOf: suffix)
-        return base
-    }
-
     private func makeUserTurnTokens(
         rawText: String,
         selectedText: String,
@@ -687,7 +804,12 @@ public final class CoreMLQwenANEEngine: @unchecked Sendable {
     ) -> [Int32] {
         let payload: String
         if profile == .selectedTextCommand {
-            payload = "<|im_start|>user\n<selected_text>\n\(selectedText)\n</selected_text>\n<instruction>\n\(rawText)\n</instruction><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n"
+            let assistantLead = spec.enableHomophoneCorrection
+                ? "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                : "<|im_start|>assistant\n<think>\n\n</think>\n"
+            payload = "<|im_start|>user\n<selected_text>\n\(selectedText)\n</selected_text>\n<instruction>\n\(rawText)\n</instruction><|im_end|>\n\(assistantLead)"
+        } else if spec.enableHomophoneCorrection {
+            payload = "<|im_start|>user\n<selected_text>\n\(rawText)\n</selected_text>\n<instruction>\n结合上下文修正所有语音识别同音错别字、近音开发术语与中英技术词音译（例如磨型改为模型、校果或笑果改为效果、借口文档改为接口文档、云端西埃改为云端CI、给特哈布改为GitHub、瑞丽斯改为Release），并删去口语语气词（如嗯、呃、那个）与口误重复；严禁回答问题，严禁改变人称（帮我保持帮我），保留数字与否定语义，直接输出修正后的纯文本，不要任何说明或引号。\n</instruction><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
         } else {
             payload = "<|im_start|>user\n<transcript>\n\(rawText)\n</transcript><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n"
         }
@@ -719,7 +841,7 @@ public final class CoreMLQwenANEEngine: @unchecked Sendable {
             "input_ids": MLFeatureValue(multiArray: prefillInputIDs64)
         ])
         let embedOut = try embedModel.prediction(from: embedProvider)
-        guard let hidden = embedOut.featureValue(for: "hidden_states")?.multiArrayValue else {
+        guard var currentHidden = embedOut.featureValue(for: "hidden_states")?.multiArrayValue else {
             throw NSError(
                 domain: "com.voxflow.coreml.qwen",
                 code: -11,
@@ -727,13 +849,25 @@ public final class CoreMLQwenANEEngine: @unchecked Sendable {
             )
         }
 
-        let prefillProvider = try MLDictionaryFeatureProvider(dictionary: [
-            "hidden_states": MLFeatureValue(multiArray: hidden),
-            "position_ids": MLFeatureValue(multiArray: prefillPositionIDs64),
-            "causal_mask": MLFeatureValue(multiArray: prefillCausalMask64),
-            "current_pos": MLFeatureValue(multiArray: prefillCurrentPos1)
-        ])
-        _ = try prefillModel.prediction(from: prefillProvider, using: state)
+        for (chunkIndex, chunk) in ffnChunks.enumerated() {
+            let prefillProvider = try MLDictionaryFeatureProvider(dictionary: [
+                "hidden_states": MLFeatureValue(multiArray: currentHidden),
+                "position_ids": MLFeatureValue(multiArray: prefillPositionIDs64),
+                "causal_mask": MLFeatureValue(multiArray: prefillCausalMask64),
+                "current_pos": MLFeatureValue(multiArray: prefillCurrentPos1)
+            ])
+            let prefillOut = try chunk.prefill.prediction(from: prefillProvider, using: state)
+            if chunkIndex + 1 < ffnChunks.count {
+                guard let nextHidden = prefillOut.featureValue(for: "output_hidden_states")?.multiArrayValue else {
+                    throw NSError(
+                        domain: "com.voxflow.coreml.qwen",
+                        code: -14,
+                        userInfo: [NSLocalizedDescriptionKey: "qwen_FFN chunk \(chunkIndex + 1) prefill returned no output_hidden_states"]
+                    )
+                }
+                currentHidden = nextHidden
+            }
+        }
     }
 
     private func runSingleInferAndArgmax(
@@ -751,7 +885,7 @@ public final class CoreMLQwenANEEngine: @unchecked Sendable {
             "input_ids": MLFeatureValue(multiArray: inferInputID1)
         ])
         let embedOut = try embedModel.prediction(from: embedProvider)
-        guard let embedHidden = embedOut.featureValue(for: "hidden_states")?.multiArrayValue else {
+        guard var currentHidden = embedOut.featureValue(for: "hidden_states")?.multiArrayValue else {
             throw NSError(
                 domain: "com.voxflow.coreml.qwen",
                 code: -12,
@@ -759,47 +893,51 @@ public final class CoreMLQwenANEEngine: @unchecked Sendable {
             )
         }
 
-        let inferProvider = try MLDictionaryFeatureProvider(dictionary: [
-            "hidden_states": MLFeatureValue(multiArray: embedHidden),
-            "position_ids": MLFeatureValue(multiArray: inferPositionID1),
-            "causal_mask": MLFeatureValue(multiArray: inferCausalMask1),
-            "current_pos": MLFeatureValue(multiArray: inferCurrentPos1)
-        ])
-        let inferOut = try inferModel.prediction(from: inferProvider, using: state)
-        guard let ffnHidden = inferOut.featureValue(for: "output_hidden_states")?.multiArrayValue else {
-            throw NSError(
-                domain: "com.voxflow.coreml.qwen",
-                code: -13,
-                userInfo: [NSLocalizedDescriptionKey: "qwen_FFN infer returned no output_hidden_states"]
-            )
+        for (chunkIndex, chunk) in ffnChunks.enumerated() {
+            let inferProvider = try MLDictionaryFeatureProvider(dictionary: [
+                "hidden_states": MLFeatureValue(multiArray: currentHidden),
+                "position_ids": MLFeatureValue(multiArray: inferPositionID1),
+                "causal_mask": MLFeatureValue(multiArray: inferCausalMask1),
+                "current_pos": MLFeatureValue(multiArray: inferCurrentPos1)
+            ])
+            let inferOut = try chunk.infer.prediction(from: inferProvider, using: state)
+            guard let nextHidden = inferOut.featureValue(for: "output_hidden_states")?.multiArrayValue else {
+                throw NSError(
+                    domain: "com.voxflow.coreml.qwen",
+                    code: -13,
+                    userInfo: [NSLocalizedDescriptionKey: "qwen_FFN chunk \(chunkIndex + 1) infer returned no output_hidden_states"]
+                )
+            }
+            currentHidden = nextHidden
         }
 
         let lmProvider = try MLDictionaryFeatureProvider(dictionary: [
-            "hidden_states": MLFeatureValue(multiArray: ffnHidden)
+            "hidden_states": MLFeatureValue(multiArray: currentHidden)
         ])
         let lmOut = try lmHeadModel.prediction(from: lmProvider)
         return argmaxSplitLMHead(from: lmOut, generatedHistory: generatedHistory)
     }
 
     private func fillPrefillCausalMask(batchPos: Int) {
+        let ctxLen = spec.contextLength
         let s2 = prefillCausalMask64.strides[2].intValue
         let s3 = prefillCausalMask64.strides[3].intValue
         let ptr = prefillCausalMask64.dataPointer.assumingMemoryBound(to: UInt16.self)
 
         for row in 0..<Self.prefillBatchSize {
             let rowBase = row * s2
-            let maxAllowedCol = min(Self.contextLength - 1, batchPos + row)
+            let maxAllowedCol = min(ctxLen - 1, batchPos + row)
             if s3 == 1 {
                 for col in 0...maxAllowedCol {
                     ptr[rowBase + col] = Self.fp16ZeroBits
                 }
-                if maxAllowedCol + 1 < Self.contextLength {
-                    for col in (maxAllowedCol + 1)..<Self.contextLength {
+                if maxAllowedCol + 1 < ctxLen {
+                    for col in (maxAllowedCol + 1)..<ctxLen {
                         ptr[rowBase + col] = Self.fp16NegInfBits
                     }
                 }
             } else {
-                for col in 0..<Self.contextLength {
+                for col in 0..<ctxLen {
                     ptr[rowBase + col * s3] = (col <= maxAllowedCol) ? Self.fp16ZeroBits : Self.fp16NegInfBits
                 }
             }
@@ -807,20 +945,21 @@ public final class CoreMLQwenANEEngine: @unchecked Sendable {
     }
 
     private func fillInferCausalMask(position: Int) {
+        let ctxLen = spec.contextLength
         let s3 = inferCausalMask1.strides[3].intValue
         let ptr = inferCausalMask1.dataPointer.assumingMemoryBound(to: UInt16.self)
-        let clampedPos = min(Self.contextLength - 1, max(0, position))
+        let clampedPos = min(ctxLen - 1, max(0, position))
         if s3 == 1 {
             for col in 0...clampedPos {
                 ptr[col] = Self.fp16ZeroBits
             }
-            if clampedPos + 1 < Self.contextLength {
-                for col in (clampedPos + 1)..<Self.contextLength {
+            if clampedPos + 1 < ctxLen {
+                for col in (clampedPos + 1)..<ctxLen {
                     ptr[col] = Self.fp16NegInfBits
                 }
             }
         } else {
-            for col in 0..<Self.contextLength {
+            for col in 0..<ctxLen {
                 ptr[col * s3] = (col <= clampedPos) ? Self.fp16ZeroBits : Self.fp16NegInfBits
             }
         }

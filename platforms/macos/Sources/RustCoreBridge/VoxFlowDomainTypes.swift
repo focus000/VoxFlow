@@ -454,13 +454,15 @@ public struct CommitEditObservationRecord: Sendable, Equatable, Codable {
     }
 }
 
-/// Runtime ASR recognizer selection matching `enum VfAsrModelTag` (`0..=4`) in `include/voxflow.h`.
+/// Runtime ASR recognizer selection matching `enum VfAsrModelTag` (`0..=6`) in `include/voxflow.h`.
 public enum DebugASRModelChoice: UInt32, Sendable, CaseIterable, Codable, Equatable {
     case auto = 0
     case coremlSenseVoiceANE = 1
     case ncnnSenseVoiceInt8 = 2
     case ncnnZipformerBilingual = 3
     case appleOnDeviceSpeech = 4
+    case ncnnQwen3Asr0_6B = 5
+    case ncnnQwen3Asr1_7B = 6
 
     /// Human-readable title displayed in Debug Inspector model selectors.
     public var title: String {
@@ -475,6 +477,10 @@ public enum DebugASRModelChoice: UInt32, Sendable, CaseIterable, Codable, Equata
             return "ncnn Streaming Zipformer Bilingual"
         case .appleOnDeviceSpeech:
             return "Apple On-Device Speech"
+        case .ncnnQwen3Asr0_6B:
+            return "ncnn · Qwen3-ASR-0.6B (Audio-LLM)"
+        case .ncnnQwen3Asr1_7B:
+            return "ncnn · Qwen3-ASR-1.7B (Audio-LLM)"
         }
     }
 
@@ -491,6 +497,10 @@ public enum DebugASRModelChoice: UInt32, Sendable, CaseIterable, Codable, Equata
             return "NCNN ZIPFORMER"
         case .appleOnDeviceSpeech:
             return "APPLE SPEECH"
+        case .ncnnQwen3Asr0_6B:
+            return "NCNN QWEN3-ASR 0.6B"
+        case .ncnnQwen3Asr1_7B:
+            return "NCNN QWEN3-ASR 1.7B"
         }
     }
 
@@ -507,16 +517,41 @@ public enum DebugASRModelChoice: UInt32, Sendable, CaseIterable, Codable, Equata
             return "Runs streaming bilingual (ZH/EN) Zipformer transducer on CPU SIMD via Tencent ncnn."
         case .appleOnDeviceSpeech:
             return "Runs macOS on-device SFSpeechRecognizer with zero network audio upload."
+        case .ncnnQwen3Asr0_6B:
+            return "Runs end-to-end multimodal Qwen3-ASR-0.6B-INT8 audio-LLM decoder on CPU SIMD via Tencent ncnn."
+        case .ncnnQwen3Asr1_7B:
+            return "Runs high-accuracy multimodal Qwen3-ASR-1.7B-INT8 audio-LLM decoder on CPU SIMD via Tencent ncnn."
         }
     }
 
-    /// True when this choice executes through the local `ncnn` model bundle (`sense-voice-int8` or `streaming-zipformer-small`).
+    /// Relative `models/` subdirectory name for `ncnn`-backed ASR choices.
+    public var ncnnBundleSubdirectory: String? {
+        switch self {
+        case .ncnnSenseVoiceInt8:
+            return "sense-voice-int8"
+        case .ncnnZipformerBilingual:
+            return "streaming-zipformer-small"
+        case .ncnnQwen3Asr0_6B:
+            return "qwen3-asr-0.6b-int8"
+        case .ncnnQwen3Asr1_7B:
+            return "qwen3-asr-1.7b-int8"
+        case .auto, .coremlSenseVoiceANE, .appleOnDeviceSpeech:
+            return nil
+        }
+    }
+
+    /// True when this choice executes through the base `voxflow-models-ncnn` archive (`sense-voice-int8` or `streaming-zipformer-small`).
     public var requiresNcnnModels: Bool {
         self == .ncnnSenseVoiceInt8 || self == .ncnnZipformerBilingual
     }
+
+    /// True when this choice executes an end-to-end `Qwen3-ASR` audio-LLM (`0.6B` or `1.7B`).
+    public var isQwen3AudioLLM: Bool {
+        self == .ncnnQwen3Asr0_6B || self == .ncnnQwen3Asr1_7B
+    }
 }
 
-/// Runtime Qwen3-0.6B neural polish execution mode matching `enum VfQwenModeTag` (`0..=3`) in `include/voxflow.h`.
+/// Runtime Qwen neural polish execution mode matching `enum VfQwenModeTag` (`0..=3`) in `include/voxflow.h`.
 public enum DebugQwenPolishMode: UInt32, Sendable, CaseIterable, Codable, Equatable {
     case auto = 0
     case forceOn = 1
@@ -531,7 +566,7 @@ public enum DebugQwenPolishMode: UInt32, Sendable, CaseIterable, Codable, Equata
         case .forceOn:
             return "Force On"
         case .offDeterministic:
-            return "Off"
+            return "Rule-Only"
         case .bypassRaw:
             return "Bypass Raw"
         }
@@ -541,11 +576,11 @@ public enum DebugQwenPolishMode: UInt32, Sendable, CaseIterable, Codable, Equata
     public var detailedTitle: String {
         switch self {
         case .auto:
-            return "Auto · Smart Router + Qwen3-0.6B"
+            return "Auto · Smart Router + Qwen SLM"
         case .forceOn:
-            return "Force On · Always Run Qwen3-0.6B"
+            return "Force On · Always Run Qwen SLM"
         case .offDeterministic:
-            return "Off · Deterministic FastPolish Only"
+            return "Rule-Only · Deterministic FastPolish Only"
         case .bypassRaw:
             return "Bypass Raw · Unmodified ASR Output"
         }
@@ -565,27 +600,36 @@ public enum DebugQwenPolishMode: UInt32, Sendable, CaseIterable, Codable, Equata
         }
     }
 
-    /// True when Qwen3-0.6B neural SLM rewriting is permitted (`auto` or `forceOn`).
+    /// True when Qwen neural SLM rewriting is permitted (`auto` or `forceOn`).
     public var isQwenEnabled: Bool {
         self == .auto || self == .forceOn
     }
 }
 
-/// Runtime Qwen3-0.6B backend engine selection matching `enum VfQwenBackendTag` (`0..=2`) in `include/voxflow.h`.
+/// Runtime Qwen SLM backend and parameter scale selection matching `enum VfQwenBackendTag` (`0..=5`) in `include/voxflow.h`.
 public enum DebugQwenBackendChoice: UInt32, Sendable, CaseIterable, Codable, Equatable {
     case auto = 0
     case coremlQwenANE = 1
     case ncnnQwenInt8 = 2
+    case coremlQwen3_4B = 3
+    case ncnnQwen35_2B = 4
+    case ncnnQwen35_4B = 5
 
     /// Human-readable title displayed in the Qwen backend selector.
     public var title: String {
         switch self {
         case .auto:
-            return "Auto"
+            return "Auto · Platform Optimal"
         case .coremlQwenANE:
-            return "CoreML ANE LUT6"
+            return "CoreML ANE · Qwen3-0.6B-LUT6"
         case .ncnnQwenInt8:
-            return "ncnn CPU INT8"
+            return "ncnn CPU · Qwen3-0.6B-INT8"
+        case .coremlQwen3_4B:
+            return "CoreML ANE · Qwen3-4B-LUT4 (Homophone Fix)"
+        case .ncnnQwen35_2B:
+            return "ncnn CPU · Qwen3.5-2B-INT8 (Homophone Fix)"
+        case .ncnnQwen35_4B:
+            return "ncnn CPU · Qwen3.5-4B-INT8 (Homophone Fix)"
         }
     }
 
@@ -598,10 +642,35 @@ public enum DebugQwenBackendChoice: UInt32, Sendable, CaseIterable, Codable, Equ
             return "COREML ANE LUT6"
         case .ncnnQwenInt8:
             return "NCNN CPU INT8"
+        case .coremlQwen3_4B:
+            return "COREML QWEN3 4B"
+        case .ncnnQwen35_2B:
+            return "NCNN QWEN3.5 2B"
+        case .ncnnQwen35_4B:
+            return "NCNN QWEN3.5 4B"
         }
     }
 
-    /// True when this choice requires `qwen3-0.6b-int8` in the `ncnn` model directory.
+    /// Relative `models/` subdirectory name for `ncnn`-backed Qwen SLM choices.
+    public var ncnnBundleSubdirectory: String? {
+        switch self {
+        case .ncnnQwenInt8:
+            return "qwen3-0.6b-int8"
+        case .ncnnQwen35_2B:
+            return "qwen3.5-2b-int8"
+        case .ncnnQwen35_4B:
+            return "qwen3.5-4b-int8"
+        case .auto, .coremlQwenANE, .coremlQwen3_4B:
+            return nil
+        }
+    }
+
+    /// True when this SLM has `>= 2B` parameters capable of text-only ASR homophone correction.
+    public var supportsHomophoneCorrection: Bool {
+        self == .coremlQwen3_4B || self == .ncnnQwen35_2B || self == .ncnnQwen35_4B
+    }
+
+    /// True when this choice requires `qwen3-0.6b-int8` from the base `voxflow-models-ncnn` archive.
     public var requiresNcnnModels: Bool {
         self == .ncnnQwenInt8
     }

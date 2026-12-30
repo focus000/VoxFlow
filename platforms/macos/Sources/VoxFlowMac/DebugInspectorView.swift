@@ -3,7 +3,7 @@ import CoreMLANEBridge
 import RustCoreBridge
 import SwiftUI
 
-/// Native macOS Debug Inspector hosting runtime ASR & Qwen3-0.6B controls, live pipeline & Anker Bean BLE telemetry, and 1-click WAV A/B re-evaluation.
+/// Native macOS Debug Inspector hosting runtime ASR & Qwen SLM controls, live pipeline & Anker Bean BLE telemetry, on-demand atomic model downloads, and 1-click WAV A/B re-evaluation.
 public struct DebugInspectorView: View {
     let coordinator: VoxFlowCoordinator
 
@@ -117,7 +117,7 @@ public struct DebugInspectorView: View {
 
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("Model & Qwen3-0.6B Controls")
+                Text("Model & Qwen SLM Controls")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(p.inkPrimary.swiftUIColor)
 
@@ -165,6 +165,10 @@ public struct DebugInspectorView: View {
                         .font(.system(size: AppleDesignTokens.microFontSizePt))
                         .foregroundStyle(p.inkSecondary.swiftUIColor)
                         .fixedSize(horizontal: false, vertical: true)
+
+                    if let asrBundle = DebugCaptureStore.optionalBundle(for: coordinator.debugASRModelChoice) {
+                        optionalBundleInlineAction(bundle: asrBundle, store: store, palette: p)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -172,20 +176,15 @@ public struct DebugInspectorView: View {
 
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 10) {
-                        Text("Qwen3-0.6B Neural Polish")
+                        Text("Qwen Neural Polish & Homophone Correction")
                             .font(.system(size: AppleDesignTokens.microFontSizePt, weight: .semibold))
                             .foregroundStyle(p.inkSecondary.swiftUIColor)
 
                         Spacer()
 
                         Toggle(
-                            "Qwen 0.6B",
-                            isOn: Binding(
-                                get: { coordinator.debugQwenPolishMode.isQwenEnabled },
-                                set: { enabled in
-                                    coordinator.debugQwenPolishMode = enabled ? .auto : .offDeterministic
-                                }
-                            )
+                            "Qwen SLM",
+                            isOn: $coord.isDebugQwenSwitchOn
                         )
                         .toggleStyle(.switch)
                         .controlSize(.small)
@@ -229,11 +228,19 @@ public struct DebugInspectorView: View {
                             }
                         }
                         .labelsHidden()
-                        .pickerStyle(.segmented)
+                        .pickerStyle(.menu)
+                    }
+
+                    if let qwenBundle = DebugCaptureStore.optionalBundle(for: coordinator.debugQwenBackendChoice) {
+                        optionalBundleInlineAction(bundle: qwenBundle, store: store, palette: p)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
+
+            Divider()
+
+            optionalBundlesDownloadStrip(store: store, palette: p)
         }
         .padding(14)
         .background(
@@ -642,7 +649,7 @@ public struct DebugInspectorView: View {
                 )
 
                 transcriptBox(
-                    heading: "Polished / Qwen3-0.6B Output",
+                    heading: "Polished / Qwen SLM Output",
                     badgeText: record.polishEngineUsed,
                     badgeColor: p.signalPolish,
                     badgeSoft: p.signalPolishSoft,
@@ -810,6 +817,100 @@ public struct DebugInspectorView: View {
                 .font(.system(size: AppleDesignTokens.microFontSizePt, weight: .medium).monospacedDigit())
                 .foregroundStyle(p.inkPrimary.swiftUIColor)
                 .lineLimit(1)
+        }
+    }
+
+    @ViewBuilder
+    private func optionalBundleInlineAction(
+        bundle: DebugDownloadableModelBundle,
+        store: DebugCaptureStore,
+        palette p: VoxResolvedPalette
+    ) -> some View {
+        let state = store.bundleState(for: bundle)
+
+        HStack(spacing: 8) {
+            statusBadge(
+                text: state.statusBadgeText(for: bundle),
+                foreground: state.isReady ? p.signalOk : (state.isDownloading ? p.signalPolish : p.signalLocked),
+                background: state.isReady ? p.signalOkSoft : (state.isDownloading ? p.signalPolishSoft : p.signalLockedSoft),
+                border: state.isReady ? p.signalOk : (state.isDownloading ? p.signalPolish : p.borderHairline)
+            )
+
+            if !state.isReady {
+                Button(state.isDownloading ? "Downloading…" : "Download (\(bundle.sizeLabel))") {
+                    coordinator.downloadOptionalModelBundleFromUI(bundle)
+                }
+                .font(.system(size: AppleDesignTokens.microFontSizePt, weight: .medium).monospacedDigit())
+                .controlSize(.small)
+                .buttonStyle(.bordered)
+                .disabled(state.isDownloading)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func optionalBundlesDownloadStrip(
+        store: DebugCaptureStore,
+        palette p: VoxResolvedPalette
+    ) -> some View {
+        let optionalPacks: [DebugDownloadableModelBundle] = [
+            .coremlQwen3_4BAne,
+            .qwen3Asr0_6BInt8,
+            .qwen3Asr1_7BInt8,
+            .ncnnQwen35_2BInt8,
+            .ncnnQwen35_4BInt8
+        ]
+
+        VStack(alignment: .leading, spacing: 6) {
+            Text("On-Demand Optional ASR & Homophone SLM Bundles")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(p.inkSecondary.swiftUIColor)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(optionalPacks) { bundle in
+                        let state = store.bundleState(for: bundle)
+                        HStack(spacing: 6) {
+                            Text(bundle.shortTitle)
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(p.inkPrimary.swiftUIColor)
+
+                            if state.isReady {
+                                statusBadge(
+                                    text: "Ready",
+                                    foreground: p.signalOk,
+                                    background: p.signalOkSoft,
+                                    border: p.signalOk
+                                )
+                            } else if case .downloading(let progress) = state {
+                                statusBadge(
+                                    text: progress,
+                                    foreground: p.signalPolish,
+                                    background: p.signalPolishSoft,
+                                    border: p.signalPolish
+                                )
+                            } else {
+                                Button("Download \(bundle.sizeLabel)") {
+                                    coordinator.downloadOptionalModelBundleFromUI(bundle)
+                                }
+                                .font(.system(size: 10, weight: .medium).monospacedDigit())
+                                .controlSize(.mini)
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(p.surfaceCompanion.swiftUIColor)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(p.borderHairline.swiftUIColor, lineWidth: 1)
+                        )
+                    }
+                }
+            }
         }
     }
 

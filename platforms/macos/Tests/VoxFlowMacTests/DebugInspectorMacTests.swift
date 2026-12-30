@@ -1,12 +1,14 @@
 import AppKit
 @testable import CoreMLANEBridge
+import CoreML
 import CryptoKit
 import Foundation
 import RustCoreBridge
 import Testing
+import VoxFlowFFI
 @testable import VoxFlowMac
 
-@Suite("macOS v0.1.11 Debug Inspector, Runtime Model Switcher, Bean Raw WAV & Password Shield Tests")
+@Suite("macOS v0.1.12 Debug Inspector, Qwen3-4B ANE Multi-Chunk Homophone SLM, 7-ASR / 6-SLM Switcher & Atomic Bundle Downloader Tests")
 struct DebugInspectorMacTests {
     private static func resolveRepoModelsRoot() -> URL? {
         var dir = URL(fileURLWithPath: #filePath, isDirectory: false).deletingLastPathComponent()
@@ -298,7 +300,7 @@ struct DebugInspectorMacTests {
             #expect(coordinator.hasActiveDebugOverrides)
         }
 
-        for backend in [DebugQwenBackendChoice.coremlQwenANE, .ncnnQwenInt8] {
+        for backend in DebugQwenBackendChoice.allCases where backend != .auto {
             coordinator.debugQwenBackendChoice = backend
             #expect(runner.qwenBackendOverrideRaw == backend.rawValue)
             #expect(coordinator.hasActiveDebugOverrides)
@@ -575,5 +577,459 @@ struct DebugInspectorMacTests {
             #expect(coremlEval.asrLatencyMs > 0.0)
         }
         #endif
+    }
+
+    @Test("v0.1.12 7-ASR (0..=6) & 6-Qwen Backend (0..=5) C99 FFI Tag Mappings, Labels, Clamping, and Qwen Switch Defaulting to ForceOn")
+    @MainActor
+    func sevenAsrAndSixQwenBackendFFIMappingsAndForceOnSwitchTransition() async throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory
+            .appendingPathComponent("vf-v0112-tags-\(UUID().uuidString)", isDirectory: true)
+        let suiteName = "com.voxflow.tests.v0112-tags.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer {
+            try? fm.removeItem(at: tempRoot)
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+        defaults.set(true, forKey: "com.voxflow.macos.welcomeCompleted")
+
+        #expect(DebugASRModelChoice.allCases.count == 7)
+        #expect(DebugASRModelChoice.auto.rawValue == UInt32(VF_ASR_MODEL_AUTO.rawValue))
+        #expect(DebugASRModelChoice.coremlSenseVoiceANE.rawValue == UInt32(VF_ASR_MODEL_COREML_SENSE_VOICE_ANE.rawValue))
+        #expect(DebugASRModelChoice.ncnnSenseVoiceInt8.rawValue == UInt32(VF_ASR_MODEL_NCNN_SENSE_VOICE_INT8.rawValue))
+        #expect(DebugASRModelChoice.ncnnZipformerBilingual.rawValue == UInt32(VF_ASR_MODEL_NCNN_ZIPFORMER_BILINGUAL.rawValue))
+        #expect(DebugASRModelChoice.appleOnDeviceSpeech.rawValue == UInt32(VF_ASR_MODEL_APPLE_ON_DEVICE_SPEECH.rawValue))
+        #expect(DebugASRModelChoice.ncnnQwen3Asr0_6B.rawValue == UInt32(VF_ASR_MODEL_NCNN_QWEN3_ASR_0_6B_INT8.rawValue))
+        #expect(DebugASRModelChoice.ncnnQwen3Asr1_7B.rawValue == UInt32(VF_ASR_MODEL_NCNN_QWEN3_ASR_1_7B_INT8.rawValue))
+        #expect(DebugASRModelChoice.ncnnQwen3Asr0_6B.title == "ncnn · Qwen3-ASR-0.6B (Audio-LLM)")
+        #expect(DebugASRModelChoice.ncnnQwen3Asr1_7B.title == "ncnn · Qwen3-ASR-1.7B (Audio-LLM)")
+        #expect(DebugASRModelChoice.ncnnQwen3Asr0_6B.isQwen3AudioLLM)
+        #expect(DebugASRModelChoice.ncnnQwen3Asr1_7B.isQwen3AudioLLM)
+        #expect(DebugASRModelChoice.ncnnQwen3Asr0_6B.ncnnBundleSubdirectory == "qwen3-asr-0.6b-int8")
+        #expect(DebugASRModelChoice.ncnnQwen3Asr1_7B.ncnnBundleSubdirectory == "qwen3-asr-1.7b-int8")
+
+        #expect(DebugQwenBackendChoice.allCases.count == 6)
+        #expect(DebugQwenBackendChoice.auto.rawValue == UInt32(VF_QWEN_BACKEND_AUTO.rawValue))
+        #expect(DebugQwenBackendChoice.coremlQwenANE.rawValue == UInt32(VF_QWEN_BACKEND_COREML_ANE.rawValue))
+        #expect(DebugQwenBackendChoice.ncnnQwenInt8.rawValue == UInt32(VF_QWEN_BACKEND_NCNN_INT8.rawValue))
+        #expect(DebugQwenBackendChoice.coremlQwen3_4B.rawValue == UInt32(VF_QWEN_BACKEND_COREML_QWEN3_4B_ANE.rawValue))
+        #expect(DebugQwenBackendChoice.ncnnQwen35_2B.rawValue == UInt32(VF_QWEN_BACKEND_NCNN_QWEN35_2B_INT8.rawValue))
+        #expect(DebugQwenBackendChoice.ncnnQwen35_4B.rawValue == UInt32(VF_QWEN_BACKEND_NCNN_QWEN35_4B_INT8.rawValue))
+        #expect(DebugQwenBackendChoice.coremlQwen3_4B.title == "CoreML ANE · Qwen3-4B-LUT4 (Homophone Fix)")
+        #expect(DebugQwenBackendChoice.ncnnQwen35_2B.title == "ncnn CPU · Qwen3.5-2B-INT8 (Homophone Fix)")
+        #expect(DebugQwenBackendChoice.ncnnQwen35_4B.title == "ncnn CPU · Qwen3.5-4B-INT8 (Homophone Fix)")
+        #expect(DebugQwenBackendChoice.coremlQwen3_4B.supportsHomophoneCorrection)
+        #expect(DebugQwenBackendChoice.ncnnQwen35_2B.supportsHomophoneCorrection)
+        #expect(DebugQwenBackendChoice.ncnnQwen35_4B.supportsHomophoneCorrection)
+        #expect(!DebugQwenBackendChoice.coremlQwenANE.supportsHomophoneCorrection)
+        #expect(!DebugQwenBackendChoice.ncnnQwenInt8.supportsHomophoneCorrection)
+
+        #expect(DebugQwenPolishMode.allCases.map(\.title) == ["Auto", "Force On", "Rule-Only", "Bypass Raw"])
+
+        let runner = CoreMLANERunner(
+            speechOverride: SpeechTranscriberOverride(
+                onPushPCM: { _ in "um test qwen3 asr" },
+                onFinalizeUtterance: { "um test qwen3 asr" }
+            )
+        )
+        runner.asrModelOverrideRaw = 99
+        #expect(runner.asrModelOverrideRaw == 0)
+        runner.qwenBackendOverrideRaw = 99
+        #expect(runner.qwenBackendOverrideRaw == 0)
+
+        let coordinator = VoxFlowCoordinator(
+            aneRunner: runner,
+            enableHardwareAudioCapture: false,
+            enableHardwareBluetooth: false,
+            customLexiconURL: tempRoot.appendingPathComponent("lexicon.json"),
+            customBeanStorageDirectory: tempRoot.appendingPathComponent("bean", isDirectory: true),
+            customDebugCaptureDirectory: tempRoot.appendingPathComponent("captures", isDirectory: true),
+            userDefaults: defaults,
+            environment: ["VOXFLOW_DISABLE_AUTO_MODEL_FETCH": "1"]
+        )
+
+        #expect(coordinator.debugQwenPolishMode == .auto)
+        #expect(coordinator.isDebugQwenSwitchOn)
+
+        coordinator.isDebugQwenSwitchOn = false
+        await coordinator.drainPendingEvents()
+        #expect(!coordinator.isDebugQwenSwitchOn)
+        #expect(coordinator.debugQwenPolishMode == .offDeterministic)
+        #expect(runner.qwenPolishModeRaw == DebugQwenPolishMode.offDeterministic.rawValue)
+        #expect(coordinator.sessionQwenPolishMode == .offDeterministic)
+
+        coordinator.isDebugQwenSwitchOn = true
+        await coordinator.drainPendingEvents()
+        #expect(coordinator.isDebugQwenSwitchOn)
+        #expect(coordinator.debugQwenPolishMode == .forceOn)
+        #expect(runner.qwenPolishModeRaw == DebugQwenPolishMode.forceOn.rawValue)
+        #expect(coordinator.sessionQwenPolishMode == .forceOn)
+
+        coordinator.debugQwenPolishMode = .bypassRaw
+        await coordinator.drainPendingEvents()
+        #expect(!coordinator.isDebugQwenSwitchOn)
+        coordinator.isDebugQwenSwitchOn = true
+        await coordinator.drainPendingEvents()
+        #expect(coordinator.debugQwenPolishMode == .forceOn)
+
+        for rawTag: UInt32 in 0...6 {
+            let asrChoice = try #require(DebugASRModelChoice(rawValue: rawTag))
+            coordinator.debugASRModelChoice = asrChoice
+            #expect(runner.asrModelOverrideRaw == rawTag)
+            let sampleWave: [Float] = (0..<1_600).map { 0.3 * sinf(Float($0) * 0.2) }
+            let eval = runner.evaluateSamplesForDebug(
+                samples16k: sampleWave,
+                asrModelRaw: rawTag,
+                qwenModeRaw: DebugQwenPolishMode.offDeterministic.rawValue,
+                qwenBackendRaw: DebugQwenBackendChoice.auto.rawValue,
+                profileTag: VoxContextProfileTag.proseDocument.rawValue
+            )
+            #expect(!eval.rawTranscript.isEmpty)
+        }
+
+        for rawBackend: UInt32 in 0...5 {
+            let backendChoice = try #require(DebugQwenBackendChoice(rawValue: rawBackend))
+            coordinator.debugQwenBackendChoice = backendChoice
+            #expect(runner.qwenBackendOverrideRaw == rawBackend)
+            let preview = VoxCoreSession.previewNcnnPolish(
+                modelsDirectory: nil,
+                rawText: "um deploy it at 3 wait no 5 pm",
+                profileTag: VoxContextProfileTag.proseDocument.rawValue,
+                qwenMode: .offDeterministic,
+                qwenBackend: backendChoice
+            )
+            #expect(preview?.text == "Deploy it at 5:00 PM.")
+        }
+    }
+
+    @Test("QwenANEModelSpec (.qwen3_0_6b & .qwen3_4b) Bundle Validation, Static Completeness Helpers, and Multi-Call Fresh-MLState Determinism + Homophone Correction")
+    func qwenAneModelSpecsBundleValidationAndFreshMLStateMultiCallDeterminism() async throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory
+            .appendingPathComponent("vf-qwen-spec-check-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        #expect(QwenANEModelSpec.qwen3_0_6b.subdirectoryName == "qwen3-0.6b-ane")
+        #expect(QwenANEModelSpec.qwen3_0_6b.displayName == "CoreML ANE · Qwen3-0.6B-LUT6")
+        #expect(QwenANEModelSpec.qwen3_0_6b.contextLength == 512)
+        #expect(QwenANEModelSpec.qwen3_0_6b.ffnChunkNames == ["qwen_FFN_PF_lut6_chunk_01of01.mlmodelc"])
+        #expect(QwenANEModelSpec.qwen3_0_6b.lmHeadName == "qwen_lm_head_lut6.mlmodelc")
+        #expect(!QwenANEModelSpec.qwen3_0_6b.enableHomophoneCorrection)
+
+        #expect(QwenANEModelSpec.qwen3_4b.subdirectoryName == "qwen3-4b-ane")
+        #expect(QwenANEModelSpec.qwen3_4b.displayName == "CoreML ANE · Qwen3-4B-LUT4")
+        #expect(QwenANEModelSpec.qwen3_4b.contextLength == 1_024)
+        #expect(
+            QwenANEModelSpec.qwen3_4b.ffnChunkNames == [
+                "qwen_FFN_PF_lut4_chunk_01of02.mlmodelc",
+                "qwen_FFN_PF_lut4_chunk_02of02.mlmodelc"
+            ]
+        )
+        #expect(QwenANEModelSpec.qwen3_4b.lmHeadName == "qwen_lm_head_lut8.mlmodelc")
+        #expect(QwenANEModelSpec.qwen3_4b.enableHomophoneCorrection)
+
+        #expect(!CoreMLQwenANEEngine.hasCompleteBundle(at: tempRoot, spec: .qwen3_0_6b))
+        #expect(!CoreMLQwenANEEngine.hasCompleteBundle(at: tempRoot, spec: .qwen3_4b))
+        #expect(!CoreMLANERunner.hasCompleteCoreMLQwen4BBundle(at: tempRoot))
+        #expect(!CoreMLANERunner.hasCompleteQwen3AsrBundle(at: tempRoot, subdir: "qwen3-asr-0.6b-int8"))
+        #expect(!CoreMLANERunner.hasCompleteNcnnSlmBundle(at: tempRoot, subdir: "qwen3.5-2b-int8"))
+
+        for rel in QwenANEModelSpec.qwen3_4b.requiredRelativeFiles {
+            let fileURL = tempRoot.appendingPathComponent(rel, isDirectory: false)
+            try fm.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("stub".utf8).write(to: fileURL)
+        }
+        #expect(CoreMLQwenANEEngine.hasCompleteBundle(at: tempRoot, spec: .qwen3_4b))
+        #expect(CoreMLANERunner.hasCompleteCoreMLQwen4BBundle(at: tempRoot))
+        #expect(!CoreMLQwenANEEngine.hasCompleteBundle(at: tempRoot, spec: .qwen3_0_6b))
+
+        #if arch(arm64)
+        guard #available(macOS 15.0, *),
+              CoreMLANERunner.hostHasNeuralEngineComputeDevice,
+              let modelsRoot = Self.resolveRepoModelsRoot()
+        else {
+            return
+        }
+        let coremlRoot = modelsRoot.appendingPathComponent("coreml-ane", isDirectory: true)
+
+        if CoreMLQwenANEEngine.hasCompleteBundle(at: coremlRoot, spec: .qwen3_0_6b) {
+            let engine06B = try CoreMLQwenANEEngine(
+                coremlRootDirectory: coremlRoot,
+                spec: .qwen3_0_6b,
+                computeUnits: .cpuAndNeuralEngine
+            )
+            let callA1 = try engine06B.rewrite(
+                rawText: "呃我们明天下午三点开会，不对改成周四上午十点在305会议室",
+                profile: .chatMessaging,
+                selectedText: "",
+                maxNewTokens: 48,
+                budgetMillis: 3_500
+            )
+            let callInterleavingLong = try engine06B.rewrite(
+                rawText: "Translate this paragraph into concise English bullet points",
+                profile: .selectedTextCommand,
+                selectedText: "这套本地语音输入法在 macOS 上通过苹果神经网络引擎运行多块状态模型，在 Linux 与 Windows 上通过 ncnn 运行量化推理，零云端上传。",
+                maxNewTokens: 80,
+                budgetMillis: 4_000
+            )
+            let callA2 = try engine06B.rewrite(
+                rawText: "呃我们明天下午三点开会，不对改成周四上午十点在305会议室",
+                profile: .chatMessaging,
+                selectedText: "",
+                maxNewTokens: 48,
+                budgetMillis: 3_500
+            )
+            #expect(!callA1.text.isEmpty)
+            #expect(!callInterleavingLong.text.isEmpty)
+            #expect(callA1.text == callA2.text)
+            #expect(callA1.promptTokens == callA2.promptTokens)
+            #expect(callA1.generatedTokens == callA2.generatedTokens)
+        }
+
+        if CoreMLQwenANEEngine.hasCompleteBundle(at: coremlRoot, spec: .qwen3_4b) {
+            let qwen4BDir = coremlRoot.appendingPathComponent("qwen3-4b-ane", isDirectory: true)
+            let inferPlanCfg = MLModelConfiguration()
+            inferPlanCfg.computeUnits = .cpuAndNeuralEngine
+            inferPlanCfg.functionName = "infer"
+            let chunk1Plan = try await CoreMLANERunner.inspectANEComputePlan(
+                contentsOf: qwen4BDir.appendingPathComponent("qwen_FFN_PF_lut4_chunk_01of02.mlmodelc", isDirectory: true),
+                configuration: inferPlanCfg
+            )
+            let chunk2Plan = try await CoreMLANERunner.inspectANEComputePlan(
+                contentsOf: qwen4BDir.appendingPathComponent("qwen_FFN_PF_lut4_chunk_02of02.mlmodelc", isDirectory: true),
+                configuration: inferPlanCfg
+            )
+            let lmHeadPlan = try await CoreMLANERunner.inspectANEComputePlan(
+                contentsOf: qwen4BDir.appendingPathComponent("qwen_lm_head_lut8.mlmodelc", isDirectory: true),
+                computeUnits: .cpuAndNeuralEngine
+            )
+            print("[QWEN3-4B-ANE-PLAN] chunk1_ane=\(chunk1Plan.aneOpCount)/\(chunk1Plan.totalOpCount) chunk2_ane=\(chunk2Plan.aneOpCount)/\(chunk2Plan.totalOpCount) lm_head_ane=\(lmHeadPlan.aneOpCount)/\(lmHeadPlan.totalOpCount)")
+            #expect(chunk1Plan.aneOpCount > 0)
+            #expect(chunk2Plan.aneOpCount > 0)
+            #expect(lmHeadPlan.aneOpCount > 0)
+
+            let loadStartNs = DispatchTime.now().uptimeNanoseconds
+            let engine4B = try CoreMLQwenANEEngine(
+                coremlRootDirectory: coremlRoot,
+                spec: .qwen3_4b,
+                computeUnits: .cpuAndNeuralEngine
+            )
+            let loadMs = Double(DispatchTime.now().uptimeNanoseconds &- loadStartNs) / 1_000_000.0
+
+            let homophoneInput = "嗯帮我看一下这个磨型的笑果和借口文档，然后过一下云端西埃推到给特哈布发个瑞丽斯"
+            let homophoneFirst = try engine4B.rewrite(
+                rawText: homophoneInput,
+                profile: .chatMessaging,
+                selectedText: "",
+                maxNewTokens: 80,
+                budgetMillis: 4_500
+            )
+            let interleavingCommand = try engine4B.rewrite(
+                rawText: "把这句话改得礼貌专业一点但保留今天下班前的截止时间",
+                profile: .selectedTextCommand,
+                selectedText: "你写的借口文档根本跑不通，今天下班前必须修好。",
+                maxNewTokens: 96,
+                budgetMillis: 6_000
+            )
+            let homophoneSecond = try engine4B.rewrite(
+                rawText: homophoneInput,
+                profile: .chatMessaging,
+                selectedText: "",
+                maxNewTokens: 80,
+                budgetMillis: 4_500
+            )
+            let unseenQuestion = try engine4B.rewrite(
+                rawText: "嗯帮我看下这段戴码的单圆测试过了没有",
+                profile: .codeIde,
+                selectedText: "",
+                maxNewTokens: 64,
+                budgetMillis: 4_500
+            )
+            print("[QWEN3-4B-ANE-HOMOPHONE | load=\(String(format: "%.1f", loadMs))ms] prompt_tok=\(homophoneFirst.promptTokens) gen_tok=\(homophoneFirst.generatedTokens) prefill=\(String(format: "%.1f", Double(homophoneFirst.prefillMicros)/1000.0))ms decode=\(String(format: "%.1f", Double(homophoneFirst.decodeMicros)/1000.0))ms out='\(homophoneFirst.text)' | unseen='\(unseenQuestion.text)' | cmd='\(interleavingCommand.text)'")
+
+            #expect(!homophoneFirst.text.isEmpty)
+            #expect(!interleavingCommand.text.isEmpty)
+            #expect(!unseenQuestion.text.isEmpty)
+            #expect(homophoneFirst.text == homophoneSecond.text)
+            #expect(homophoneFirst.promptTokens > 64)
+            #expect(homophoneFirst.text.contains("模型"))
+            #expect(homophoneFirst.text.contains("效果"))
+            #expect(homophoneFirst.text.contains("接口文档"))
+            #expect(homophoneFirst.text.contains("帮我"))
+            #expect(!homophoneFirst.text.contains("磨型"))
+            #expect(unseenQuestion.text.contains("代码"))
+            #expect(unseenQuestion.text.contains("单元测试"))
+            #expect(unseenQuestion.text.contains("帮我"))
+
+            let runner = CoreMLANERunner(
+                modelDirectory: coremlRoot,
+                ncnnModelsDirectory: modelsRoot,
+                speechOverride: SpeechTranscriberOverride(
+                    onPushPCM: { _ in homophoneInput },
+                    onFinalizeUtterance: { homophoneInput }
+                )
+            )
+            let sampleWave: [Float] = (0..<3_200).map { 0.32 * sinf(Float($0) * 0.18) }
+            let debugEval4B = runner.evaluateSamplesForDebug(
+                samples16k: sampleWave,
+                asrModelRaw: DebugASRModelChoice.coremlSenseVoiceANE.rawValue,
+                qwenModeRaw: DebugQwenPolishMode.forceOn.rawValue,
+                qwenBackendRaw: DebugQwenBackendChoice.coremlQwen3_4B.rawValue,
+                profileTag: VoxContextProfileTag.chatMessaging.rawValue
+            )
+            #expect(debugEval4B.polishEngineUsed == "CoreML ANE · Qwen3-4B-LUT4")
+            #expect(debugEval4B.finalText == homophoneFirst.text)
+        }
+        #endif
+    }
+
+    @Test("Per-Bundle On-Demand Atomic Model Downloader: stages file:// fixtures atomically, installs Silero VAD on demand, and leaves zero partial directories on HTML/missing-file failure")
+    @MainActor
+    func perBundleAtomicModelDownloaderStagesFixturesAndRejectsBrokenMirrors() async throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory
+            .appendingPathComponent("vf-optional-bundle-dl-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let mirrorRoot = tempRoot.appendingPathComponent("mirror", isDirectory: true)
+        let sileroMirrorDir = mirrorRoot.appendingPathComponent("silero-vad", isDirectory: true)
+        try fm.createDirectory(at: sileroMirrorDir, withIntermediateDirectories: true)
+        try Data("7767517\n1 1\n".utf8).write(to: sileroMirrorDir.appendingPathComponent("silero.ncnn.param"))
+        try Data([0x01, 0x02, 0x03, 0x04]).write(to: sileroMirrorDir.appendingPathComponent("silero.ncnn.bin"))
+
+        let qwenAsrMirror = mirrorRoot.appendingPathComponent("qwen3_asr_0.6b_int8", isDirectory: true)
+        try fm.createDirectory(at: qwenAsrMirror, withIntermediateDirectories: true)
+        for rel in [
+            "model.json",
+            "vocab.txt",
+            "merges.txt",
+            "qwen3_asr_mel.ncnn.param",
+            "qwen3_asr_mel.ncnn.bin",
+            "qwen3_asr_audio_conv.ncnn.param",
+            "qwen3_asr_audio_conv.ncnn.bin",
+            "qwen3_asr_audio_encoder.ncnn.param",
+            "qwen3_asr_audio_encoder.ncnn.bin",
+            "qwen3_asr_text_embed.ncnn.param",
+            "qwen3_asr_text_embed.ncnn.bin",
+            "qwen3_asr_decoder.ncnn.param",
+            "qwen3_asr_decoder.ncnn.bin",
+            "qwen3_asr_lm_head.ncnn.param"
+        ] {
+            try Data("fixture-\(rel)".utf8).write(to: qwenAsrMirror.appendingPathComponent(rel))
+        }
+
+        let qwen35Mirror = mirrorRoot.appendingPathComponent("qwen3.5_2b_int8", isDirectory: true)
+        try fm.createDirectory(at: qwen35Mirror, withIntermediateDirectories: true)
+        for rel in [
+            "model.json",
+            "vocab.txt",
+            "merges.txt",
+            "qwen3.5_2b_embed_token.ncnn.param",
+            "qwen3.5_2b_embed_token.ncnn.bin",
+            "qwen3.5_2b_decoder.ncnn.param",
+            "qwen3.5_2b_decoder.ncnn.bin",
+            "qwen3.5_2b_proj_out.ncnn.param"
+        ] {
+            try Data("fixture-\(rel)".utf8).write(to: qwen35Mirror.appendingPathComponent(rel))
+        }
+
+        let coreml4BMirror = mirrorRoot.appendingPathComponent("anemll_qwen3_4b", isDirectory: true)
+        for rel in [
+            "meta.yaml",
+            "tokenizer_config.json",
+            "vocab.json",
+            "merges.txt"
+        ] {
+            let dest = coreml4BMirror.appendingPathComponent(rel)
+            try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("fixture-\(rel)".utf8).write(to: dest)
+        }
+        for chunk in [
+            "qwen_embeddings.mlmodelc",
+            "qwen_FFN_PF_lut4_chunk_01of02.mlmodelc",
+            "qwen_FFN_PF_lut4_chunk_02of02.mlmodelc",
+            "qwen_lm_head_lut8.mlmodelc"
+        ] {
+            for leaf in [
+                "coremldata.bin",
+                "metadata.json",
+                "model.mil",
+                "analytics/coremldata.bin",
+                "weights/weight.bin"
+            ] {
+                let dest = coreml4BMirror.appendingPathComponent("\(chunk)/\(leaf)")
+                try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data("fixture-\(chunk)-\(leaf)".utf8).write(to: dest)
+            }
+        }
+
+        let targetNcnnRoot = tempRoot.appendingPathComponent("installed-models", isDirectory: true)
+        let targetCoreMLRoot = tempRoot.appendingPathComponent("installed-coreml", isDirectory: true)
+        let runner = CoreMLANERunner(
+            modelDirectory: targetCoreMLRoot,
+            ncnnModelsDirectory: targetNcnnRoot,
+            environment: [:]
+        )
+        let store = DebugCaptureStore(
+            storageDirectory: tempRoot.appendingPathComponent("captures", isDirectory: true)
+        )
+
+        let brokenMirror = mirrorRoot.appendingPathComponent("broken_qwen35_4b", isDirectory: true)
+        try fm.createDirectory(at: brokenMirror, withIntermediateDirectories: true)
+        try Data("<!DOCTYPE html><html><body>404 Not Found</body></html>".utf8)
+            .write(to: brokenMirror.appendingPathComponent("model.json"))
+
+        let failedOK = await store.downloadAndInstallOptionalBundle(
+            .ncnnQwen35_4BInt8,
+            aneRunner: runner,
+            mirrorBaseURLs: [brokenMirror],
+            destinationRootDirectory: targetNcnnRoot
+        )
+        #expect(!failedOK)
+        #expect(!fm.fileExists(atPath: targetNcnnRoot.appendingPathComponent("qwen3.5-4b-int8").path))
+        #expect(!store.bundleState(for: .ncnnQwen35_4BInt8).isReady)
+
+        let asrOK = await store.downloadAndInstallOptionalBundle(
+            .qwen3Asr0_6BInt8,
+            aneRunner: runner,
+            mirrorBaseURLs: [qwenAsrMirror],
+            sileroVadSourceURL: sileroMirrorDir,
+            destinationRootDirectory: targetNcnnRoot
+        )
+        #expect(asrOK)
+        #expect(store.bundleState(for: .qwen3Asr0_6BInt8).isReady)
+        #expect(CoreMLANERunner.hasCompleteQwen3AsrBundle(at: targetNcnnRoot, subdir: "qwen3-asr-0.6b-int8"))
+
+        let slm2BOK = await store.downloadAndInstallOptionalBundle(
+            .ncnnQwen35_2BInt8,
+            aneRunner: runner,
+            mirrorBaseURLs: [qwen35Mirror],
+            destinationRootDirectory: targetNcnnRoot
+        )
+        #expect(slm2BOK)
+        #expect(store.bundleState(for: .ncnnQwen35_2BInt8).isReady)
+        #expect(CoreMLANERunner.hasCompleteNcnnSlmBundle(at: targetNcnnRoot, subdir: "qwen3.5-2b-int8"))
+
+        let coreml4BOK = await store.downloadAndInstallOptionalBundle(
+            .coremlQwen3_4BAne,
+            aneRunner: runner,
+            mirrorBaseURLs: [coreml4BMirror],
+            destinationRootDirectory: targetCoreMLRoot
+        )
+        #expect(coreml4BOK)
+        #expect(store.bundleState(for: .coremlQwen3_4BAne).isReady)
+        #expect(CoreMLANERunner.hasCompleteCoreMLQwen4BBundle(at: targetCoreMLRoot))
+
+        let idempotentRerunOK = await store.downloadAndInstallOptionalBundle(
+            .coremlQwen3_4BAne,
+            aneRunner: runner,
+            mirrorBaseURLs: [brokenMirror],
+            destinationRootDirectory: targetCoreMLRoot
+        )
+        #expect(idempotentRerunOK)
+
+        let leftoverTempItems = ((try? fm.contentsOfDirectory(at: targetNcnnRoot, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.lastPathComponent.hasPrefix(".") }
+        #expect(leftoverTempItems.isEmpty)
     }
 }

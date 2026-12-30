@@ -64,7 +64,121 @@ public enum NcnnModelInstallState: Sendable, Equatable {
     }
 }
 
-/// Result of re-running a captured `.wav` utterance under an explicit ASR model and Qwen3-0.6B configuration.
+/// Optional on-demand ASR and SLM bundles downloadable atomically from the Debug Inspector.
+public enum DebugDownloadableModelBundle: String, CaseIterable, Sendable, Identifiable, Codable, Equatable {
+    case baseNcnnComparisonPack = "ncnn-base-pack"
+    case qwen3Asr0_6BInt8 = "qwen3-asr-0.6b-int8"
+    case qwen3Asr1_7BInt8 = "qwen3-asr-1.7b-int8"
+    case coremlQwen3_4BAne = "qwen3-4b-ane"
+    case ncnnQwen35_2BInt8 = "qwen3.5-2b-int8"
+    case ncnnQwen35_4BInt8 = "qwen3.5-4b-int8"
+
+    public var id: String { rawValue }
+
+    /// Compact engineering title shown on Debug Inspector bundle pills.
+    public var shortTitle: String {
+        switch self {
+        case .baseNcnnComparisonPack:
+            return "ncnn Base Pack"
+        case .qwen3Asr0_6BInt8:
+            return "Qwen3-ASR-0.6B"
+        case .qwen3Asr1_7BInt8:
+            return "Qwen3-ASR-1.7B"
+        case .coremlQwen3_4BAne:
+            return "CoreML Qwen3-4B ANE"
+        case .ncnnQwen35_2BInt8:
+            return "ncnn Qwen3.5-2B"
+        case .ncnnQwen35_4BInt8:
+            return "ncnn Qwen3.5-4B"
+        }
+    }
+
+    /// Download payload size label rendered with monospaced digits.
+    public var sizeLabel: String {
+        switch self {
+        case .baseNcnnComparisonPack:
+            return "0.9 GB"
+        case .qwen3Asr0_6BInt8:
+            return "1.1 GB"
+        case .qwen3Asr1_7BInt8:
+            return "2.6 GB"
+        case .coremlQwen3_4BAne:
+            return "2.9 GB"
+        case .ncnnQwen35_2BInt8:
+            return "2.3 GB"
+        case .ncnnQwen35_4BInt8:
+            return "4.8 GB"
+        }
+    }
+
+    /// Subdirectory name under `models/` (or `models/coreml-ane/` for `.coremlQwen3_4BAne`).
+    public var subdirectoryName: String {
+        rawValue
+    }
+
+    /// True when the bundle requires `silero-vad/silero.ncnn.{param,bin}` in the `models/` root.
+    public var requiresSileroVad: Bool {
+        self == .qwen3Asr0_6BInt8 || self == .qwen3Asr1_7BInt8
+    }
+
+    /// Default upstream mirror base URLs for multi-file atomic downloads.
+    public var defaultMirrorBaseURLs: [URL] {
+        switch self {
+        case .baseNcnnComparisonPack:
+            return [DebugCaptureStore.ncnnArchiveReleaseURL]
+        case .qwen3Asr0_6BInt8:
+            return [URL(string: "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3_asr_0.6b_int8")!]
+        case .qwen3Asr1_7BInt8:
+            return [URL(string: "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3_asr_1.7b_int8")!]
+        case .coremlQwen3_4BAne:
+            return [
+                URL(string: "https://huggingface.co/anemll/anemll-Qwen3-4B-ctx1024_0.3.0/resolve/main")!,
+                URL(string: "https://hf-mirror.com/anemll/anemll-Qwen3-4B-ctx1024_0.3.0/resolve/main")!
+            ]
+        case .ncnnQwen35_2BInt8:
+            return [URL(string: "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3.5_2b_int8")!]
+        case .ncnnQwen35_4BInt8:
+            return [URL(string: "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3.5_4b_int8")!]
+        }
+    }
+}
+
+/// Availability and atomic download progress for an optional `DebugDownloadableModelBundle`.
+public enum OptionalModelBundleInstallState: Sendable, Equatable {
+    case ready(URL)
+    case notInstalled
+    case downloading(String)
+    case failed(String)
+
+    public var isReady: Bool {
+        if case .ready = self {
+            return true
+        }
+        return false
+    }
+
+    public var isDownloading: Bool {
+        if case .downloading = self {
+            return true
+        }
+        return false
+    }
+
+    public func statusBadgeText(for bundle: DebugDownloadableModelBundle) -> String {
+        switch self {
+        case .ready:
+            return "\(bundle.shortTitle) · Ready"
+        case .notInstalled:
+            return "\(bundle.shortTitle) · \(bundle.sizeLabel)"
+        case .downloading(let progress):
+            return progress
+        case .failed(let message):
+            return "\(bundle.shortTitle) Failed · \(message)"
+        }
+    }
+}
+
+/// Result of re-running a captured `.wav` utterance under an explicit ASR model and Qwen SLM configuration.
 public struct DebugABComparisonRun: Identifiable, Sendable, Codable, Equatable {
     public let id: UUID
     public let evaluatedAt: Date
@@ -172,6 +286,9 @@ public final class DebugCaptureStore {
         string: "https://github.com/focus000/VoxFlow/releases/download/v0.1.10/voxflow-models-ncnn-v0.1.10.tar.gz"
     )!
     public nonisolated static let ncnnArchiveExpectedSHA256 = "d5316098472f07e8d9f49cee7dfc4e15e2e06d4182ebf02bddd8f54c7a48b46e"
+    public nonisolated static let sileroVadArchiveURL = URL(
+        string: "https://github.com/k2-fsa/sherpa-ncnn/releases/download/models/sherpa-ncnn-silero-vad.tar.bz2"
+    )!
 
     public let storageDirectory: URL
     public private(set) var records: [DebugUtteranceRecord] = []
@@ -181,6 +298,9 @@ public final class DebugCaptureStore {
     public private(set) var isReevaluatingRecord: Bool = false
     public private(set) var isCoreMLBundleInstalled: Bool = false
     public private(set) var ncnnModelState: NcnnModelInstallState = .notInstalled
+    public private(set) var optionalBundleStates: [DebugDownloadableModelBundle: OptionalModelBundleInstallState] = Dictionary(
+        uniqueKeysWithValues: DebugDownloadableModelBundle.allCases.map { ($0, .notInstalled) }
+    )
 
     @ObservationIgnored
     private var audioPlayer: AVAudioPlayer?
@@ -215,6 +335,50 @@ public final class DebugCaptureStore {
         return base
             .appendingPathComponent("VoxFlow", isDirectory: true)
             .appendingPathComponent("models", isDirectory: true)
+    }
+
+    /// Resolves the default user-level `~/Library/Application Support/VoxFlow/models/coreml-ane` directory for optional CoreML ANE SLM bundles.
+    public nonisolated static func defaultUserCoreMLModelsDirectory() -> URL {
+        CoreMLANERunner.defaultUserDownloadedCoreMLDirectory()
+    }
+
+    /// Maps an ASR recognizer selection to its optional downloadable bundle, if applicable.
+    public nonisolated static func optionalBundle(
+        for asrChoice: DebugASRModelChoice
+    ) -> DebugDownloadableModelBundle? {
+        switch asrChoice {
+        case .ncnnSenseVoiceInt8, .ncnnZipformerBilingual:
+            return .baseNcnnComparisonPack
+        case .ncnnQwen3Asr0_6B:
+            return .qwen3Asr0_6BInt8
+        case .ncnnQwen3Asr1_7B:
+            return .qwen3Asr1_7BInt8
+        case .auto, .coremlSenseVoiceANE, .appleOnDeviceSpeech:
+            return nil
+        }
+    }
+
+    /// Maps a Qwen backend selection to its optional downloadable bundle, if applicable.
+    public nonisolated static func optionalBundle(
+        for qwenBackend: DebugQwenBackendChoice
+    ) -> DebugDownloadableModelBundle? {
+        switch qwenBackend {
+        case .ncnnQwenInt8:
+            return .baseNcnnComparisonPack
+        case .coremlQwen3_4B:
+            return .coremlQwen3_4BAne
+        case .ncnnQwen35_2B:
+            return .ncnnQwen35_2BInt8
+        case .ncnnQwen35_4B:
+            return .ncnnQwen35_4BInt8
+        case .auto, .coremlQwenANE:
+            return nil
+        }
+    }
+
+    /// Current install or download state for `bundle`.
+    public func bundleState(for bundle: DebugDownloadableModelBundle) -> OptionalModelBundleInstallState {
+        optionalBundleStates[bundle] ?? .notInstalled
     }
 
     public init(storageDirectory: URL? = nil) {
@@ -425,18 +589,77 @@ public final class DebugCaptureStore {
         selectedRecordID = nil
     }
 
-    /// Refreshes local CoreML ANE and `ncnn` comparison model bundle availability badges.
+    /// Refreshes local CoreML ANE, base `ncnn`, and optional ASR/SLM model bundle availability badges.
     public func refreshModelAvailability(aneRunner: CoreMLANERunner) {
         isCoreMLBundleInstalled = CoreMLANERunner.hasCompleteSenseVoiceCoreMLBundle(at: aneRunner.modelDirectory)
-        if ncnnModelState.isDownloading {
-            return
+        let resolvedNcnn = aneRunner.ncnnModelsDirectory
+        let userNcnnDir = Self.defaultUserNcnnModelsDirectory()
+
+        if !ncnnModelState.isDownloading {
+            if let resolvedNcnn,
+               CoreMLANERunner.hasCompleteNcnnBundle(at: resolvedNcnn)
+                || CoreMLANERunner.hasCompleteNcnnASRBundle(at: resolvedNcnn)
+            {
+                ncnnModelState = .ready(resolvedNcnn)
+            } else if CoreMLANERunner.hasCompleteNcnnBundle(at: userNcnnDir)
+                || CoreMLANERunner.hasCompleteNcnnASRBundle(at: userNcnnDir)
+            {
+                ncnnModelState = .ready(userNcnnDir)
+            } else {
+                ncnnModelState = .notInstalled
+            }
         }
-        if let resolvedNcnn = aneRunner.ncnnModelsDirectory,
-           CoreMLANERunner.hasCompleteNcnnBundle(at: resolvedNcnn) || CoreMLANERunner.hasCompleteNcnnASRBundle(at: resolvedNcnn)
-        {
-            ncnnModelState = .ready(resolvedNcnn)
-        } else {
-            ncnnModelState = .notInstalled
+
+        if !bundleState(for: .baseNcnnComparisonPack).isDownloading {
+            switch ncnnModelState {
+            case .ready(let url):
+                optionalBundleStates[.baseNcnnComparisonPack] = .ready(url)
+            case .downloading(let progress):
+                optionalBundleStates[.baseNcnnComparisonPack] = .downloading(progress)
+            case .failed(let msg):
+                optionalBundleStates[.baseNcnnComparisonPack] = .failed(msg)
+            case .notInstalled:
+                optionalBundleStates[.baseNcnnComparisonPack] = .notInstalled
+            }
+        }
+
+        let ncnnRoots: [URL] = [resolvedNcnn, userNcnnDir].compactMap { $0 }
+        for bundle in [
+            DebugDownloadableModelBundle.qwen3Asr0_6BInt8,
+            .qwen3Asr1_7BInt8,
+            .ncnnQwen35_2BInt8,
+            .ncnnQwen35_4BInt8
+        ] where !bundleState(for: bundle).isDownloading {
+            if let foundRoot = ncnnRoots.first(where: { Self.isOptionalBundleComplete(bundle, inRootDirectory: $0) }) {
+                optionalBundleStates[bundle] = .ready(
+                    foundRoot.appendingPathComponent(bundle.subdirectoryName, isDirectory: true)
+                )
+            } else if case .failed = bundleState(for: bundle) {
+                continue
+            } else {
+                optionalBundleStates[bundle] = .notInstalled
+            }
+        }
+
+        if !bundleState(for: .coremlQwen3_4BAne).isDownloading {
+            let userCoreMLRoot = Self.defaultUserCoreMLModelsDirectory()
+            if CoreMLANERunner.hasCompleteCoreMLQwen4BBundle(at: aneRunner.modelDirectory) {
+                optionalBundleStates[.coremlQwen3_4BAne] = .ready(
+                    aneRunner.modelDirectory.appendingPathComponent("qwen3-4b-ane", isDirectory: true)
+                )
+            } else if CoreMLANERunner.hasCompleteCoreMLQwen4BBundle(at: userCoreMLRoot) {
+                optionalBundleStates[.coremlQwen3_4BAne] = .ready(
+                    userCoreMLRoot.appendingPathComponent("qwen3-4b-ane", isDirectory: true)
+                )
+            } else if aneRunner.hasInstalledCoreMLQwenBundle(spec: .qwen3_4b) {
+                optionalBundleStates[.coremlQwen3_4BAne] = .ready(
+                    userCoreMLRoot.appendingPathComponent("qwen3-4b-ane", isDirectory: true)
+                )
+            } else if case .failed = bundleState(for: .coremlQwen3_4BAne) {
+                return
+            } else {
+                optionalBundleStates[.coremlQwen3_4BAne] = .notInstalled
+            }
         }
     }
 
@@ -459,10 +682,12 @@ public final class DebugCaptureStore {
         if verifyComplete(targetDir) {
             aneRunner.ncnnModelsDirectory = targetDir
             ncnnModelState = .ready(targetDir)
+            optionalBundleStates[.baseNcnnComparisonPack] = .ready(targetDir)
             return true
         }
 
         ncnnModelState = .downloading("Downloading voxflow-models-ncnn-v0.1.10.tar.gz…")
+        optionalBundleStates[.baseNcnnComparisonPack] = .downloading("Downloading ncnn Base Pack…")
         let fm = FileManager.default
         let tempWork = fm.temporaryDirectory.appendingPathComponent("vf-ncnn-dl-\(UUID().uuidString)", isDirectory: true)
         defer {
@@ -474,25 +699,30 @@ public final class DebugCaptureStore {
             let (downloadedFile, response) = try await URLSession.shared.download(from: archiveURL)
             if let http = response as? HTTPURLResponse, http.statusCode != 200 {
                 ncnnModelState = .failed("HTTP \(http.statusCode)")
+                optionalBundleStates[.baseNcnnComparisonPack] = .failed("HTTP \(http.statusCode)")
                 return false
             }
             let stagedArchive = tempWork.appendingPathComponent("voxflow-models-ncnn-v0.1.10.tar.gz", isDirectory: false)
             try fm.moveItem(at: downloadedFile, to: stagedArchive)
 
             ncnnModelState = .downloading("Verifying SHA-256 digest…")
+            optionalBundleStates[.baseNcnnComparisonPack] = .downloading("Verifying SHA-256 digest…")
             let actualSHA256 = try Self.computeSHA256Hex(forFileAt: stagedArchive)
             guard actualSHA256.caseInsensitiveCompare(expectedSHA256) == .orderedSame else {
                 ncnnModelState = .failed("SHA-256 mismatch")
+                optionalBundleStates[.baseNcnnComparisonPack] = .failed("SHA-256 mismatch")
                 return false
             }
 
             ncnnModelState = .downloading("Extracting ncnn models atomically…")
+            optionalBundleStates[.baseNcnnComparisonPack] = .downloading("Extracting ncnn models atomically…")
             let unpackDir = tempWork.appendingPathComponent("unpack", isDirectory: true)
             try fm.createDirectory(at: unpackDir, withIntermediateDirectories: true)
 
             let unpackOK = try Self.extractTarGz(archiveURL: stagedArchive, into: unpackDir)
             guard unpackOK else {
                 ncnnModelState = .failed("tar extraction failed")
+                optionalBundleStates[.baseNcnnComparisonPack] = .failed("tar extraction failed")
                 return false
             }
 
@@ -503,6 +733,7 @@ public final class DebugCaptureStore {
             }
             guard verifyComplete(resolvedStage) else {
                 ncnnModelState = .failed("Incomplete model bundle")
+                optionalBundleStates[.baseNcnnComparisonPack] = .failed("Incomplete model bundle")
                 return false
             }
 
@@ -518,11 +749,396 @@ public final class DebugCaptureStore {
 
             aneRunner.ncnnModelsDirectory = targetDir
             ncnnModelState = .ready(targetDir)
+            optionalBundleStates[.baseNcnnComparisonPack] = .ready(targetDir)
             return true
         } catch {
             ncnnModelState = .failed(error.localizedDescription)
+            optionalBundleStates[.baseNcnnComparisonPack] = .failed(error.localizedDescription)
             return false
         }
+    }
+
+    private struct BundleRemoteFileSpec: Sendable {
+        let relativePath: String
+        let minBytes: Int64
+    }
+
+    /// Downloads and atomically installs any `DebugDownloadableModelBundle` (`Qwen3-ASR-0.6B/1.7B`, `CoreML Qwen3-4B ANE`, `ncnn Qwen3.5-2B/4B`, or base `ncnn` archive) using temporary staging directories and atomic filesystem replacement.
+    @discardableResult
+    public func downloadAndInstallOptionalBundle(
+        _ bundle: DebugDownloadableModelBundle,
+        aneRunner: CoreMLANERunner,
+        mirrorBaseURLs: [URL]? = nil,
+        sileroVadSourceURL: URL? = nil,
+        destinationRootDirectory: URL? = nil
+    ) async -> Bool {
+        if bundle == .baseNcnnComparisonPack {
+            return await downloadAndInstallNcnnComparisonModels(
+                aneRunner: aneRunner,
+                archiveURL: mirrorBaseURLs?.first ?? Self.ncnnArchiveReleaseURL,
+                destinationDirectory: destinationRootDirectory
+            )
+        }
+        if bundleState(for: bundle).isDownloading {
+            return false
+        }
+
+        let targetRoot: URL
+        if let destinationRootDirectory {
+            targetRoot = destinationRootDirectory
+        } else if bundle == .coremlQwen3_4BAne {
+            targetRoot = Self.defaultUserCoreMLModelsDirectory()
+        } else {
+            targetRoot = Self.defaultUserNcnnModelsDirectory()
+        }
+
+        let finalBundleDir = targetRoot.appendingPathComponent(bundle.subdirectoryName, isDirectory: true)
+        if Self.isOptionalBundleComplete(bundle, inRootDirectory: targetRoot) {
+            if bundle != .coremlQwen3_4BAne {
+                aneRunner.ncnnModelsDirectory = targetRoot
+            }
+            optionalBundleStates[bundle] = .ready(finalBundleDir)
+            return true
+        }
+
+        let bases = (mirrorBaseURLs?.isEmpty == false) ? mirrorBaseURLs! : bundle.defaultMirrorBaseURLs
+        let fileSpecs = Self.remoteFileSpecs(for: bundle)
+        guard !bases.isEmpty, !fileSpecs.isEmpty else {
+            optionalBundleStates[bundle] = .failed("No mirror configured")
+            return false
+        }
+
+        optionalBundleStates[bundle] = .downloading("Downloading \(bundle.shortTitle) (0/\(fileSpecs.count))…")
+        let fm = FileManager.default
+        let stageBundleDir = targetRoot.appendingPathComponent(
+            ".\(bundle.subdirectoryName).tmp.\(UUID().uuidString)",
+            isDirectory: true
+        )
+        defer {
+            try? fm.removeItem(at: stageBundleDir)
+        }
+
+        do {
+            try fm.createDirectory(at: targetRoot, withIntermediateDirectories: true)
+            try fm.createDirectory(at: stageBundleDir, withIntermediateDirectories: true)
+
+            if bundle.requiresSileroVad && !Self.hasCompleteSileroVad(in: targetRoot) {
+                optionalBundleStates[bundle] = .downloading("Installing Silero VAD…")
+                let vadOK = try await Self.ensureSileroVadInstalled(
+                    intoRootDirectory: targetRoot,
+                    explicitSourceURL: sileroVadSourceURL,
+                    fallbackExistingModelsDir: aneRunner.ncnnModelsDirectory,
+                    mirrorBases: bases
+                )
+                guard vadOK else {
+                    optionalBundleStates[bundle] = .failed("Silero VAD fetch failed")
+                    return false
+                }
+            }
+
+            for (idx, spec) in fileSpecs.enumerated() {
+                optionalBundleStates[bundle] = .downloading(
+                    "Downloading \(bundle.shortTitle) (\(idx + 1)/\(fileSpecs.count))…"
+                )
+                let stagedDest = stageBundleDir.appendingPathComponent(spec.relativePath, isDirectory: false)
+                try fm.createDirectory(at: stagedDest.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+                let existingInstalledFile = finalBundleDir.appendingPathComponent(spec.relativePath, isDirectory: false)
+                let allowFixtureSize = bases.allSatisfy(\.isFileURL)
+                let minRequiredBytes: Int64 = allowFixtureSize ? 1 : spec.minBytes
+
+                if Self.isValidDownloadedModelFile(at: existingInstalledFile, minBytes: minRequiredBytes) {
+                    try fm.copyItem(at: existingInstalledFile, to: stagedDest)
+                    continue
+                }
+
+                var fetchedFile = false
+                for base in bases {
+                    let remoteURL = base.appendingPathComponent(spec.relativePath, isDirectory: false)
+                    guard let (tmpFile, response) = try? await URLSession.shared.download(from: remoteURL) else {
+                        continue
+                    }
+                    let statusOK = (response as? HTTPURLResponse).map { $0.statusCode == 200 } ?? remoteURL.isFileURL
+                    let effectiveMin: Int64 = remoteURL.isFileURL ? 1 : spec.minBytes
+                    guard statusOK,
+                          Self.isValidDownloadedModelFile(at: tmpFile, minBytes: effectiveMin)
+                    else {
+                        try? fm.removeItem(at: tmpFile)
+                        continue
+                    }
+                    let partURL = stagedDest.appendingPathExtension("part.\(UUID().uuidString)")
+                    try? fm.removeItem(at: partURL)
+                    try fm.moveItem(at: tmpFile, to: partURL)
+                    if fm.fileExists(atPath: stagedDest.path) {
+                        _ = try fm.replaceItemAt(stagedDest, withItemAt: partURL)
+                    } else {
+                        try fm.moveItem(at: partURL, to: stagedDest)
+                    }
+                    fetchedFile = true
+                    break
+                }
+
+                guard fetchedFile else {
+                    optionalBundleStates[bundle] = .failed("Missing \(spec.relativePath)")
+                    return false
+                }
+            }
+
+            for spec in fileSpecs {
+                let stagedFile = stageBundleDir.appendingPathComponent(spec.relativePath, isDirectory: false)
+                guard Self.isValidDownloadedModelFile(at: stagedFile, minBytes: 1) else {
+                    optionalBundleStates[bundle] = .failed("Incomplete staged files")
+                    return false
+                }
+            }
+
+            if fm.fileExists(atPath: finalBundleDir.path) {
+                _ = try fm.replaceItemAt(finalBundleDir, withItemAt: stageBundleDir)
+            } else {
+                try fm.moveItem(at: stageBundleDir, to: finalBundleDir)
+            }
+
+            guard Self.isOptionalBundleComplete(bundle, inRootDirectory: targetRoot) else {
+                optionalBundleStates[bundle] = .failed("Bundle verification failed")
+                return false
+            }
+
+            if bundle != .coremlQwen3_4BAne {
+                if destinationRootDirectory != nil || aneRunner.ncnnModelsDirectory == nil {
+                    aneRunner.ncnnModelsDirectory = targetRoot
+                }
+            }
+            optionalBundleStates[bundle] = .ready(finalBundleDir)
+            return true
+        } catch {
+            optionalBundleStates[bundle] = .failed(error.localizedDescription)
+            return false
+        }
+    }
+
+    nonisolated internal static func isOptionalBundleComplete(
+        _ bundle: DebugDownloadableModelBundle,
+        inRootDirectory rootDir: URL
+    ) -> Bool {
+        switch bundle {
+        case .baseNcnnComparisonPack:
+            return CoreMLANERunner.hasCompleteNcnnBundle(at: rootDir)
+                || CoreMLANERunner.hasCompleteNcnnASRBundle(at: rootDir)
+        case .qwen3Asr0_6BInt8, .qwen3Asr1_7BInt8:
+            return CoreMLANERunner.hasCompleteQwen3AsrBundle(at: rootDir, subdir: bundle.subdirectoryName)
+        case .coremlQwen3_4BAne:
+            return CoreMLANERunner.hasCompleteCoreMLQwen4BBundle(at: rootDir)
+        case .ncnnQwen35_2BInt8, .ncnnQwen35_4BInt8:
+            return CoreMLANERunner.hasCompleteNcnnSlmBundle(at: rootDir, subdir: bundle.subdirectoryName)
+        }
+    }
+
+    nonisolated private static func remoteFileSpecs(
+        for bundle: DebugDownloadableModelBundle
+    ) -> [BundleRemoteFileSpec] {
+        switch bundle {
+        case .baseNcnnComparisonPack:
+            return []
+        case .qwen3Asr0_6BInt8:
+            return [
+                BundleRemoteFileSpec(relativePath: "model.json", minBytes: 500),
+                BundleRemoteFileSpec(relativePath: "vocab.txt", minBytes: 1_000_000),
+                BundleRemoteFileSpec(relativePath: "merges.txt", minBytes: 1_000_000),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_mel.ncnn.param", minBytes: 100),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_mel.ncnn.bin", minBytes: 10_000),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_audio_conv.ncnn.param", minBytes: 200),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_audio_conv.ncnn.bin", minBytes: 1_000_000),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_audio_encoder.ncnn.param", minBytes: 10_000),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_audio_encoder.ncnn.bin", minBytes: 100_000_000),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_text_embed.ncnn.param", minBytes: 50),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_text_embed.ncnn.bin", minBytes: 200_000_000),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_decoder.ncnn.param", minBytes: 20_000),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_decoder.ncnn.bin", minBytes: 350_000_000),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_lm_head.ncnn.param", minBytes: 50)
+            ]
+        case .qwen3Asr1_7BInt8:
+            return [
+                BundleRemoteFileSpec(relativePath: "model.json", minBytes: 500),
+                BundleRemoteFileSpec(relativePath: "vocab.txt", minBytes: 1_000_000),
+                BundleRemoteFileSpec(relativePath: "merges.txt", minBytes: 1_000_000),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_mel.ncnn.param", minBytes: 100),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_mel.ncnn.bin", minBytes: 10_000),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_audio_conv.ncnn.param", minBytes: 200),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_audio_conv.ncnn.bin", minBytes: 1_000_000),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_audio_encoder.ncnn.param", minBytes: 10_000),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_audio_encoder.ncnn.bin", minBytes: 200_000_000),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_text_embed.ncnn.param", minBytes: 50),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_text_embed.ncnn.bin", minBytes: 400_000_000),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_decoder.ncnn.param", minBytes: 20_000),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_decoder.ncnn.bin", minBytes: 1_000_000_000),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_lm_head.ncnn.param", minBytes: 50)
+            ]
+        case .coremlQwen3_4BAne:
+            var specs: [BundleRemoteFileSpec] = [
+                BundleRemoteFileSpec(relativePath: "meta.yaml", minBytes: 100),
+                BundleRemoteFileSpec(relativePath: "tokenizer_config.json", minBytes: 500),
+                BundleRemoteFileSpec(relativePath: "vocab.json", minBytes: 2_000_000),
+                BundleRemoteFileSpec(relativePath: "merges.txt", minBytes: 1_500_000)
+            ]
+            let chunks: [(String, Int64, Int64)] = [
+                ("qwen_embeddings.mlmodelc", 500_000_000, 500),
+                ("qwen_FFN_PF_lut4_chunk_01of02.mlmodelc", 700_000_000, 500_000),
+                ("qwen_FFN_PF_lut4_chunk_02of02.mlmodelc", 700_000_000, 500_000),
+                ("qwen_lm_head_lut8.mlmodelc", 250_000_000, 5_000)
+            ]
+            for (bundleName, minWeightBytes, minMilBytes) in chunks {
+                specs.append(BundleRemoteFileSpec(relativePath: "\(bundleName)/coremldata.bin", minBytes: 100))
+                specs.append(BundleRemoteFileSpec(relativePath: "\(bundleName)/metadata.json", minBytes: 300))
+                specs.append(BundleRemoteFileSpec(relativePath: "\(bundleName)/model.mil", minBytes: minMilBytes))
+                specs.append(BundleRemoteFileSpec(relativePath: "\(bundleName)/analytics/coremldata.bin", minBytes: 50))
+                specs.append(BundleRemoteFileSpec(relativePath: "\(bundleName)/weights/weight.bin", minBytes: minWeightBytes))
+            }
+            return specs
+        case .ncnnQwen35_2BInt8:
+            return [
+                BundleRemoteFileSpec(relativePath: "model.json", minBytes: 500),
+                BundleRemoteFileSpec(relativePath: "vocab.txt", minBytes: 1_000_000),
+                BundleRemoteFileSpec(relativePath: "merges.txt", minBytes: 1_000_000),
+                BundleRemoteFileSpec(relativePath: "qwen3.5_2b_embed_token.ncnn.param", minBytes: 50),
+                BundleRemoteFileSpec(relativePath: "qwen3.5_2b_embed_token.ncnn.bin", minBytes: 500_000_000),
+                BundleRemoteFileSpec(relativePath: "qwen3.5_2b_decoder.ncnn.param", minBytes: 20_000),
+                BundleRemoteFileSpec(relativePath: "qwen3.5_2b_decoder.ncnn.bin", minBytes: 1_000_000_000),
+                BundleRemoteFileSpec(relativePath: "qwen3.5_2b_proj_out.ncnn.param", minBytes: 50)
+            ]
+        case .ncnnQwen35_4BInt8:
+            return [
+                BundleRemoteFileSpec(relativePath: "model.json", minBytes: 500),
+                BundleRemoteFileSpec(relativePath: "vocab.txt", minBytes: 1_000_000),
+                BundleRemoteFileSpec(relativePath: "merges.txt", minBytes: 1_000_000),
+                BundleRemoteFileSpec(relativePath: "qwen3.5_4b_embed_token.ncnn.param", minBytes: 50),
+                BundleRemoteFileSpec(relativePath: "qwen3.5_4b_embed_token.ncnn.bin", minBytes: 800_000_000),
+                BundleRemoteFileSpec(relativePath: "qwen3.5_4b_decoder.ncnn.param", minBytes: 20_000),
+                BundleRemoteFileSpec(relativePath: "qwen3.5_4b_decoder.ncnn.bin", minBytes: 2_000_000_000),
+                BundleRemoteFileSpec(relativePath: "qwen3.5_4b_proj_out.ncnn.param", minBytes: 50)
+            ]
+        }
+    }
+
+    nonisolated private static func isValidDownloadedModelFile(at url: URL, minBytes: Int64) -> Bool {
+        let fm = FileManager.default
+        guard let attrs = try? fm.attributesOfItem(atPath: url.path),
+              let size = attrs[.size] as? NSNumber,
+              size.int64Value >= max(1, minBytes)
+        else {
+            return false
+        }
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return false
+        }
+        defer { try? handle.close() }
+        if let prefixData = try? handle.read(upToCount: 64),
+           let prefixStr = String(data: prefixData, encoding: .utf8)?
+               .trimmingCharacters(in: .whitespacesAndNewlines)
+               .lowercased()
+        {
+            if prefixStr.hasPrefix("<!doctype html") || prefixStr.hasPrefix("<html") {
+                return false
+            }
+        }
+        return true
+    }
+
+    nonisolated private static func hasCompleteSileroVad(in rootDirectory: URL) -> Bool {
+        isValidDownloadedModelFile(
+            at: rootDirectory.appendingPathComponent("silero-vad/silero.ncnn.param", isDirectory: false),
+            minBytes: 1
+        ) && isValidDownloadedModelFile(
+            at: rootDirectory.appendingPathComponent("silero-vad/silero.ncnn.bin", isDirectory: false),
+            minBytes: 1
+        )
+    }
+
+    nonisolated private static func ensureSileroVadInstalled(
+        intoRootDirectory rootDir: URL,
+        explicitSourceURL: URL?,
+        fallbackExistingModelsDir: URL?,
+        mirrorBases: [URL]
+    ) async throws -> Bool {
+        if hasCompleteSileroVad(in: rootDir) {
+            return true
+        }
+        let fm = FileManager.default
+        let destVadDir = rootDir.appendingPathComponent("silero-vad", isDirectory: true)
+        let stageVadDir = rootDir.appendingPathComponent(".silero-vad.tmp.\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: stageVadDir) }
+
+        func stageFromLocalDirectory(_ srcDir: URL) throws -> Bool {
+            let srcParam = srcDir.appendingPathComponent("silero.ncnn.param", isDirectory: false)
+            let srcBin = srcDir.appendingPathComponent("silero.ncnn.bin", isDirectory: false)
+            guard isValidDownloadedModelFile(at: srcParam, minBytes: 1),
+                  isValidDownloadedModelFile(at: srcBin, minBytes: 1)
+            else {
+                return false
+            }
+            try fm.createDirectory(at: stageVadDir, withIntermediateDirectories: true)
+            try fm.copyItem(at: srcParam, to: stageVadDir.appendingPathComponent("silero.ncnn.param"))
+            try fm.copyItem(at: srcBin, to: stageVadDir.appendingPathComponent("silero.ncnn.bin"))
+            if fm.fileExists(atPath: destVadDir.path) {
+                _ = try fm.replaceItemAt(destVadDir, withItemAt: stageVadDir)
+            } else {
+                try fm.moveItem(at: stageVadDir, to: destVadDir)
+            }
+            return hasCompleteSileroVad(in: rootDir)
+        }
+
+        if let explicitSourceURL, explicitSourceURL.isFileURL {
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: explicitSourceURL.path, isDirectory: &isDir), isDir.boolValue {
+                return try stageFromLocalDirectory(explicitSourceURL)
+            }
+        }
+
+        for base in mirrorBases where base.isFileURL {
+            let siblingVad = base.deletingLastPathComponent().appendingPathComponent("silero-vad", isDirectory: true)
+            if (try? stageFromLocalDirectory(siblingVad)) == true {
+                return true
+            }
+        }
+
+        if explicitSourceURL == nil,
+           let existingRoot = fallbackExistingModelsDir,
+           (try? stageFromLocalDirectory(existingRoot.appendingPathComponent("silero-vad", isDirectory: true))) == true
+        {
+            return true
+        }
+
+        let archiveURL = explicitSourceURL ?? sileroVadArchiveURL
+        let tempArchiveWork = fm.temporaryDirectory.appendingPathComponent("vf-vad-dl-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tempArchiveWork) }
+        try fm.createDirectory(at: tempArchiveWork, withIntermediateDirectories: true)
+
+        let (downloadedTmp, response) = try await URLSession.shared.download(from: archiveURL)
+        if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+            return false
+        }
+        let archiveFile = tempArchiveWork.appendingPathComponent(archiveURL.lastPathComponent, isDirectory: false)
+        try fm.moveItem(at: downloadedTmp, to: archiveFile)
+
+        let unpackDir = tempArchiveWork.appendingPathComponent("unpack", isDirectory: true)
+        try fm.createDirectory(at: unpackDir, withIntermediateDirectories: true)
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+        proc.arguments = ["-xf", archiveFile.path, "-C", unpackDir.path]
+        try proc.run()
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0 else {
+            return false
+        }
+
+        if try stageFromLocalDirectory(unpackDir) {
+            return true
+        }
+        if let subdirs = try? fm.contentsOfDirectory(at: unpackDir, includingPropertiesForKeys: nil) {
+            for sub in subdirs where (try? stageFromLocalDirectory(sub)) == true {
+                return true
+            }
+        }
+        return false
     }
 
     /// Writes `16 kHz` mono `Float` samples (`[-1.0, 1.0]`) atomically as a standard 16-bit little-endian RIFF PCM `.wav` file.
