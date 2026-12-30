@@ -317,11 +317,11 @@ public final class VoxFlowCoordinator {
     public static let openWelcomeNotificationName = Notification.Name("com.voxflow.macos.openWelcome")
     public static let openDebugInspectorNotificationName = Notification.Name("com.voxflow.macos.openDebugInspector")
 
-    /// Semantic release version formatted as `vX.Y.Z` from `CFBundleShortVersionString` (falling back to `"v0.1.11"` in unbundled SPM tests).
+    /// Semantic release version formatted as `vX.Y.Z` from `CFBundleShortVersionString` (falling back to `"v0.1.12"` in unbundled SPM tests).
     public nonisolated static var appVersionDisplayString: String {
         let raw = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !raw.isEmpty else { return "v0.1.11" }
+        guard !raw.isEmpty else { return "v0.1.12" }
         return raw.hasPrefix("v") ? raw : "v\(raw)"
     }
 

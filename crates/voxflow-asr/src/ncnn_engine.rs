@@ -252,6 +252,12 @@ impl NcnnSpeechEngine {
             AsrModelSelection::NcnnZipformerBilingual => {
                 self.ensure_zipformer_loaded()?;
             }
+            AsrModelSelection::NcnnQwen3Asr0_6bInt8 | AsrModelSelection::NcnnQwen3Asr1_7bInt8 => {
+                return Err(VoxError::ModelLoad {
+                    model_id: selection.ncnn_bundle_subdir().unwrap_or("qwen3-asr").to_owned(),
+                    detail: "Qwen3-ASR ncnn runner not yet loaded".to_owned(),
+                });
+            }
         }
         self.model_selection = selection;
         Ok(())

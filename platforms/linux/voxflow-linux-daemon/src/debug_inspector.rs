@@ -41,12 +41,14 @@ pub fn validate_linux_asr_model(selection: AsrModelSelection) -> VoxResult<AsrMo
     match selection {
         AsrModelSelection::Auto
         | AsrModelSelection::NcnnSenseVoiceInt8
-        | AsrModelSelection::NcnnZipformerBilingual => Ok(selection),
+        | AsrModelSelection::NcnnZipformerBilingual
+        | AsrModelSelection::NcnnQwen3Asr0_6bInt8
+        | AsrModelSelection::NcnnQwen3Asr1_7bInt8 => Ok(selection),
         AsrModelSelection::CoreMlSenseVoiceAne | AsrModelSelection::AppleOnDeviceSpeech => {
             Err(VoxError::InvalidValue {
                 field: "asr_model",
                 reason: format!(
-                    "ASR model '{}' is not supported on Linux; expected auto, ncnn-sense-voice-int8, or ncnn-zipformer-bilingual",
+                    "ASR model '{}' is not supported on Linux; expected auto, ncnn-sense-voice-int8, ncnn-zipformer-bilingual, ncnn-qwen3-asr-0.6b-int8, or ncnn-qwen3-asr-1.7b-int8",
                     selection.as_slug()
                 ),
             })
@@ -54,16 +56,21 @@ pub fn validate_linux_asr_model(selection: AsrModelSelection) -> VoxResult<AsrMo
     }
 }
 
-/// Validates that `selection` names a Qwen3-0.6B execution backend available on Linux (`ncnn`).
+/// Validates that `selection` names a neural Qwen SLM execution backend available on Linux (`ncnn`).
 pub fn validate_linux_qwen_backend(
     selection: QwenBackendSelection,
 ) -> VoxResult<QwenBackendSelection> {
     match selection {
-        QwenBackendSelection::Auto | QwenBackendSelection::NcnnQwenInt8 => Ok(selection),
-        QwenBackendSelection::CoreMlQwenAne => Err(VoxError::InvalidValue {
-            field: "qwen_backend",
-            reason: "CoreML ANE Qwen backend is not available on Linux".to_owned(),
-        }),
+        QwenBackendSelection::Auto
+        | QwenBackendSelection::NcnnQwenInt8
+        | QwenBackendSelection::NcnnQwen35_2bInt8
+        | QwenBackendSelection::NcnnQwen35_4bInt8 => Ok(selection),
+        QwenBackendSelection::CoreMlQwenAne | QwenBackendSelection::CoreMlQwen3_4bAne => {
+            Err(VoxError::InvalidValue {
+                field: "qwen_backend",
+                reason: "CoreML ANE Qwen backend is not available on Linux".to_owned(),
+            })
+        }
     }
 }
 
@@ -720,6 +727,11 @@ pub fn build_ncnn_speech_for_selection(
         }
         AsrModelSelection::NcnnZipformerBilingual => {
             NcnnSpeechEngine::zipformer_only(profile, bundles)
+        }
+        AsrModelSelection::NcnnQwen3Asr0_6bInt8 | AsrModelSelection::NcnnQwen3Asr1_7bInt8 => {
+            let mut eng = NcnnSpeechEngine::from_bundle(profile, bundles)?;
+            eng.set_model_selection(valid)?;
+            Ok(eng)
         }
         AsrModelSelection::CoreMlSenseVoiceAne | AsrModelSelection::AppleOnDeviceSpeech => {
             unreachable!("validated Linux ASR selection")

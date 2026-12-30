@@ -600,16 +600,18 @@ int32_t vf_bean_get_status(
     VfBeanDriveOutcome *out_outcome
 );
 
-/** Runtime ASR model selection tags for Debug Inspector overrides (`0..=4`). */
+/** Runtime ASR model selection tags for Debug Inspector overrides (`0..=6`). */
 enum VfAsrModelTag {
     VF_ASR_MODEL_AUTO = 0,
     VF_ASR_MODEL_COREML_SENSE_VOICE_ANE = 1,
     VF_ASR_MODEL_NCNN_SENSE_VOICE_INT8 = 2,
     VF_ASR_MODEL_NCNN_ZIPFORMER_BILINGUAL = 3,
-    VF_ASR_MODEL_APPLE_ON_DEVICE_SPEECH = 4
+    VF_ASR_MODEL_APPLE_ON_DEVICE_SPEECH = 4,
+    VF_ASR_MODEL_NCNN_QWEN3_ASR_0_6B_INT8 = 5,
+    VF_ASR_MODEL_NCNN_QWEN3_ASR_1_7B_INT8 = 6
 };
 
-/** Runtime Qwen3-0.6B neural polish mode tags (`0..=3`). */
+/** Runtime neural Qwen SLM polish mode tags (`0..=3`). */
 enum VfQwenModeTag {
     VF_QWEN_MODE_AUTO = 0,
     VF_QWEN_MODE_FORCE_ON = 1,
@@ -617,11 +619,14 @@ enum VfQwenModeTag {
     VF_QWEN_MODE_BYPASS_RAW = 3
 };
 
-/** Runtime Qwen3-0.6B backend engine selection tags (`0..=2`). */
+/** Runtime neural Qwen SLM backend and parameter scale selection tags (`0..=5`). */
 enum VfQwenBackendTag {
     VF_QWEN_BACKEND_AUTO = 0,
     VF_QWEN_BACKEND_COREML_ANE = 1,
-    VF_QWEN_BACKEND_NCNN_INT8 = 2
+    VF_QWEN_BACKEND_NCNN_INT8 = 2,
+    VF_QWEN_BACKEND_COREML_QWEN3_4B_ANE = 3,
+    VF_QWEN_BACKEND_NCNN_QWEN35_2B_INT8 = 4,
+    VF_QWEN_BACKEND_NCNN_QWEN35_4B_INT8 = 5
 };
 
 /** Post-ASR polish tier discriminant tags (`0..=3`). */
@@ -698,6 +703,23 @@ int32_t vf_ncnn_polish_preview(
     const char *selected_utf8,
     size_t selected_len,
     uint32_t qwen_mode_tag,
+    char *out_polished_utf8,
+    size_t out_cap,
+    size_t *out_written,
+    uint32_t *out_tier_tag,
+    uint64_t *out_latency_ms
+);
+
+/** Evaluates `FastPolishEngine` + explicit `qwen_backend_tag` (`0.6B`, `2B`, or `4B` `ncnn` SLM) under `qwen_mode_tag`. */
+int32_t vf_ncnn_polish_preview_with_backend(
+    const char *models_dir_utf8,
+    const char *raw_utf8,
+    size_t raw_len,
+    uint32_t profile_tag,
+    const char *selected_utf8,
+    size_t selected_len,
+    uint32_t qwen_mode_tag,
+    uint32_t qwen_backend_tag,
     char *out_polished_utf8,
     size_t out_cap,
     size_t *out_written,

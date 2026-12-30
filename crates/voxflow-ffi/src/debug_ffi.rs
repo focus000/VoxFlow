@@ -10,7 +10,7 @@ use voxflow_core::{
     SurroundingContext,
 };
 use voxflow_polish::FastPolishEngine;
-use voxflow_types::{AsrModelSelection, Decibels, QwenPolishMode};
+use voxflow_types::{AsrModelSelection, Decibels, QwenBackendSelection, QwenPolishMode};
 
 use crate::{
     ffi_guard_status, ffi_guard_value, parse_opt_cstr, parse_utf8_slice, vox_err_tuple,
@@ -28,6 +28,8 @@ pub const VF_ASR_MODEL_COREML_SENSE_VOICE_ANE: u32 = 1;
 pub const VF_ASR_MODEL_NCNN_SENSE_VOICE_INT8: u32 = 2;
 pub const VF_ASR_MODEL_NCNN_ZIPFORMER_BILINGUAL: u32 = 3;
 pub const VF_ASR_MODEL_APPLE_ON_DEVICE_SPEECH: u32 = 4;
+pub const VF_ASR_MODEL_NCNN_QWEN3_ASR_0_6B_INT8: u32 = 5;
+pub const VF_ASR_MODEL_NCNN_QWEN3_ASR_1_7B_INT8: u32 = 6;
 
 pub const VF_QWEN_MODE_AUTO: u32 = 0;
 pub const VF_QWEN_MODE_FORCE_ON: u32 = 1;
@@ -37,6 +39,9 @@ pub const VF_QWEN_MODE_BYPASS_RAW: u32 = 3;
 pub const VF_QWEN_BACKEND_AUTO: u32 = 0;
 pub const VF_QWEN_BACKEND_COREML_ANE: u32 = 1;
 pub const VF_QWEN_BACKEND_NCNN_INT8: u32 = 2;
+pub const VF_QWEN_BACKEND_COREML_QWEN3_4B_ANE: u32 = 3;
+pub const VF_QWEN_BACKEND_NCNN_QWEN35_2B_INT8: u32 = 4;
+pub const VF_QWEN_BACKEND_NCNN_QWEN35_4B_INT8: u32 = 5;
 
 pub const VF_POLISH_TIER_BYPASS: u32 = 0;
 pub const VF_POLISH_TIER_1_DETERMINISTIC: u32 = 1;
@@ -354,14 +359,51 @@ pub unsafe extern "C" fn vf_ncnn_polish_preview(
     out_tier_tag: *mut u32,
     out_latency_ms: *mut u64,
 ) -> i32 {
+    unsafe {
+        vf_ncnn_polish_preview_with_backend(
+            models_dir_utf8,
+            raw_utf8,
+            raw_len,
+            profile_tag,
+            selected_utf8,
+            selected_len,
+            qwen_mode_tag,
+            VF_QWEN_BACKEND_NCNN_INT8,
+            out_polished_utf8,
+            out_cap,
+            out_written,
+            out_tier_tag,
+            out_latency_ms,
+        )
+    }
+}
+
+/// Evaluates `FastPolishEngine` + explicit `qwen_backend_tag` (`0.6B`, `2B`, or `4B` `ncnn` SLM) under `qwen_mode_tag`.
+#[no_mangle]
+pub unsafe extern "C" fn vf_ncnn_polish_preview_with_backend(
+    models_dir_utf8: *const c_char,
+    raw_utf8: *const c_char,
+    raw_len: usize,
+    profile_tag: u32,
+    selected_utf8: *const c_char,
+    selected_len: usize,
+    qwen_mode_tag: u32,
+    qwen_backend_tag: u32,
+    out_polished_utf8: *mut c_char,
+    out_cap: usize,
+    out_written: *mut usize,
+    out_tier_tag: *mut u32,
+    out_latency_ms: *mut u64,
+) -> i32 {
     ffi_guard_status(|| {
         if out_written.is_null() {
             return Err((
                 VF_ERR_INVALID_VALUE,
-                "vf_ncnn_polish_preview received NULL out_written".to_owned(),
+                "vf_ncnn_polish_preview_with_backend received NULL out_written".to_owned(),
             ));
         }
         let mode = QwenPolishMode::from_u32(qwen_mode_tag).map_err(vox_err_tuple)?;
+        let _backend = QwenBackendSelection::from_u32(qwen_backend_tag).map_err(vox_err_tuple)?;
         let explicit_dir = unsafe { parse_opt_cstr(models_dir_utf8, "models_dir_utf8")? };
         let raw_text = unsafe { parse_utf8_slice(raw_utf8, raw_len, "raw_utf8")? };
         let selected_text =
