@@ -36,7 +36,7 @@ mod tests {
     };
     use voxflow_ctx::{FCITX5_CAPABILITY_PASSWORD, IBUS_PURPOSE_PASSWORD};
     use voxflow_dict::UserLexicon;
-    use voxflow_types::{BeanMac, BeanPairingRecord, BeanPhaseTag};
+    use voxflow_types::{BeanMac, BeanPairingRecord, BeanPhaseTag, QwenBackendSelection};
 
     use crate::fallback::{fnv1a_64, ClipboardRestoreGuard};
     use crate::ipc::{
@@ -294,6 +294,9 @@ mod tests {
         let req_bean_unpair = IpcRequest::BeanUnpair {
             timestamp_ms: None,
         };
+        let req_qwen_backend = IpcRequest::DebugSetQwenBackend {
+            qwen_backend: QwenBackendSelection::NcnnQwen35_4bInt8,
+        };
 
         let mut wire_bytes = serde_json::to_vec(&req_line).expect("json serialize");
         wire_bytes.push(b'\n');
@@ -304,6 +307,9 @@ mod tests {
         wire_bytes.extend_from_slice(&serde_json::to_vec(&req_bean_status).unwrap());
         wire_bytes.push(b'\n');
         wire_bytes.extend_from_slice(&encode_binary_request(&req_bean_unpair).unwrap());
+        wire_bytes.extend_from_slice(&serde_json::to_vec(&req_qwen_backend).unwrap());
+        wire_bytes.push(b'\n');
+        wire_bytes.extend_from_slice(&encode_binary_request(&req_qwen_backend).unwrap());
 
         let mut reader = BufReader::new(wire_bytes.as_slice());
         let first = read_ipc_frame(&mut reader).unwrap().unwrap();
@@ -323,6 +329,15 @@ mod tests {
 
         let sixth = read_ipc_frame(&mut reader).unwrap().unwrap();
         assert_eq!(sixth, (req_bean_unpair, WireFraming::LengthPrefixedBinary));
+
+        let seventh = read_ipc_frame(&mut reader).unwrap().unwrap();
+        assert_eq!(
+            seventh,
+            (req_qwen_backend.clone(), WireFraming::LineDelimitedJson)
+        );
+
+        let eighth = read_ipc_frame(&mut reader).unwrap().unwrap();
+        assert_eq!(eighth, (req_qwen_backend, WireFraming::LengthPrefixedBinary));
 
         assert!(read_ipc_frame(&mut reader).expect("eof").is_none());
 
@@ -1001,11 +1016,14 @@ mod tests {
         use crate::platform_bridge::{
             VF_LINUX_TRAY_ACTION_CLEAR_DEBUG_HISTORY, VF_LINUX_TRAY_ACTION_CYCLE_QWEN,
             VF_LINUX_TRAY_ACTION_OPEN_DEBUG, VF_LINUX_TRAY_ACTION_SET_ASR_AUTO,
+            VF_LINUX_TRAY_ACTION_SET_ASR_QWEN3_0_6B, VF_LINUX_TRAY_ACTION_SET_ASR_QWEN3_1_7B,
             VF_LINUX_TRAY_ACTION_SET_ASR_SENSE_VOICE, VF_LINUX_TRAY_ACTION_SET_ASR_ZIPFORMER,
-            VF_LINUX_TRAY_ACTION_SET_QWEN_AUTO, VF_LINUX_TRAY_ACTION_SET_QWEN_BYPASS,
+            VF_LINUX_TRAY_ACTION_SET_QWEN_AUTO, VF_LINUX_TRAY_ACTION_SET_QWEN_BACKEND_0_6B,
+            VF_LINUX_TRAY_ACTION_SET_QWEN_BACKEND_2B, VF_LINUX_TRAY_ACTION_SET_QWEN_BACKEND_4B,
+            VF_LINUX_TRAY_ACTION_SET_QWEN_BACKEND_AUTO, VF_LINUX_TRAY_ACTION_SET_QWEN_BYPASS,
             VF_LINUX_TRAY_ACTION_SET_QWEN_FORCE_ON, VF_LINUX_TRAY_ACTION_SET_QWEN_OFF,
         };
-        use voxflow_types::{AsrModelSelection, QwenPolishMode};
+        use voxflow_types::{AsrModelSelection, QwenBackendSelection, QwenPolishMode};
 
         assert_eq!(
             LinuxTrayAction::from_tag(VF_LINUX_TRAY_ACTION_OPEN_DEBUG),
@@ -1032,6 +1050,18 @@ mod tests {
             ))
         );
         assert_eq!(
+            LinuxTrayAction::from_tag(VF_LINUX_TRAY_ACTION_SET_ASR_QWEN3_0_6B),
+            Some(LinuxTrayAction::SetAsrModel(
+                AsrModelSelection::NcnnQwen3Asr0_6bInt8
+            ))
+        );
+        assert_eq!(
+            LinuxTrayAction::from_tag(VF_LINUX_TRAY_ACTION_SET_ASR_QWEN3_1_7B),
+            Some(LinuxTrayAction::SetAsrModel(
+                AsrModelSelection::NcnnQwen3Asr1_7bInt8
+            ))
+        );
+        assert_eq!(
             LinuxTrayAction::from_tag(VF_LINUX_TRAY_ACTION_SET_QWEN_AUTO),
             Some(LinuxTrayAction::SetQwenMode(QwenPolishMode::Auto))
         );
@@ -1048,6 +1078,28 @@ mod tests {
         assert_eq!(
             LinuxTrayAction::from_tag(VF_LINUX_TRAY_ACTION_SET_QWEN_BYPASS),
             Some(LinuxTrayAction::SetQwenMode(QwenPolishMode::BypassRaw))
+        );
+        assert_eq!(
+            LinuxTrayAction::from_tag(VF_LINUX_TRAY_ACTION_SET_QWEN_BACKEND_AUTO),
+            Some(LinuxTrayAction::SetQwenBackend(QwenBackendSelection::Auto))
+        );
+        assert_eq!(
+            LinuxTrayAction::from_tag(VF_LINUX_TRAY_ACTION_SET_QWEN_BACKEND_0_6B),
+            Some(LinuxTrayAction::SetQwenBackend(
+                QwenBackendSelection::NcnnQwenInt8
+            ))
+        );
+        assert_eq!(
+            LinuxTrayAction::from_tag(VF_LINUX_TRAY_ACTION_SET_QWEN_BACKEND_2B),
+            Some(LinuxTrayAction::SetQwenBackend(
+                QwenBackendSelection::NcnnQwen35_2bInt8
+            ))
+        );
+        assert_eq!(
+            LinuxTrayAction::from_tag(VF_LINUX_TRAY_ACTION_SET_QWEN_BACKEND_4B),
+            Some(LinuxTrayAction::SetQwenBackend(
+                QwenBackendSelection::NcnnQwen35_4bInt8
+            ))
         );
         assert_eq!(
             LinuxTrayAction::from_tag(VF_LINUX_TRAY_ACTION_CLEAR_DEBUG_HISTORY),
@@ -1278,11 +1330,16 @@ mod tests {
 
     #[test]
     fn live_daemon_ipc_model_and_qwen_switching_debug_captures_password_shield_and_ab_wav() {
-        use voxflow_types::{AsrModelSelection, QwenPolishMode};
+        use voxflow_types::{AsrModelSelection, QwenBackendSelection, QwenPolishMode};
 
-        use crate::debug_inspector::{evaluate_ab_wav, format_ab_wav_table};
+        use crate::debug_inspector::{
+            evaluate_ab_wav, format_ab_wav_table, DebugStatusSummary,
+        };
         use crate::ipc::ENV_DEBUG_CAPTURE_DIR;
-        use crate::runtime::{query_debug_status, send_cli_set_asr_model, send_cli_set_qwen_mode};
+        use crate::runtime::{
+            query_debug_status, send_cli_set_asr_model, send_cli_set_qwen_backend,
+            send_cli_set_qwen_mode,
+        };
 
         let _env_guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let models_dir = ensure_test_models_dir();
@@ -1305,6 +1362,9 @@ mod tests {
             offline_asr.overrides.asr_model,
             AsrModelSelection::NcnnSenseVoiceInt8
         );
+        assert!(offline_asr
+            .installed_asr_models
+            .contains(&"ncnn-sense-voice-int8".to_owned()));
 
         let offline_qwen =
             send_cli_set_qwen_mode(QwenPolishMode::OffDeterministicOnly, Some(&sock_path))
@@ -1313,6 +1373,30 @@ mod tests {
             offline_qwen.overrides.qwen_mode,
             QwenPolishMode::OffDeterministicOnly
         );
+
+        let offline_backend = send_cli_set_qwen_backend(
+            QwenBackendSelection::NcnnQwen35_2bInt8,
+            Some(&sock_path),
+        )
+        .expect("offline set-qwen-backend");
+        assert_eq!(
+            offline_backend.overrides.qwen_backend,
+            QwenBackendSelection::NcnnQwen35_2bInt8
+        );
+
+        let mut legacy_json = serde_json::to_value(&offline_backend).unwrap();
+        legacy_json
+            .as_object_mut()
+            .unwrap()
+            .remove("installed_asr_models");
+        legacy_json
+            .as_object_mut()
+            .unwrap()
+            .remove("installed_qwen_backends");
+        let back_compat: DebugStatusSummary =
+            serde_json::from_value(legacy_json).expect("backwards compatible serde default");
+        assert!(back_compat.installed_asr_models.is_empty());
+        assert!(back_compat.installed_qwen_backends.is_empty());
 
         let daemon_sock = sock_path.clone();
         let handle = thread::spawn(move || {
@@ -1358,6 +1442,28 @@ mod tests {
         assert_eq!(
             boot_dbg.overrides.qwen_mode,
             QwenPolishMode::OffDeterministicOnly
+        );
+        assert_eq!(
+            boot_dbg.overrides.qwen_backend,
+            QwenBackendSelection::NcnnQwen35_2bInt8
+        );
+        assert!(boot_dbg
+            .installed_asr_models
+            .contains(&"ncnn-sense-voice-int8".to_owned()));
+
+        let switched_backend =
+            send_cli_set_qwen_backend(QwenBackendSelection::NcnnQwenInt8, Some(&sock_path))
+                .expect("live switch to qwen3-0.6b-int8");
+        assert_eq!(
+            switched_backend.overrides.qwen_backend,
+            QwenBackendSelection::NcnnQwenInt8
+        );
+        let switched_auto_backend =
+            send_cli_set_qwen_backend(QwenBackendSelection::Auto, Some(&sock_path))
+                .expect("live switch to auto qwen backend");
+        assert_eq!(
+            switched_auto_backend.overrides.qwen_backend,
+            QwenBackendSelection::Auto
         );
 
         let switched_zip = send_cli_set_asr_model(
@@ -1479,7 +1585,7 @@ mod tests {
 
         let ab_report =
             evaluate_ab_wav(&zh_wav, Some("org.telegram.desktop")).expect("ab-wav matrix");
-        assert_eq!(ab_report.entries.len(), 4);
+        assert!(ab_report.entries.len() >= 4);
         for entry in &ab_report.entries {
             assert!(!entry.raw_transcript.trim().is_empty());
             assert!(!entry.polished_text.trim().is_empty());
@@ -1500,6 +1606,7 @@ mod tests {
         assert!(table.contains("SenseVoiceSmall-INT8"));
         assert!(table.contains("StreamingZipformer-Bi"));
         assert!(table.contains("Qwen Force On"));
+        assert!(table.contains("Qwen SLM"));
 
         std::env::remove_var(ENV_DEBUG_CAPTURE_DIR);
         let _ = std::fs::remove_file(&lex_path);
@@ -1557,5 +1664,206 @@ mod tests {
         assert!(!pipe_path.exists());
         assert!(!raw_path.exists());
         let _ = std::fs::remove_dir_all(&cap_dir);
+    }
+
+    #[test]
+    fn linux_polish_controller_auto_upgrades_0_6b_to_2b_to_4b_and_rebinds_dynamically() {
+        use voxflow_hw::{auto_profile, ModelBundlePaths};
+        use voxflow_types::{AsrModelSelection, QwenBackendSelection, QwenPolishMode};
+
+        use crate::debug_inspector::{
+            detect_installed_linux_asr_models, detect_installed_linux_qwen_backends,
+            preferred_auto_linux_qwen_backend, ConfigurableLinuxPolishBackend,
+        };
+
+        let (_, profile) = auto_profile().expect("hardware profile");
+        let fake_models = unique_temp_dir("qwen-auto-priority");
+        let bundles = ModelBundlePaths::resolve(&fake_models, &profile);
+        let mode_arc = Arc::new(Mutex::new(QwenPolishMode::Auto));
+        let ctrl = ConfigurableLinuxPolishBackend::from_profile_bundle_and_backend(
+            &profile,
+            &bundles,
+            mode_arc,
+            QwenBackendSelection::Auto,
+            None,
+        );
+
+        assert_eq!(preferred_auto_linux_qwen_backend(&fake_models), None);
+        assert_eq!(ctrl.resolved_qwen_backend(), None);
+        assert!(!ctrl.has_qwen_model());
+
+        let q06_dir = fake_models.join("qwen3-0.6b-int8");
+        std::fs::create_dir_all(&q06_dir).unwrap();
+        std::fs::write(q06_dir.join("qwen3_decoder.ncnn.bin"), b"sentinel-0.6b").unwrap();
+        assert_eq!(
+            preferred_auto_linux_qwen_backend(&fake_models),
+            Some(QwenBackendSelection::NcnnQwenInt8)
+        );
+        assert_eq!(
+            ctrl.resolved_qwen_backend(),
+            Some(QwenBackendSelection::NcnnQwenInt8)
+        );
+        assert!(ctrl.has_qwen_model());
+
+        let q2b_dir = fake_models.join("qwen3.5-2b-int8");
+        std::fs::create_dir_all(&q2b_dir).unwrap();
+        std::fs::write(
+            q2b_dir.join("qwen3.5_2b_decoder.ncnn.bin"),
+            b"sentinel-2b",
+        )
+        .unwrap();
+        assert_eq!(
+            preferred_auto_linux_qwen_backend(&fake_models),
+            Some(QwenBackendSelection::NcnnQwen35_2bInt8)
+        );
+        assert_eq!(
+            ctrl.resolved_qwen_backend(),
+            Some(QwenBackendSelection::NcnnQwen35_2bInt8),
+            "installing qwen3.5-2b-int8 must immediately upgrade Auto backend without restart"
+        );
+
+        let q4b_dir = fake_models.join("qwen3.5-4b-int8");
+        std::fs::create_dir_all(&q4b_dir).unwrap();
+        std::fs::write(
+            q4b_dir.join("qwen3.5_4b_decoder.ncnn.bin"),
+            b"sentinel-4b",
+        )
+        .unwrap();
+        assert_eq!(
+            preferred_auto_linux_qwen_backend(&fake_models),
+            Some(QwenBackendSelection::NcnnQwen35_4bInt8)
+        );
+        assert_eq!(
+            ctrl.resolved_qwen_backend(),
+            Some(QwenBackendSelection::NcnnQwen35_4bInt8),
+            "installing qwen3.5-4b-int8 must immediately upgrade Auto backend above 2B"
+        );
+        assert_eq!(
+            detect_installed_linux_qwen_backends(&fake_models),
+            vec![
+                "ncnn-qwen3-0.6b-int8".to_owned(),
+                "ncnn-qwen3.5-2b-int8".to_owned(),
+                "ncnn-qwen3.5-4b-int8".to_owned(),
+            ]
+        );
+
+        ctrl.set_qwen_backend(QwenBackendSelection::NcnnQwenInt8)
+            .unwrap();
+        assert_eq!(ctrl.qwen_backend(), QwenBackendSelection::NcnnQwenInt8);
+        assert_eq!(
+            ctrl.resolved_qwen_backend(),
+            Some(QwenBackendSelection::NcnnQwenInt8)
+        );
+        assert!(ctrl
+            .set_qwen_backend(QwenBackendSelection::CoreMlQwen3_4bAne)
+            .is_err());
+
+        let asr06 = fake_models.join("qwen3-asr-0.6b-int8");
+        let asr17 = fake_models.join("qwen3-asr-1.7b-int8");
+        std::fs::create_dir_all(&asr06).unwrap();
+        std::fs::create_dir_all(&asr17).unwrap();
+        std::fs::write(asr06.join("qwen3_asr_decoder.ncnn.bin"), b"asr06").unwrap();
+        std::fs::write(asr17.join("qwen3_asr_decoder.ncnn.bin"), b"asr17").unwrap();
+        assert_eq!(
+            detect_installed_linux_asr_models(&fake_models),
+            vec![
+                AsrModelSelection::NcnnQwen3Asr0_6bInt8.as_slug().to_owned(),
+                AsrModelSelection::NcnnQwen3Asr1_7bInt8.as_slug().to_owned(),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&fake_models);
+    }
+
+    #[test]
+    fn download_model_stages_atomically_via_curl_verifies_min_bytes_and_converges_idempotently() {
+        use voxflow_types::QwenBackendSelection;
+
+        use crate::debug_inspector::{
+            download_optional_model_bundle_from_mirror, is_linux_qwen_backend_installed,
+            DownloadableModelBundle,
+        };
+
+        let mirror_root = unique_temp_dir("mock-modelzoo");
+        let target_models = unique_temp_dir("target-models");
+        let bundle = DownloadableModelBundle::Qwen35_2bInt8;
+        let mirror_bundle_dir = mirror_root.join(bundle.mirror_subdir());
+        std::fs::create_dir_all(&mirror_bundle_dir).unwrap();
+        let mirror_url = format!("file://{}", mirror_root.display());
+
+        for &(file_name, _) in bundle.files() {
+            let payload = if file_name.ends_with(".ncnn.param") {
+                b"7767517\n1 1\n".to_vec()
+            } else {
+                vec![0xAB_u8; 32]
+            };
+            std::fs::write(mirror_bundle_dir.join(file_name), payload).unwrap();
+        }
+
+        let too_small = download_optional_model_bundle_from_mirror(
+            bundle,
+            &target_models,
+            &mirror_url,
+            true,
+            true,
+        );
+        assert!(
+            too_small.is_err(),
+            "files below production min_bytes must be rejected"
+        );
+        assert!(!target_models.join(bundle.target_subdir()).exists());
+        assert_eq!(std::fs::read_dir(&target_models).unwrap().count(), 0);
+
+        std::fs::write(
+            mirror_bundle_dir.join("qwen3.5_2b_decoder.ncnn.param"),
+            b"<html>404 Not Found</html>",
+        )
+        .unwrap();
+        let bad_magic = download_optional_model_bundle_from_mirror(
+            bundle,
+            &target_models,
+            &mirror_url,
+            false,
+            true,
+        );
+        assert!(
+            bad_magic.is_err(),
+            "corrupt .ncnn.param magic must be rejected"
+        );
+        assert_eq!(std::fs::read_dir(&target_models).unwrap().count(), 0);
+
+        std::fs::write(
+            mirror_bundle_dir.join("qwen3.5_2b_decoder.ncnn.param"),
+            b"7767517\n2 2\n",
+        )
+        .unwrap();
+        let first = download_optional_model_bundle_from_mirror(
+            bundle,
+            &target_models,
+            &mirror_url,
+            false,
+            true,
+        )
+        .expect("atomic curl download succeeded");
+        assert!(!first.already_installed);
+        assert_eq!(first.files_verified, bundle.files().len());
+        assert!(is_linux_qwen_backend_installed(
+            &target_models,
+            QwenBackendSelection::NcnnQwen35_2bInt8
+        ));
+
+        let second = download_optional_model_bundle_from_mirror(
+            bundle,
+            &target_models,
+            &mirror_url,
+            false,
+            true,
+        )
+        .expect("idempotent second download succeeded");
+        assert!(second.already_installed);
+        assert_eq!(second.total_bytes, first.total_bytes);
+
+        let _ = std::fs::remove_dir_all(&mirror_root);
+        let _ = std::fs::remove_dir_all(&target_models);
     }
 }

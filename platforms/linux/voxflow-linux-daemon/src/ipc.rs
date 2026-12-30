@@ -12,7 +12,7 @@ use voxflow_ctx::{
     classify_context, detect_secure_field, infer_chinese_script, sanitize_surrounding_context,
     WindowSignals, FCITX5_CAPABILITY_PASSWORD, IBUS_PURPOSE_PASSWORD, IBUS_PURPOSE_PIN,
 };
-use voxflow_types::{AsrModelSelection, BeanPhaseTag, QwenPolishMode};
+use voxflow_types::{AsrModelSelection, BeanPhaseTag, QwenBackendSelection, QwenPolishMode};
 
 use crate::debug_inspector::DebugStatusSummary;
 
@@ -385,6 +385,9 @@ pub enum IpcRequest {
     },
     DebugSetQwenMode {
         qwen_mode: QwenPolishMode,
+    },
+    DebugSetQwenBackend {
+        qwen_backend: QwenBackendSelection,
     },
     DebugClearCaptures,
     DebugOpenInspector,

@@ -26,14 +26,18 @@ use voxflow_core::{
 use voxflow_dict::UserLexicon;
 use voxflow_hw::{auto_profile, ModelBundlePaths};
 use voxflow_types::{
-    AsrModelSelection, AudioCaptureSourceKind, BeanPhaseTag, PipelineOverrideConfig, QwenPolishMode,
+    AsrModelSelection, AudioCaptureSourceKind, BeanPhaseTag, PipelineOverrideConfig,
+    QwenBackendSelection, QwenPolishMode,
 };
 
 use crate::bluez_bean::BluezBeanAdapter;
 use crate::debug_inspector::{
-    cycle_qwen_polish_mode, load_pipeline_overrides, save_pipeline_overrides_atomic,
-    validate_linux_asr_model, ConfigurableLinuxPolishBackend, ConfigurableLinuxSpeechEngine,
-    DebugCaptureStore, DebugStatusSummary, LinuxSpeechController, UtteranceCaptureTap,
+    cycle_qwen_polish_mode, detect_installed_linux_asr_models,
+    detect_installed_linux_qwen_backends, installed_linux_asr_bitmask,
+    installed_linux_qwen_bitmask, is_linux_qwen_backend_installed, load_pipeline_overrides,
+    save_pipeline_overrides_atomic, validate_linux_asr_model, validate_linux_qwen_backend,
+    ConfigurableLinuxPolishBackend, ConfigurableLinuxSpeechEngine, DebugCaptureStore,
+    DebugStatusSummary, LinuxSpeechController, UtteranceCaptureTap,
 };
 use crate::fallback::{
     copy_to_system_clipboard, ensure_wayland_compositor_env, inject_fallback_text,
@@ -354,9 +358,15 @@ fn build_offline_debug_status(socket_path: &Path) -> VoxResult<DebugStatusSummar
     let overrides = load_pipeline_overrides(&overrides_path);
     let capture_dir = resolve_debug_capture_dir();
     let capture_store = DebugCaptureStore::open(capture_dir.clone());
-    let qwen_model_installed = ModelBundlePaths::auto_discover(&profile)
-        .map(|b| b.has_qwen3_slm())
-        .unwrap_or(false);
+    let (qwen_model_installed, installed_asr_models, installed_qwen_backends) =
+        match ModelBundlePaths::auto_discover(&profile) {
+            Ok(b) => (
+                is_linux_qwen_backend_installed(&b.models_root, overrides.qwen_backend),
+                detect_installed_linux_asr_models(&b.models_root),
+                detect_installed_linux_qwen_backends(&b.models_root),
+            ),
+            Err(_) => (false, Vec::new(), Vec::new()),
+        };
     let bean =
         BeanStatusSummary::from_offline_store(&resolve_bean_pairing_store()).unwrap_or_default();
 
@@ -368,6 +378,8 @@ fn build_offline_debug_status(socket_path: &Path) -> VoxResult<DebugStatusSummar
         capture_dir: capture_dir.display().to_string(),
         overrides,
         qwen_model_installed,
+        installed_asr_models,
+        installed_qwen_backends,
         session_state: "Offline".to_owned(),
         live_rms_dbfs: -96.0,
         secure_field_active: false,
@@ -415,7 +427,7 @@ pub fn send_cli_set_asr_model(
     build_offline_debug_status(&socket_path)
 }
 
-/// Updates the active Qwen3-0.6B polish policy on the resident Linux daemon over IPC and persists `debug_overrides.json`.
+/// Updates the active Qwen SLM polish policy on the resident Linux daemon over IPC and persists `debug_overrides.json`.
 pub fn send_cli_set_qwen_mode(
     mode: QwenPolishMode,
     socket_override: Option<&Path>,
@@ -431,6 +443,29 @@ pub fn send_cli_set_qwen_mode(
     let overrides_path = resolve_debug_overrides_path();
     let mut cfg = load_pipeline_overrides(&overrides_path);
     cfg.qwen_mode = mode;
+    save_pipeline_overrides_atomic(&overrides_path, &cfg)?;
+    build_offline_debug_status(&socket_path)
+}
+
+/// Updates the active `ncnn` Qwen SLM backend (`auto`, `0.6B`, `3.5-2B`, `3.5-4B`) over IPC and persists `debug_overrides.json`.
+pub fn send_cli_set_qwen_backend(
+    selection: QwenBackendSelection,
+    socket_override: Option<&Path>,
+) -> VoxResult<DebugStatusSummary> {
+    let valid = validate_linux_qwen_backend(selection)?;
+    let socket_path = resolve_socket_path(socket_override);
+    if let Ok(mut stream) = UnixStream::connect(&socket_path) {
+        return send_debug_ipc_request_on_stream(
+            &mut stream,
+            &socket_path,
+            &IpcRequest::DebugSetQwenBackend {
+                qwen_backend: valid,
+            },
+        );
+    }
+    let overrides_path = resolve_debug_overrides_path();
+    let mut cfg = load_pipeline_overrides(&overrides_path);
+    cfg.qwen_backend = valid;
     save_pipeline_overrides_atomic(&overrides_path, &cfg)?;
     build_offline_debug_status(&socket_path)
 }
@@ -1153,6 +1188,7 @@ fn flush_completed_debug_capture(
     bean_controller: &mut BeanController,
     state: &VoxSessionState,
     active_qwen_mode: QwenPolishMode,
+    active_qwen_backend: QwenBackendSelection,
 ) {
     if state.is_capturing_audio()
         || matches!(
@@ -1165,7 +1201,7 @@ fn flush_completed_debug_capture(
     let completed = capture_tap
         .lock()
         .expect("capture tap mutex poisoned")
-        .take_completed(active_qwen_mode);
+        .take_completed_with_backend(active_qwen_mode, active_qwen_backend);
     if let Some(done) = completed {
         let raw_bean = if bean_controller.raw_utterance_len() > 0 {
             bean_controller.take_raw_utterance_pcm(usize::MAX)
@@ -1240,13 +1276,14 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
     let qwen_mode_shared = Arc::new(Mutex::new(pipeline_overrides.qwen_mode));
     let speech =
         ConfigurableLinuxSpeechEngine::new(Arc::clone(&speech_ctrl), Arc::clone(&capture_tap));
-    let polish_ctrl = ConfigurableLinuxPolishBackend::from_profile_and_bundle(
+    let polish_ctrl = ConfigurableLinuxPolishBackend::from_profile_bundle_and_backend(
         &profile,
         &model_bundles,
         Arc::clone(&qwen_mode_shared),
+        pipeline_overrides.qwen_backend,
         Some(Arc::clone(&capture_tap)),
     );
-    let qwen_model_installed = polish_ctrl.has_qwen_model();
+    pipeline_overrides.qwen_backend = polish_ctrl.qwen_backend();
 
     let router = Arc::new(Mutex::new(RouterShared::default()));
     let injector = DaemonImeAdapter {
@@ -1341,8 +1378,18 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
     bluez_adapter.flush_controller_cmds(&mut bean_controller);
     let mut last_tray_sync: Option<(BeanPhaseTag, bool, Option<u8>, String)> = None;
     let mut last_debug_store_rev: u64 = 0;
-    let mut last_debug_ui_key: Option<(u32, u32, BeanPhaseTag, Option<u8>, bool, String, String)> =
-        None;
+    let mut last_debug_ui_key: Option<(
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        BeanPhaseTag,
+        Option<u8>,
+        bool,
+        String,
+        String,
+    )> = None;
     let mut last_debug_rms_sync: Option<Instant> = None;
     let hardware_inspector_label = format!(
         "{:?} · {:?} ({}/{} threads)",
@@ -1474,6 +1521,7 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                                 &mut bean_controller,
                                 orchestrator.state(),
                                 pipeline_overrides.qwen_mode,
+                                pipeline_overrides.qwen_backend,
                             );
                         }
                         IpcRequest::TriggerUp { timestamp_ms } => {
@@ -1492,6 +1540,7 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                                 &mut bean_controller,
                                 orchestrator.state(),
                                 pipeline_overrides.qwen_mode,
+                                pipeline_overrides.qwen_backend,
                             );
                         }
                         IpcRequest::CliStart {
@@ -1589,6 +1638,7 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                                 &mut bean_controller,
                                 orchestrator.state(),
                                 pipeline_overrides.qwen_mode,
+                                pipeline_overrides.qwen_backend,
                             );
                         }
                         IpcRequest::CliToggle {
@@ -1662,6 +1712,7 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                                 &mut bean_controller,
                                 orchestrator.state(),
                                 pipeline_overrides.qwen_mode,
+                                pipeline_overrides.qwen_backend,
                             );
                             match res {
                                 Ok(_) => send_direct_reply(
@@ -1691,6 +1742,7 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                                 &mut bean_controller,
                                 orchestrator.state(),
                                 pipeline_overrides.qwen_mode,
+                                pipeline_overrides.qwen_backend,
                             );
                         }
                         IpcRequest::Cancel { timestamp_ms } => {
@@ -1832,6 +1884,7 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                                 &mut bean_controller,
                                 orchestrator.state(),
                                 pipeline_overrides.qwen_mode,
+                                pipeline_overrides.qwen_backend,
                             );
                             let snap = bean_controller.status_snapshot();
                             let hud_snap = orchestrator.hud_snapshot(Millis::new(now_ms));
@@ -1850,7 +1903,14 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                                         overrides_path: overrides_path.display().to_string(),
                                         capture_dir: capture_dir.display().to_string(),
                                         overrides: pipeline_overrides,
-                                        qwen_model_installed,
+                                        qwen_model_installed: polish_ctrl.has_qwen_model(),
+                                        installed_asr_models: detect_installed_linux_asr_models(
+                                            &model_bundles.models_root,
+                                        ),
+                                        installed_qwen_backends:
+                                            detect_installed_linux_qwen_backends(
+                                                &model_bundles.models_root,
+                                            ),
                                         session_state: format_session_state_label(
                                             orchestrator.state(),
                                         ),
@@ -1908,7 +1968,15 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                                                     .to_string(),
                                                 capture_dir: capture_dir.display().to_string(),
                                                 overrides: pipeline_overrides,
-                                                qwen_model_installed,
+                                                qwen_model_installed: polish_ctrl.has_qwen_model(),
+                                                installed_asr_models:
+                                                    detect_installed_linux_asr_models(
+                                                        &model_bundles.models_root,
+                                                    ),
+                                                installed_qwen_backends:
+                                                    detect_installed_linux_qwen_backends(
+                                                        &model_bundles.models_root,
+                                                    ),
                                                 session_state: format_session_state_label(
                                                     orchestrator.state(),
                                                 ),
@@ -1966,7 +2034,14 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                                             overrides_path: overrides_path.display().to_string(),
                                             capture_dir: capture_dir.display().to_string(),
                                             overrides: pipeline_overrides,
-                                            qwen_model_installed,
+                                            qwen_model_installed: polish_ctrl.has_qwen_model(),
+                                            installed_asr_models: detect_installed_linux_asr_models(
+                                                &model_bundles.models_root,
+                                            ),
+                                            installed_qwen_backends:
+                                                detect_installed_linux_qwen_backends(
+                                                    &model_bundles.models_root,
+                                                ),
                                             session_state: format_session_state_label(
                                                 orchestrator.state(),
                                             ),
@@ -1982,6 +2057,72 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                                         },
                                     },
                                 );
+                            }
+                        }
+                        IpcRequest::DebugSetQwenBackend { qwen_backend } => {
+                            let switch_res = (|| -> VoxResult<()> {
+                                let applied = polish_ctrl.set_qwen_backend(qwen_backend)?;
+                                pipeline_overrides.qwen_backend = applied;
+                                save_pipeline_overrides_atomic(
+                                    &overrides_path,
+                                    &pipeline_overrides,
+                                )?;
+                                Ok(())
+                            })();
+                            match switch_res {
+                                Ok(()) => {
+                                    let snap = bean_controller.status_snapshot();
+                                    let hud_snap = orchestrator.hud_snapshot(Millis::new(now_ms));
+                                    let is_sec = router
+                                        .lock()
+                                        .map(|g| g.active_is_secure)
+                                        .unwrap_or(false)
+                                        || hud_snap.secure_lock;
+                                    send_direct_reply(
+                                        &writer,
+                                        &IpcEvent::DebugStatusReport {
+                                            status: DebugStatusSummary {
+                                                version: env!("CARGO_PKG_VERSION").to_owned(),
+                                                socket_path: socket_path.display().to_string(),
+                                                daemon_running: true,
+                                                overrides_path: overrides_path
+                                                    .display()
+                                                    .to_string(),
+                                                capture_dir: capture_dir.display().to_string(),
+                                                overrides: pipeline_overrides,
+                                                qwen_model_installed: polish_ctrl.has_qwen_model(),
+                                                installed_asr_models:
+                                                    detect_installed_linux_asr_models(
+                                                        &model_bundles.models_root,
+                                                    ),
+                                                installed_qwen_backends:
+                                                    detect_installed_linux_qwen_backends(
+                                                        &model_bundles.models_root,
+                                                    ),
+                                                session_state: format_session_state_label(
+                                                    orchestrator.state(),
+                                                ),
+                                                live_rms_dbfs: hud_snap.rms_db.as_f32(),
+                                                secure_field_active: is_sec,
+                                                audio_backend: last_audio_backend.clone(),
+                                                hud_backend: hud_backend.as_str().to_owned(),
+                                                capabilities: capabilities.clone(),
+                                                profile: profile.clone(),
+                                                bean: BeanStatusSummary::from_drive_outcome(&snap),
+                                                bean_debug_stats: bean_controller.debug_stats(),
+                                                recent_captures: debug_capture_store
+                                                    .records()
+                                                    .to_vec(),
+                                            },
+                                        },
+                                    );
+                                }
+                                Err(err) => send_direct_reply(
+                                    &writer,
+                                    &IpcEvent::Error {
+                                        message: err.to_string(),
+                                    },
+                                ),
                             }
                         }
                         IpcRequest::DebugClearCaptures => {
@@ -2006,7 +2147,15 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                                                     .to_string(),
                                                 capture_dir: capture_dir.display().to_string(),
                                                 overrides: pipeline_overrides,
-                                                qwen_model_installed,
+                                                qwen_model_installed: polish_ctrl.has_qwen_model(),
+                                                installed_asr_models:
+                                                    detect_installed_linux_asr_models(
+                                                        &model_bundles.models_root,
+                                                    ),
+                                                installed_qwen_backends:
+                                                    detect_installed_linux_qwen_backends(
+                                                        &model_bundles.models_root,
+                                                    ),
                                                 session_state: format_session_state_label(
                                                     orchestrator.state(),
                                                 ),
@@ -2052,7 +2201,9 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                                     hud_snap.rms_db.as_f32(),
                                     is_sec,
                                     &pipeline_overrides,
-                                    qwen_model_installed,
+                                    polish_ctrl.has_qwen_model(),
+                                    installed_linux_asr_bitmask(&model_bundles.models_root),
+                                    installed_linux_qwen_bitmask(&model_bundles.models_root),
                                     &bean_summary,
                                     debug_capture_store.records(),
                                     true,
@@ -2188,7 +2339,9 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                             hud_snap.rms_db.as_f32(),
                             is_sec,
                             &pipeline_overrides,
-                            qwen_model_installed,
+                            polish_ctrl.has_qwen_model(),
+                            installed_linux_asr_bitmask(&model_bundles.models_root),
+                            installed_linux_qwen_bitmask(&model_bundles.models_root),
                             &bean_summary,
                             debug_capture_store.records(),
                             true,
@@ -2229,6 +2382,15 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                         pipeline_overrides.qwen_mode = mode;
                         let _ =
                             save_pipeline_overrides_atomic(&overrides_path, &pipeline_overrides);
+                    }
+                    LinuxTrayAction::SetQwenBackend(sel) => {
+                        if let Ok(applied) = polish_ctrl.set_qwen_backend(sel) {
+                            pipeline_overrides.qwen_backend = applied;
+                            let _ = save_pipeline_overrides_atomic(
+                                &overrides_path,
+                                &pipeline_overrides,
+                            );
+                        }
                     }
                     LinuxTrayAction::ClearDebugHistory => {
                         let _ = debug_capture_store.clear_all();
@@ -2345,6 +2507,7 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
             &mut bean_controller,
             orchestrator.state(),
             pipeline_overrides.qwen_mode,
+            pipeline_overrides.qwen_backend,
         );
 
         if let Some(ref hud) = hud_handle {
@@ -2371,9 +2534,14 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                 .map(|g| g.active_is_secure)
                 .unwrap_or(false)
                 || hud_snap_now.secure_lock;
+            let asr_mask_now = installed_linux_asr_bitmask(&model_bundles.models_root);
+            let qwen_mask_now = installed_linux_qwen_bitmask(&model_bundles.models_root);
             let ui_key = (
                 pipeline_overrides.asr_model.discriminant_u32(),
                 pipeline_overrides.qwen_mode.discriminant_u32(),
+                pipeline_overrides.qwen_backend.discriminant_u32(),
+                asr_mask_now,
+                qwen_mask_now,
                 bean_outcome.phase,
                 bean_outcome.bean_battery_pct,
                 is_sec_now,
@@ -2395,7 +2563,9 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                     hud_snap_now.rms_db.as_f32(),
                     is_sec_now,
                     &pipeline_overrides,
-                    qwen_model_installed,
+                    polish_ctrl.has_qwen_model(),
+                    asr_mask_now,
+                    qwen_mask_now,
                     &bean_summary,
                     debug_capture_store.records(),
                     rows_changed,

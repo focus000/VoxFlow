@@ -1,6 +1,9 @@
+use std::collections::HashMap;
+use std::env;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -16,7 +19,7 @@ use voxflow_core::{
     SessionId, SpeechEngine, VadEngine, VoxError, VoxResult,
 };
 use voxflow_dict::UserLexicon;
-use voxflow_hw::{auto_profile, ModelBundlePaths};
+use voxflow_hw::{auto_profile, discover_models_dir, ModelBundlePaths, ENV_MODELS_DIR};
 use voxflow_polish::{
     apply_inverse_text_normalization, enforce_chinese_script, format_structure_and_punctuation,
     profile_to_slm_tag, prune_fillers_and_stutters, resolve_self_corrections,
@@ -28,10 +31,18 @@ use voxflow_types::{
     PipelineOverrideConfig, QwenBackendSelection, QwenPolishMode,
 };
 
-use crate::ipc::{resolve_lexicon_path, BeanStatusSummary, IpcContextPayload};
+use crate::ipc::{
+    resolve_lexicon_path, resolve_voxflow_data_dir, BeanStatusSummary, IpcContextPayload,
+};
 
 /// Maximum number of non-secure utterances retained on disk in `debug-captures`.
 pub const MAX_DEBUG_CAPTURES: usize = 20;
+
+/// Canonical upstream `ncnn` modelzoo mirror base URL for optional quantized bundles.
+pub const DEFAULT_NCNN_MODELZOO_BASE_URL: &str = "https://mirrors.sdu.edu.cn/ncnn_modelzoo";
+
+/// Environment variable overriding [`DEFAULT_NCNN_MODELZOO_BASE_URL`].
+pub const ENV_MODELZOO_BASE_URL: &str = "VOXFLOW_MODELZOO_BASE_URL";
 
 const MAX_CAPTURE_SAMPLES_16K: usize = 16_000 * 180;
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -82,6 +93,136 @@ pub const fn cycle_qwen_polish_mode(current: QwenPolishMode) -> QwenPolishMode {
         QwenPolishMode::OffDeterministicOnly => QwenPolishMode::BypassRaw,
         QwenPolishMode::BypassRaw => QwenPolishMode::Auto,
     }
+}
+
+const LINUX_INSTALLED_ASR_MODELS: [AsrModelSelection; 4] = [
+    AsrModelSelection::NcnnSenseVoiceInt8,
+    AsrModelSelection::NcnnZipformerBilingual,
+    AsrModelSelection::NcnnQwen3Asr0_6bInt8,
+    AsrModelSelection::NcnnQwen3Asr1_7bInt8,
+];
+
+const LINUX_QWEN_BACKEND_AUTO_PRIORITY: [QwenBackendSelection; 3] = [
+    QwenBackendSelection::NcnnQwen35_4bInt8,
+    QwenBackendSelection::NcnnQwen35_2bInt8,
+    QwenBackendSelection::NcnnQwenInt8,
+];
+
+const LINUX_INSTALLED_QWEN_BACKENDS: [QwenBackendSelection; 3] = [
+    QwenBackendSelection::NcnnQwenInt8,
+    QwenBackendSelection::NcnnQwen35_2bInt8,
+    QwenBackendSelection::NcnnQwen35_4bInt8,
+];
+
+/// Returns the relative sentinel file path under `models_root` for a Linux `ncnn` ASR model.
+pub const fn linux_asr_sentinel_relpath(selection: AsrModelSelection) -> Option<&'static str> {
+    match selection {
+        AsrModelSelection::NcnnSenseVoiceInt8 => Some("sense-voice-int8/model.ncnn.bin"),
+        AsrModelSelection::NcnnZipformerBilingual => {
+            Some("streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.bin")
+        }
+        AsrModelSelection::NcnnQwen3Asr0_6bInt8 => {
+            Some("qwen3-asr-0.6b-int8/qwen3_asr_decoder.ncnn.bin")
+        }
+        AsrModelSelection::NcnnQwen3Asr1_7bInt8 => {
+            Some("qwen3-asr-1.7b-int8/qwen3_asr_decoder.ncnn.bin")
+        }
+        AsrModelSelection::Auto
+        | AsrModelSelection::CoreMlSenseVoiceAne
+        | AsrModelSelection::AppleOnDeviceSpeech => None,
+    }
+}
+
+/// Returns the relative sentinel file path under `models_root` for a Linux `ncnn` Qwen SLM backend.
+pub const fn linux_qwen_backend_sentinel_relpath(
+    backend: QwenBackendSelection,
+) -> Option<&'static str> {
+    match backend {
+        QwenBackendSelection::NcnnQwenInt8 => Some("qwen3-0.6b-int8/qwen3_decoder.ncnn.bin"),
+        QwenBackendSelection::NcnnQwen35_2bInt8 => {
+            Some("qwen3.5-2b-int8/qwen3.5_2b_decoder.ncnn.bin")
+        }
+        QwenBackendSelection::NcnnQwen35_4bInt8 => {
+            Some("qwen3.5-4b-int8/qwen3.5_4b_decoder.ncnn.bin")
+        }
+        QwenBackendSelection::Auto
+        | QwenBackendSelection::CoreMlQwenAne
+        | QwenBackendSelection::CoreMlQwen3_4bAne => None,
+    }
+}
+
+/// Returns `true` when the requested Linux `ncnn` ASR model bundle sentinel file exists under `models_root`.
+pub fn is_linux_asr_model_installed(models_root: &Path, selection: AsrModelSelection) -> bool {
+    match selection {
+        AsrModelSelection::Auto => {
+            is_linux_asr_model_installed(models_root, AsrModelSelection::NcnnSenseVoiceInt8)
+                || is_linux_asr_model_installed(
+                    models_root,
+                    AsrModelSelection::NcnnZipformerBilingual,
+                )
+        }
+        other => linux_asr_sentinel_relpath(other)
+            .is_some_and(|rel| models_root.join(rel).is_file()),
+    }
+}
+
+/// Returns `true` when the requested Linux `ncnn` Qwen SLM bundle sentinel file exists under `models_root`.
+pub fn is_linux_qwen_backend_installed(
+    models_root: &Path,
+    backend: QwenBackendSelection,
+) -> bool {
+    match backend {
+        QwenBackendSelection::Auto => preferred_auto_linux_qwen_backend(models_root).is_some(),
+        other => linux_qwen_backend_sentinel_relpath(other)
+            .is_some_and(|rel| models_root.join(rel).is_file()),
+    }
+}
+
+/// Selects the strongest installed local `ncnn` Qwen SLM on Linux (`4B` > `2B` > `0.6B`).
+pub fn preferred_auto_linux_qwen_backend(models_root: &Path) -> Option<QwenBackendSelection> {
+    LINUX_QWEN_BACKEND_AUTO_PRIORITY
+        .into_iter()
+        .find(|&cand| is_linux_qwen_backend_installed(models_root, cand))
+}
+
+/// Lists all installed Linux `ncnn` ASR model slugs detected under `models_root`.
+pub fn detect_installed_linux_asr_models(models_root: &Path) -> Vec<String> {
+    LINUX_INSTALLED_ASR_MODELS
+        .into_iter()
+        .filter(|&sel| is_linux_asr_model_installed(models_root, sel))
+        .map(|sel| sel.as_slug().to_owned())
+        .collect()
+}
+
+/// Lists all installed Linux `ncnn` Qwen SLM backend slugs detected under `models_root`.
+pub fn detect_installed_linux_qwen_backends(models_root: &Path) -> Vec<String> {
+    LINUX_INSTALLED_QWEN_BACKENDS
+        .into_iter()
+        .filter(|&b| is_linux_qwen_backend_installed(models_root, b))
+        .map(|b| b.as_slug().to_owned())
+        .collect()
+}
+
+/// Builds a C99 bitmask `(1 << tag)` of installed Linux `ncnn` ASR models under `models_root`.
+pub fn installed_linux_asr_bitmask(models_root: &Path) -> u32 {
+    let mut mask = 0_u32;
+    for sel in LINUX_INSTALLED_ASR_MODELS {
+        if is_linux_asr_model_installed(models_root, sel) {
+            mask |= 1_u32 << sel.discriminant_u32();
+        }
+    }
+    mask
+}
+
+/// Builds a C99 bitmask `(1 << tag)` of installed Linux `ncnn` Qwen SLM backends under `models_root`.
+pub fn installed_linux_qwen_bitmask(models_root: &Path) -> u32 {
+    let mut mask = 0_u32;
+    for backend in LINUX_INSTALLED_QWEN_BACKENDS {
+        if is_linux_qwen_backend_installed(models_root, backend) {
+            mask |= 1_u32 << backend.discriminant_u32();
+        }
+    }
+    mask
 }
 
 fn ensure_private_dir(dir: &Path) -> VoxResult<()> {
@@ -183,6 +324,8 @@ pub struct DebugCaptureRecord {
     pub duration_ms: u64,
     pub asr_model: AsrModelSelection,
     pub qwen_mode: QwenPolishMode,
+    #[serde(default)]
+    pub qwen_backend: QwenBackendSelection,
     pub polish_tier: PolishTierUsed,
     pub raw_transcript: String,
     pub polished_transcript: String,
@@ -201,6 +344,10 @@ pub struct DebugStatusSummary {
     pub capture_dir: String,
     pub overrides: PipelineOverrideConfig,
     pub qwen_model_installed: bool,
+    #[serde(default)]
+    pub installed_asr_models: Vec<String>,
+    #[serde(default)]
+    pub installed_qwen_backends: Vec<String>,
     pub session_state: String,
     pub live_rms_dbfs: f32,
     pub secure_field_active: bool,
@@ -223,6 +370,7 @@ pub struct CompletedDebugUtterance {
     samples_16k: Vec<f32>,
     asr_model: AsrModelSelection,
     qwen_mode: QwenPolishMode,
+    qwen_backend: QwenBackendSelection,
     polish_tier: PolishTierUsed,
     raw_transcript: String,
     polished_transcript: String,
@@ -385,6 +533,22 @@ impl UtteranceCaptureTap {
         qwen_mode: QwenPolishMode,
         result: &PolishResult,
     ) {
+        self.seal_polish_with_backend(
+            is_secure_field,
+            qwen_mode,
+            QwenBackendSelection::Auto,
+            result,
+        );
+    }
+
+    /// Seals the polish stage output with the active [`QwenBackendSelection`], engaging Password Shield if `is_secure_field` is true.
+    pub fn seal_polish_with_backend(
+        &mut self,
+        is_secure_field: bool,
+        qwen_mode: QwenPolishMode,
+        qwen_backend: QwenBackendSelection,
+        result: &PolishResult,
+    ) {
         if is_secure_field {
             self.phase = TapLifecycle::ShieldedSecure;
             return;
@@ -407,6 +571,7 @@ impl UtteranceCaptureTap {
                 samples_16k,
                 asr_model,
                 qwen_mode,
+                qwen_backend,
                 polish_tier: result.tier_used,
                 raw_transcript,
                 polished_transcript: result.polished_text.clone(),
@@ -421,6 +586,15 @@ impl UtteranceCaptureTap {
     pub fn take_completed(
         &mut self,
         active_qwen_mode: QwenPolishMode,
+    ) -> Option<CompletedDebugUtterance> {
+        self.take_completed_with_backend(active_qwen_mode, QwenBackendSelection::Auto)
+    }
+
+    /// Extracts a completed non-secure utterance recording `active_qwen_mode` and `active_qwen_backend`.
+    pub fn take_completed_with_backend(
+        &mut self,
+        active_qwen_mode: QwenPolishMode,
+        active_qwen_backend: QwenBackendSelection,
     ) -> Option<CompletedDebugUtterance> {
         let prev = std::mem::replace(&mut self.phase, TapLifecycle::Disarmed);
         match prev {
@@ -440,6 +614,7 @@ impl UtteranceCaptureTap {
                 samples_16k,
                 asr_model,
                 qwen_mode: active_qwen_mode,
+                qwen_backend: active_qwen_backend,
                 polish_tier: PolishTierUsed::BypassPassthrough,
                 raw_transcript,
                 polished_transcript: String::new(),
@@ -624,6 +799,7 @@ impl DebugCaptureStore {
             duration_ms,
             asr_model: done.asr_model,
             qwen_mode: done.qwen_mode,
+            qwen_backend: done.qwen_backend,
             polish_tier: done.polish_tier,
             raw_transcript: done.raw_transcript,
             polished_transcript: done.polished_transcript,
@@ -729,6 +905,16 @@ pub fn build_ncnn_speech_for_selection(
             NcnnSpeechEngine::zipformer_only(profile, bundles)
         }
         AsrModelSelection::NcnnQwen3Asr0_6bInt8 | AsrModelSelection::NcnnQwen3Asr1_7bInt8 => {
+            if !is_linux_asr_model_installed(&bundles.models_root, valid) {
+                let subdir = valid.ncnn_bundle_subdir().unwrap_or(valid.as_slug());
+                return Err(VoxError::ModelLoad {
+                    model_id: subdir.to_owned(),
+                    detail: format!(
+                        "optional ASR bundle '{subdir}' is not installed under '{}'; run: voxflow-linux-daemon --download-model {subdir}",
+                        bundles.models_root.display()
+                    ),
+                });
+            }
             let mut eng = NcnnSpeechEngine::from_bundle(profile, bundles)?;
             eng.set_model_selection(valid)?;
             Ok(eng)
@@ -755,11 +941,23 @@ impl LinuxSpeechController {
         initial_model: AsrModelSelection,
     ) -> VoxResult<Self> {
         let valid = validate_linux_asr_model(initial_model).unwrap_or(AsrModelSelection::Auto);
-        let engine = build_ncnn_speech_for_selection(profile.clone(), &bundles, valid)?;
+        let (engine, active_model) =
+            match build_ncnn_speech_for_selection(profile.clone(), &bundles, valid) {
+                Ok(eng) => (eng, valid),
+                Err(_) if valid != AsrModelSelection::Auto => (
+                    build_ncnn_speech_for_selection(
+                        profile.clone(),
+                        &bundles,
+                        AsrModelSelection::Auto,
+                    )?,
+                    AsrModelSelection::Auto,
+                ),
+                Err(err) => return Err(err),
+            };
         Ok(Self {
             profile,
             bundles,
-            active_model: valid,
+            active_model,
             engine,
             hotwords: Vec::new(),
         })
@@ -856,28 +1054,266 @@ impl SpeechEngine for ConfigurableLinuxSpeechEngine {
     }
 }
 
-/// [`PolishBackend`] wrapper supporting live switching across `Auto`, `ForceOn`, `OffDeterministicOnly`, and `BypassRaw`.
-#[derive(Clone)]
-pub struct ConfigurableLinuxPolishBackend {
-    mode: Arc<Mutex<QwenPolishMode>>,
+fn build_ncnn_slm_rewriter(model_dir: PathBuf, profile: &RuntimeProfile) -> Arc<NcnnSlmRewriter> {
+    fn make_with_opt<T: Default>(
+        ctor: fn(PathBuf, T) -> NcnnSlmRewriter,
+        configure: impl FnOnce(&mut T),
+        dir: PathBuf,
+    ) -> NcnnSlmRewriter {
+        let mut opt = T::default();
+        configure(&mut opt);
+        ctor(dir, opt)
+    }
+    Arc::new(make_with_opt(
+        NcnnSlmRewriter::new,
+        |opt| {
+            opt.num_threads = profile.batch_threads.max(1);
+            opt.use_vulkan_compute = false;
+            opt.use_int8_inference = profile.use_int8_inference;
+            opt.use_mapped_model_loading = profile.use_mapped_model_loading;
+        },
+        model_dir,
+    ))
+}
+
+struct PriorityChainSlmRewriter {
+    candidates: Vec<Arc<NcnnSlmRewriter>>,
+}
+
+impl Tier3SlmRewriter for PriorityChainSlmRewriter {
+    fn rewrite_selection(
+        &self,
+        selected_text: &str,
+        spoken_instruction: &str,
+        locale: &str,
+        budget_ms: u64,
+    ) -> Option<String> {
+        for cand in &self.candidates {
+            if let Some(out) =
+                cand.rewrite_selection(selected_text, spoken_instruction, locale, budget_ms)
+            {
+                return Some(out);
+            }
+        }
+        None
+    }
+
+    fn polish_dictation(
+        &self,
+        profile_tag: u32,
+        raw_transcript: &str,
+        locale: &str,
+        budget_ms: u64,
+    ) -> Option<String> {
+        for cand in &self.candidates {
+            if let Some(out) = cand.polish_dictation(profile_tag, raw_transcript, locale, budget_ms)
+            {
+                return Some(out);
+            }
+        }
+        None
+    }
+}
+
+/// Live runtime controller owning the active `ncnn` Qwen SLM backend (`0.6B`, `3.5-2B`, `3.5-4B`, or `Auto`) and `FastPolishEngine`.
+pub struct LinuxPolishController {
+    profile: Option<RuntimeProfile>,
+    models_root: Option<PathBuf>,
+    requested_backend: QwenBackendSelection,
+    resolved_backend: Option<QwenBackendSelection>,
+    bound_disk_mask: u32,
     auto_engine: FastPolishEngine,
     deterministic_engine: FastPolishEngine,
     slm_rewriter: Option<Arc<dyn Tier3SlmRewriter>>,
+    cached_rewriters: HashMap<QwenBackendSelection, Arc<NcnnSlmRewriter>>,
+    custom_hook_pinned: bool,
+}
+
+impl LinuxPolishController {
+    /// Initializes a Linux polish controller bound to `models_root` and `initial_backend`.
+    pub fn new(
+        profile: RuntimeProfile,
+        models_root: PathBuf,
+        initial_backend: QwenBackendSelection,
+    ) -> Self {
+        let valid = validate_linux_qwen_backend(initial_backend).unwrap_or(QwenBackendSelection::Auto);
+        let mut ctrl = Self {
+            profile: Some(profile),
+            models_root: Some(models_root),
+            requested_backend: valid,
+            resolved_backend: None,
+            bound_disk_mask: u32::MAX,
+            auto_engine: FastPolishEngine::new(),
+            deterministic_engine: FastPolishEngine::new(),
+            slm_rewriter: None,
+            cached_rewriters: HashMap::new(),
+            custom_hook_pinned: false,
+        };
+        ctrl.rebind_for_current_disk_state(true);
+        ctrl
+    }
+
+    fn with_custom_hook(slm_rewriter: Option<Arc<dyn Tier3SlmRewriter>>) -> Self {
+        let auto_engine = match &slm_rewriter {
+            Some(hook) => FastPolishEngine::with_slm_hook(Arc::clone(hook)),
+            None => FastPolishEngine::new(),
+        };
+        let resolved_backend = slm_rewriter.as_ref().map(|_| QwenBackendSelection::NcnnQwenInt8);
+        Self {
+            profile: None,
+            models_root: None,
+            requested_backend: QwenBackendSelection::Auto,
+            resolved_backend,
+            bound_disk_mask: 0,
+            auto_engine,
+            deterministic_engine: FastPolishEngine::new(),
+            slm_rewriter,
+            cached_rewriters: HashMap::new(),
+            custom_hook_pinned: true,
+        }
+    }
+
+    pub const fn requested_backend(&self) -> QwenBackendSelection {
+        self.requested_backend
+    }
+
+    pub const fn resolved_backend(&self) -> Option<QwenBackendSelection> {
+        self.resolved_backend
+    }
+
+    pub fn has_qwen_model(&mut self) -> bool {
+        self.rebind_for_current_disk_state(false);
+        self.slm_rewriter.is_some()
+    }
+
+    /// Dynamically switches the active Linux `ncnn` Qwen SLM backend and rebinds `FastPolishEngine`.
+    pub fn set_qwen_backend(
+        &mut self,
+        selection: QwenBackendSelection,
+    ) -> VoxResult<QwenBackendSelection> {
+        let valid = validate_linux_qwen_backend(selection)?;
+        self.requested_backend = valid;
+        self.rebind_for_current_disk_state(true);
+        Ok(valid)
+    }
+
+    fn get_or_create_rewriter(
+        &mut self,
+        backend: QwenBackendSelection,
+    ) -> Option<Arc<NcnnSlmRewriter>> {
+        if let Some(existing) = self.cached_rewriters.get(&backend) {
+            return Some(Arc::clone(existing));
+        }
+        let subdir = backend.ncnn_bundle_subdir()?;
+        let root = self.models_root.as_ref()?;
+        let profile = self.profile.as_ref()?;
+        let created = build_ncnn_slm_rewriter(root.join(subdir), profile);
+        self.cached_rewriters.insert(backend, Arc::clone(&created));
+        Some(created)
+    }
+
+    fn rebind_for_current_disk_state(&mut self, force: bool) {
+        if self.custom_hook_pinned {
+            return;
+        }
+        let Some(root) = self.models_root.clone() else {
+            return;
+        };
+        let disk_mask = installed_linux_qwen_bitmask(&root);
+        if !force && disk_mask == self.bound_disk_mask {
+            return;
+        }
+        self.bound_disk_mask = disk_mask;
+
+        match self.requested_backend {
+            QwenBackendSelection::Auto => {
+                let installed: Vec<QwenBackendSelection> = LINUX_QWEN_BACKEND_AUTO_PRIORITY
+                    .into_iter()
+                    .filter(|&cand| is_linux_qwen_backend_installed(&root, cand))
+                    .collect();
+                self.resolved_backend = installed.first().copied();
+                let mut chain = Vec::with_capacity(installed.len());
+                for cand in installed {
+                    if let Some(rw) = self.get_or_create_rewriter(cand) {
+                        chain.push(rw);
+                    }
+                }
+                if chain.is_empty() {
+                    self.slm_rewriter = None;
+                    self.auto_engine = FastPolishEngine::new();
+                } else if chain.len() == 1 {
+                    let single: Arc<dyn Tier3SlmRewriter> =
+                        chain.into_iter().next().expect("len == 1");
+                    self.auto_engine = FastPolishEngine::with_slm_hook(Arc::clone(&single));
+                    self.slm_rewriter = Some(single);
+                } else {
+                    let chained: Arc<dyn Tier3SlmRewriter> =
+                        Arc::new(PriorityChainSlmRewriter { candidates: chain });
+                    self.auto_engine = FastPolishEngine::with_slm_hook(Arc::clone(&chained));
+                    self.slm_rewriter = Some(chained);
+                }
+            }
+            explicit => {
+                if is_linux_qwen_backend_installed(&root, explicit) {
+                    if let Some(rw) = self.get_or_create_rewriter(explicit) {
+                        let hook: Arc<dyn Tier3SlmRewriter> = rw;
+                        self.resolved_backend = Some(explicit);
+                        self.auto_engine = FastPolishEngine::with_slm_hook(Arc::clone(&hook));
+                        self.slm_rewriter = Some(hook);
+                        return;
+                    }
+                }
+                self.resolved_backend = None;
+                self.slm_rewriter = None;
+                self.auto_engine = FastPolishEngine::new();
+            }
+        }
+    }
+}
+
+/// [`PolishBackend`] wrapper supporting live switching across `QwenPolishMode` and `QwenBackendSelection`.
+#[derive(Clone)]
+pub struct ConfigurableLinuxPolishBackend {
+    mode: Arc<Mutex<QwenPolishMode>>,
+    controller: Arc<Mutex<LinuxPolishController>>,
     tap: Option<Arc<Mutex<UtteranceCaptureTap>>>,
 }
 
 impl ConfigurableLinuxPolishBackend {
-    /// Builds a configurable Linux polish backend discovering `models/qwen3-0.6b-int8` when present.
+    /// Builds a configurable Linux polish backend auto-picking `4B` > `2B` > `0.6B` under `models_root`.
     pub fn from_profile_and_bundle(
         profile: &RuntimeProfile,
         bundles: &ModelBundlePaths,
         mode: Arc<Mutex<QwenPolishMode>>,
         tap: Option<Arc<Mutex<UtteranceCaptureTap>>>,
     ) -> Self {
-        let slm: Option<Arc<dyn Tier3SlmRewriter>> =
-            NcnnSlmRewriter::from_bundle(profile, bundles)
-                .map(|rewriter| rewriter as Arc<dyn Tier3SlmRewriter>);
-        Self::with_slm_rewriter(mode, slm, tap)
+        Self::from_profile_bundle_and_backend(
+            profile,
+            bundles,
+            mode,
+            QwenBackendSelection::Auto,
+            tap,
+        )
+    }
+
+    /// Builds a configurable Linux polish backend initialized with `initial_backend`.
+    pub fn from_profile_bundle_and_backend(
+        profile: &RuntimeProfile,
+        bundles: &ModelBundlePaths,
+        mode: Arc<Mutex<QwenPolishMode>>,
+        initial_backend: QwenBackendSelection,
+        tap: Option<Arc<Mutex<UtteranceCaptureTap>>>,
+    ) -> Self {
+        let ctrl = LinuxPolishController::new(
+            profile.clone(),
+            bundles.models_root.clone(),
+            initial_backend,
+        );
+        Self {
+            mode,
+            controller: Arc::new(Mutex::new(ctrl)),
+            tap,
+        }
     }
 
     /// Builds a configurable Linux polish backend with an explicit [`Tier3SlmRewriter`] hook.
@@ -886,21 +1322,20 @@ impl ConfigurableLinuxPolishBackend {
         slm_rewriter: Option<Arc<dyn Tier3SlmRewriter>>,
         tap: Option<Arc<Mutex<UtteranceCaptureTap>>>,
     ) -> Self {
-        let auto_engine = match &slm_rewriter {
-            Some(hook) => FastPolishEngine::with_slm_hook(Arc::clone(hook)),
-            None => FastPolishEngine::new(),
-        };
         Self {
             mode,
-            auto_engine,
-            deterministic_engine: FastPolishEngine::new(),
-            slm_rewriter,
+            controller: Arc::new(Mutex::new(LinuxPolishController::with_custom_hook(
+                slm_rewriter,
+            ))),
             tap,
         }
     }
 
     pub fn has_qwen_model(&self) -> bool {
-        self.slm_rewriter.is_some()
+        self.controller
+            .lock()
+            .expect("polish controller mutex poisoned")
+            .has_qwen_model()
     }
 
     pub fn mode(&self) -> QwenPolishMode {
@@ -911,18 +1346,73 @@ impl ConfigurableLinuxPolishBackend {
         *self.mode.lock().expect("qwen mode mutex poisoned") = next;
     }
 
-    fn polish_force_on(&self, request: &PolishRequest) -> VoxResult<PolishResult> {
+    pub fn qwen_backend(&self) -> QwenBackendSelection {
+        self.controller
+            .lock()
+            .expect("polish controller mutex poisoned")
+            .requested_backend()
+    }
+
+    pub fn resolved_qwen_backend(&self) -> Option<QwenBackendSelection> {
+        let mut ctrl = self
+            .controller
+            .lock()
+            .expect("polish controller mutex poisoned");
+        ctrl.rebind_for_current_disk_state(false);
+        ctrl.resolved_backend()
+    }
+
+    pub fn set_qwen_backend(
+        &self,
+        selection: QwenBackendSelection,
+    ) -> VoxResult<QwenBackendSelection> {
+        self.controller
+            .lock()
+            .expect("polish controller mutex poisoned")
+            .set_qwen_backend(selection)
+    }
+
+    fn snapshot_engines(
+        &self,
+    ) -> (
+        QwenBackendSelection,
+        Option<QwenBackendSelection>,
+        FastPolishEngine,
+        FastPolishEngine,
+        Option<Arc<dyn Tier3SlmRewriter>>,
+    ) {
+        let mut ctrl = self
+            .controller
+            .lock()
+            .expect("polish controller mutex poisoned");
+        ctrl.rebind_for_current_disk_state(false);
+        (
+            ctrl.requested_backend,
+            ctrl.resolved_backend,
+            ctrl.auto_engine.clone(),
+            ctrl.deterministic_engine.clone(),
+            ctrl.slm_rewriter.clone(),
+        )
+    }
+
+    fn polish_force_on(
+        request: &PolishRequest,
+        resolved_backend: Option<QwenBackendSelection>,
+        auto_engine: &FastPolishEngine,
+        deterministic_engine: &FastPolishEngine,
+        slm_rewriter: Option<&dyn Tier3SlmRewriter>,
+    ) -> VoxResult<PolishResult> {
         if request.surrounding.is_secure_field {
-            return self.deterministic_engine.polish(request);
+            return deterministic_engine.polish(request);
         }
-        let Some(slm) = self.slm_rewriter.as_deref() else {
-            return self.deterministic_engine.polish(request);
+        let Some(slm) = slm_rewriter else {
+            return deterministic_engine.polish(request);
         };
         if matches!(
             request.profile,
             AppContextProfile::SelectedTextCommand { .. }
         ) {
-            return self.auto_engine.polish(request);
+            return auto_engine.polish(request);
         }
 
         let start = Instant::now();
@@ -982,7 +1472,14 @@ impl ConfigurableLinuxPolishBackend {
         };
 
         if !lex_snapped.trim().is_empty() {
-            let slm_budget_ms = request.budget.as_u64().max(1_800);
+            let min_budget = if resolved_backend
+                .is_some_and(QwenBackendSelection::supports_homophone_correction)
+            {
+                6_000
+            } else {
+                1_800
+            };
+            let slm_budget_ms = request.budget.as_u64().max(min_budget);
             if let Some(slm_raw) = slm.polish_dictation(
                 profile_to_slm_tag(&request.profile),
                 &lex_snapped,
@@ -1028,6 +1525,18 @@ impl ConfigurableLinuxPolishBackend {
 impl PolishBackend for ConfigurableLinuxPolishBackend {
     fn polish(&self, request: &PolishRequest) -> VoxResult<PolishResult> {
         let active_mode = self.mode();
+        let (
+            requested_backend,
+            resolved_backend,
+            auto_engine,
+            deterministic_engine,
+            slm_rewriter,
+        ) = self.snapshot_engines();
+        let recorded_backend = match requested_backend {
+            QwenBackendSelection::Auto => resolved_backend.unwrap_or(QwenBackendSelection::Auto),
+            explicit => explicit,
+        };
+
         let result = match active_mode {
             QwenPolishMode::BypassRaw => PolishResult {
                 polished_text: request.raw.text.trim().to_owned(),
@@ -1037,33 +1546,535 @@ impl PolishBackend for ConfigurableLinuxPolishBackend {
                 stripped_filler_count: 0,
                 resolved_backtrack: false,
             },
-            QwenPolishMode::OffDeterministicOnly => self.deterministic_engine.polish(request)?,
-            QwenPolishMode::ForceOn => self.polish_force_on(request)?,
+            QwenPolishMode::OffDeterministicOnly => deterministic_engine.polish(request)?,
+            QwenPolishMode::ForceOn => Self::polish_force_on(
+                request,
+                resolved_backend,
+                &auto_engine,
+                &deterministic_engine,
+                slm_rewriter.as_deref(),
+            )?,
             QwenPolishMode::Auto => {
                 if request.surrounding.is_secure_field {
-                    self.deterministic_engine.polish(request)?
+                    deterministic_engine.polish(request)?
                 } else {
-                    self.auto_engine.polish(request)?
+                    auto_engine.polish(request)?
                 }
             }
         };
 
         if let Some(ref tap_arc) = self.tap {
             if let Ok(mut tap) = tap_arc.lock() {
-                tap.seal_polish(request.surrounding.is_secure_field, active_mode, &result);
+                tap.seal_polish_with_backend(
+                    request.surrounding.is_secure_field,
+                    active_mode,
+                    recorded_backend,
+                    &result,
+                );
             }
         }
         Ok(result)
     }
 }
 
-/// Single cell in the `--ab-wav` side-by-side ASR × Qwen3-0.6B evaluation matrix.
+/// Optional quantized `ncnn` model bundles downloadable via `--download-model`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DownloadableModelBundle {
+    Qwen3Asr0_6bInt8,
+    Qwen3Asr1_7bInt8,
+    Qwen35_2bInt8,
+    Qwen35_4bInt8,
+}
+
+const QWEN3_ASR_0_6B_FILES: &[(&str, u64)] = &[
+    ("model.json", 1_000),
+    ("vocab.txt", 1_400_000),
+    ("merges.txt", 1_500_000),
+    ("qwen3_asr_mel.ncnn.param", 100),
+    ("qwen3_asr_mel.ncnn.bin", 40_000),
+    ("qwen3_asr_audio_conv.ncnn.param", 500),
+    ("qwen3_asr_audio_conv.ncnn.bin", 20_000_000),
+    ("qwen3_asr_audio_encoder.ncnn.param", 10_000),
+    ("qwen3_asr_audio_encoder.ncnn.bin", 300_000_000),
+    ("qwen3_asr_text_embed.ncnn.param", 100),
+    ("qwen3_asr_text_embed.ncnn.bin", 300_000_000),
+    ("qwen3_asr_lm_head.ncnn.param", 100),
+    ("qwen3_asr_decoder.ncnn.param", 50_000),
+    ("qwen3_asr_decoder.ncnn.bin", 450_000_000),
+];
+
+const QWEN3_ASR_1_7B_FILES: &[(&str, u64)] = &[
+    ("model.json", 1_000),
+    ("vocab.txt", 1_400_000),
+    ("merges.txt", 1_500_000),
+    ("qwen3_asr_mel.ncnn.param", 100),
+    ("qwen3_asr_mel.ncnn.bin", 40_000),
+    ("qwen3_asr_audio_conv.ncnn.param", 500),
+    ("qwen3_asr_audio_conv.ncnn.bin", 22_000_000),
+    ("qwen3_asr_audio_encoder.ncnn.param", 15_000),
+    ("qwen3_asr_audio_encoder.ncnn.bin", 550_000_000),
+    ("qwen3_asr_text_embed.ncnn.param", 100),
+    ("qwen3_asr_text_embed.ncnn.bin", 580_000_000),
+    ("qwen3_asr_lm_head.ncnn.param", 100),
+    ("qwen3_asr_decoder.ncnn.param", 50_000),
+    ("qwen3_asr_decoder.ncnn.bin", 1_400_000_000),
+];
+
+const QWEN35_2B_FILES: &[(&str, u64)] = &[
+    ("model.json", 1_000),
+    ("vocab.txt", 2_800_000),
+    ("merges.txt", 3_000_000),
+    ("qwen3.5_2b_embed_token.ncnn.param", 100),
+    ("qwen3.5_2b_embed_token.ncnn.bin", 950_000_000),
+    ("qwen3.5_2b_proj_out.ncnn.param", 100),
+    ("qwen3.5_2b_decoder.ncnn.param", 40_000),
+    ("qwen3.5_2b_decoder.ncnn.bin", 1_350_000_000),
+];
+
+const QWEN35_4B_FILES: &[(&str, u64)] = &[
+    ("model.json", 1_000),
+    ("vocab.txt", 2_800_000),
+    ("merges.txt", 3_000_000),
+    ("qwen3.5_4b_embed_token.ncnn.param", 100),
+    ("qwen3.5_4b_embed_token.ncnn.bin", 1_150_000_000),
+    ("qwen3.5_4b_proj_out.ncnn.param", 100),
+    ("qwen3.5_4b_decoder.ncnn.param", 50_000),
+    ("qwen3.5_4b_decoder.ncnn.bin", 3_500_000_000),
+];
+
+impl DownloadableModelBundle {
+    /// Stable CLI slug identifier (`qwen3-asr-0.6b-int8`, `qwen3-asr-1.7b-int8`, `qwen3.5-2b-int8`, `qwen3.5-4b-int8`).
+    pub const fn as_slug(self) -> &'static str {
+        match self {
+            Self::Qwen3Asr0_6bInt8 => "qwen3-asr-0.6b-int8",
+            Self::Qwen3Asr1_7bInt8 => "qwen3-asr-1.7b-int8",
+            Self::Qwen35_2bInt8 => "qwen3.5-2b-int8",
+            Self::Qwen35_4bInt8 => "qwen3.5-4b-int8",
+        }
+    }
+
+    /// Parses a CLI `--download-model` bundle identifier.
+    pub fn from_slug(raw: &str) -> VoxResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "qwen3-asr-0.6b-int8"
+            | "ncnn-qwen3-asr-0.6b-int8"
+            | "qwen3_asr_0.6b_int8"
+            | "qwen3-asr-0.6b" => Ok(Self::Qwen3Asr0_6bInt8),
+            "qwen3-asr-1.7b-int8"
+            | "ncnn-qwen3-asr-1.7b-int8"
+            | "qwen3_asr_1.7b_int8"
+            | "qwen3-asr-1.7b" => Ok(Self::Qwen3Asr1_7bInt8),
+            "qwen3.5-2b-int8"
+            | "ncnn-qwen3.5-2b-int8"
+            | "qwen3.5_2b_int8"
+            | "qwen3.5-2b" => Ok(Self::Qwen35_2bInt8),
+            "qwen3.5-4b-int8"
+            | "ncnn-qwen3.5-4b-int8"
+            | "qwen3.5_4b_int8"
+            | "qwen3.5-4b" => Ok(Self::Qwen35_4bInt8),
+            other => Err(VoxError::InvalidValue {
+                field: "download_model",
+                reason: format!(
+                    "unknown downloadable model '{other}'; expected qwen3-asr-0.6b-int8, qwen3-asr-1.7b-int8, qwen3.5-2b-int8, or qwen3.5-4b-int8"
+                ),
+            }),
+        }
+    }
+
+    /// Local subdirectory name under `models/`.
+    pub const fn target_subdir(self) -> &'static str {
+        self.as_slug()
+    }
+
+    /// Upstream directory name under `https://mirrors.sdu.edu.cn/ncnn_modelzoo/`.
+    pub const fn mirror_subdir(self) -> &'static str {
+        match self {
+            Self::Qwen3Asr0_6bInt8 => "qwen3_asr_0.6b_int8",
+            Self::Qwen3Asr1_7bInt8 => "qwen3_asr_1.7b_int8",
+            Self::Qwen35_2bInt8 => "qwen3.5_2b_int8",
+            Self::Qwen35_4bInt8 => "qwen3.5_4b_int8",
+        }
+    }
+
+    /// Required file manifest `(filename, minimum_bytes)` for this bundle.
+    pub const fn files(self) -> &'static [(&'static str, u64)] {
+        match self {
+            Self::Qwen3Asr0_6bInt8 => QWEN3_ASR_0_6B_FILES,
+            Self::Qwen3Asr1_7bInt8 => QWEN3_ASR_1_7B_FILES,
+            Self::Qwen35_2bInt8 => QWEN35_2B_FILES,
+            Self::Qwen35_4bInt8 => QWEN35_4B_FILES,
+        }
+    }
+}
+
+/// Structured output returned by `--download-model`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelDownloadReport {
+    pub bundle: String,
+    pub models_root: String,
+    pub target_dir: String,
+    pub mirror_url: String,
+    pub already_installed: bool,
+    pub files_verified: usize,
+    pub total_bytes: u64,
+}
+
+fn is_dir_writable(dir: &Path) -> bool {
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe = dir.join(format!(".voxflow-write-probe.{}.{seq}", std::process::id()));
+    match fs::File::create(&probe) {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Resolves the writable `models/` directory for `--download-model`, falling back to `$XDG_DATA_HOME/voxflow/models` when system `models/` is read-only.
+pub fn resolve_writable_models_dir(explicit_models_dir: Option<&Path>) -> VoxResult<PathBuf> {
+    if let Some(dir) = explicit_models_dir {
+        if !dir.as_os_str().is_empty() {
+            if is_dir_writable(dir) {
+                return Ok(dir.to_path_buf());
+            }
+            return Err(VoxError::ContextUnavailable {
+                detail: format!("explicit models directory '{}' is not writable", dir.display()),
+            });
+        }
+    }
+
+    if let Some(env_dir) = env::var_os(ENV_MODELS_DIR) {
+        if !env_dir.is_empty() {
+            let path = PathBuf::from(env_dir);
+            if is_dir_writable(&path) {
+                return Ok(path);
+            }
+            return Err(VoxError::ContextUnavailable {
+                detail: format!(
+                    "VOXFLOW_MODELS_DIR '{}' is not writable",
+                    path.display()
+                ),
+            });
+        }
+    }
+
+    let discovered_opt = discover_models_dir().ok();
+    if let Some(ref discovered) = discovered_opt {
+        if is_dir_writable(discovered) {
+            return Ok(discovered.clone());
+        }
+    }
+
+    let user_models = resolve_voxflow_data_dir().join("models");
+    if !is_dir_writable(&user_models) {
+        return Err(VoxError::ContextUnavailable {
+            detail: format!(
+                "unable to create writable user models directory '{}'",
+                user_models.display()
+            ),
+        });
+    }
+
+    #[cfg(unix)]
+    if let Some(ref ro_root) = discovered_opt {
+        for base_subdir in [
+            "silero-vad",
+            "sense-voice-int8",
+            "streaming-zipformer-small",
+            "qwen3-0.6b-int8",
+        ] {
+            let src = ro_root.join(base_subdir);
+            let dst = user_models.join(base_subdir);
+            if src.exists() && !dst.exists() {
+                let _ = std::os::unix::fs::symlink(&src, &dst);
+            }
+        }
+    }
+
+    Ok(user_models)
+}
+
+fn verify_bundle_file(path: &Path, file_name: &str, min_bytes: u64) -> VoxResult<u64> {
+    let meta = fs::metadata(path).map_err(|e| VoxError::ModelLoad {
+        model_id: file_name.to_owned(),
+        detail: format!("missing file '{}': {e}", path.display()),
+    })?;
+    if !meta.is_file() {
+        return Err(VoxError::ModelLoad {
+            model_id: file_name.to_owned(),
+            detail: format!("'{}' is not a regular file", path.display()),
+        });
+    }
+    let size = meta.len();
+    if size < min_bytes {
+        return Err(VoxError::ModelLoad {
+            model_id: file_name.to_owned(),
+            detail: format!(
+                "downloaded file '{}' too small ({size} bytes < minimum {min_bytes} bytes)",
+                path.display()
+            ),
+        });
+    }
+    if file_name.ends_with(".ncnn.param") {
+        let content = fs::read_to_string(path).map_err(|e| VoxError::ModelLoad {
+            model_id: file_name.to_owned(),
+            detail: format!("invalid UTF-8 in ncnn param '{}': {e}", path.display()),
+        })?;
+        let first_line = content.lines().next().unwrap_or("").trim();
+        if first_line != "7767517" {
+            return Err(VoxError::ModelLoad {
+                model_id: file_name.to_owned(),
+                detail: format!(
+                    "invalid ncnn param magic in '{}' (expected 7767517, got '{first_line}')",
+                    path.display()
+                ),
+            });
+        }
+    }
+    Ok(size)
+}
+
+fn verify_existing_bundle_dir(
+    dir: &Path,
+    files: &[(&str, u64)],
+    enforce_min_bytes: bool,
+) -> Option<u64> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let mut total = 0_u64;
+    for &(name, min_b) in files {
+        let req_min = if enforce_min_bytes { min_b } else { 1 };
+        let sz = verify_bundle_file(&dir.join(name), name, req_min).ok()?;
+        total = total.saturating_add(sz);
+    }
+    Some(total)
+}
+
+/// Downloads and atomically stages `bundle` from `mirror_base_url` into `models_root/<subdir>`.
+pub fn download_optional_model_bundle_from_mirror(
+    bundle: DownloadableModelBundle,
+    models_root: &Path,
+    mirror_base_url: &str,
+    enforce_min_bytes: bool,
+    quiet: bool,
+) -> VoxResult<ModelDownloadReport> {
+    if !is_dir_writable(models_root) {
+        return Err(VoxError::ContextUnavailable {
+            detail: format!(
+                "target models root '{}' is not writable",
+                models_root.display()
+            ),
+        });
+    }
+
+    let trimmed_base = mirror_base_url.trim().trim_end_matches('/');
+    let bundle_mirror_url = format!("{trimmed_base}/{}", bundle.mirror_subdir());
+    let target_dir = models_root.join(bundle.target_subdir());
+    let files = bundle.files();
+
+    if let Some(existing_bytes) = verify_existing_bundle_dir(&target_dir, files, enforce_min_bytes)
+    {
+        return Ok(ModelDownloadReport {
+            bundle: bundle.as_slug().to_owned(),
+            models_root: models_root.display().to_string(),
+            target_dir: target_dir.display().to_string(),
+            mirror_url: bundle_mirror_url,
+            already_installed: true,
+            files_verified: files.len(),
+            total_bytes: existing_bytes,
+        });
+    }
+
+    let pid = std::process::id();
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stage_dir = models_root.join(format!(
+        ".{}.staging.{pid}.{seq}",
+        bundle.target_subdir()
+    ));
+    let _ = fs::remove_dir_all(&stage_dir);
+    fs::create_dir_all(&stage_dir).map_err(|e| VoxError::ContextUnavailable {
+        detail: format!("failed creating staging dir '{}': {e}", stage_dir.display()),
+    })?;
+
+    let download_res = (|| -> VoxResult<u64> {
+        let mut total_bytes = 0_u64;
+        for &(file_name, prod_min_bytes) in files {
+            let min_bytes = if enforce_min_bytes {
+                prod_min_bytes
+            } else {
+                1
+            };
+            let staged_dest = stage_dir.join(file_name);
+            let existing_candidate = target_dir.join(file_name);
+            if let Ok(reused_sz) = verify_bundle_file(&existing_candidate, file_name, min_bytes) {
+                if fs::hard_link(&existing_candidate, &staged_dest).is_ok()
+                    || fs::copy(&existing_candidate, &staged_dest).is_ok()
+                {
+                    total_bytes = total_bytes.saturating_add(reused_sz);
+                    continue;
+                }
+            }
+
+            let url = format!("{bundle_mirror_url}/{file_name}");
+            let part_path = stage_dir.join(format!("{file_name}.part.{pid}"));
+            let _ = fs::remove_file(&part_path);
+
+            if !quiet {
+                eprintln!(
+                    "[voxflow] downloading {} -> {}",
+                    url,
+                    target_dir.join(file_name).display()
+                );
+            }
+
+            let mut cmd = Command::new("curl");
+            cmd.args([
+                "-fL",
+                "--retry",
+                "5",
+                "--retry-delay",
+                "2",
+                "--connect-timeout",
+                "20",
+            ]);
+            if quiet {
+                cmd.arg("-sS");
+            } else {
+                cmd.arg("-#");
+            }
+            cmd.arg("-o").arg(&part_path).arg(&url);
+            cmd.stdin(Stdio::null());
+            cmd.stdout(Stdio::null());
+            if quiet {
+                cmd.stderr(Stdio::piped());
+            } else {
+                cmd.stderr(Stdio::inherit());
+            }
+
+            let output = cmd.output().map_err(|e| VoxError::ContextUnavailable {
+                detail: format!("failed invoking curl for '{url}': {e}"),
+            })?;
+            if !output.status.success() {
+                let _ = fs::remove_file(&part_path);
+                let stderr_msg = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                return Err(VoxError::ModelLoad {
+                    model_id: bundle.as_slug().to_owned(),
+                    detail: if stderr_msg.is_empty() {
+                        format!("curl failed downloading '{url}' ({})", output.status)
+                    } else {
+                        format!(
+                            "curl failed downloading '{url}' ({}): {stderr_msg}",
+                            output.status
+                        )
+                    },
+                });
+            }
+
+            let verified_size = match verify_bundle_file(&part_path, file_name, min_bytes) {
+                Ok(sz) => sz,
+                Err(err) => {
+                    let _ = fs::remove_file(&part_path);
+                    return Err(err);
+                }
+            };
+
+            fs::rename(&part_path, &staged_dest).map_err(|e| VoxError::ContextUnavailable {
+                detail: format!(
+                    "failed renaming '{}' to '{}': {e}",
+                    part_path.display(),
+                    staged_dest.display()
+                ),
+            })?;
+            total_bytes = total_bytes.saturating_add(verified_size);
+        }
+        Ok(total_bytes)
+    })();
+
+    let total_bytes = match download_res {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(err);
+        }
+    };
+
+    let backup_dir = models_root.join(format!(
+        ".{}.old.{pid}.{seq}",
+        bundle.target_subdir()
+    ));
+    let _ = fs::remove_dir_all(&backup_dir);
+    let had_existing = target_dir.exists();
+    if had_existing {
+        fs::rename(&target_dir, &backup_dir).map_err(|e| {
+            let _ = fs::remove_dir_all(&stage_dir);
+            VoxError::ContextUnavailable {
+                detail: format!(
+                    "failed rotating prior bundle dir '{}': {e}",
+                    target_dir.display()
+                ),
+            }
+        })?;
+    }
+
+    if let Err(e) = fs::rename(&stage_dir, &target_dir) {
+        if had_existing {
+            let _ = fs::rename(&backup_dir, &target_dir);
+        }
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(VoxError::ContextUnavailable {
+            detail: format!(
+                "failed activating staged model bundle '{}': {e}",
+                target_dir.display()
+            ),
+        });
+    }
+
+    if had_existing {
+        let _ = fs::remove_dir_all(&backup_dir);
+    }
+
+    Ok(ModelDownloadReport {
+        bundle: bundle.as_slug().to_owned(),
+        models_root: models_root.display().to_string(),
+        target_dir: target_dir.display().to_string(),
+        mirror_url: bundle_mirror_url,
+        already_installed: false,
+        files_verified: files.len(),
+        total_bytes,
+    })
+}
+
+/// Resolves the writable `models/` directory and downloads `bundle` from `ncnn_modelzoo`.
+pub fn download_optional_model_bundle(
+    bundle: DownloadableModelBundle,
+    explicit_models_dir: Option<&Path>,
+    quiet: bool,
+) -> VoxResult<ModelDownloadReport> {
+    let models_root = resolve_writable_models_dir(explicit_models_dir)?;
+    let base_url = env::var(ENV_MODELZOO_BASE_URL)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_NCNN_MODELZOO_BASE_URL.to_owned());
+    download_optional_model_bundle_from_mirror(bundle, &models_root, &base_url, true, quiet)
+}
+
+/// Single cell in the `--ab-wav` side-by-side ASR × Qwen SLM evaluation matrix.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AbWavMatrixEntry {
     pub asr_model: AsrModelSelection,
     pub asr_label: String,
     pub qwen_mode: QwenPolishMode,
     pub qwen_label: String,
+    #[serde(default)]
+    pub qwen_backend: QwenBackendSelection,
+    #[serde(default)]
+    pub qwen_backend_label: String,
     pub polish_tier: PolishTierUsed,
     pub raw_transcript: String,
     pub polished_text: String,
@@ -1085,6 +2096,10 @@ pub struct AbWavReport {
     pub hardware_tier: String,
     pub compute_backend: String,
     pub qwen_model_installed: bool,
+    #[serde(default)]
+    pub installed_asr_models: Vec<String>,
+    #[serde(default)]
+    pub installed_qwen_backends: Vec<String>,
     pub entries: Vec<AbWavMatrixEntry>,
 }
 
@@ -1109,10 +2124,14 @@ fn run_single_asr_pass(
     Ok((raw, total_ms, fin_ms))
 }
 
-/// Evaluates `SenseVoiceSmall-INT8` vs `StreamingZipformer Bilingual` × `Qwen Off` vs `Qwen Force On` on `wav_path`.
-pub fn evaluate_ab_wav(wav_path: &Path, app_id: Option<&str>) -> VoxResult<AbWavReport> {
+/// Evaluates all installed Linux `ncnn` ASR bundles (`SenseVoiceSmall`, `StreamingZipformer`, `Qwen3-ASR-0.6B/1.7B`)
+/// against `Qwen Off` and every installed `ncnn` Qwen SLM backend (`0.6B`, `3.5-2B`, `3.5-4B`).
+pub fn run_wav_ab_matrix(wav_path: &Path, app_id: Option<&str>) -> VoxResult<AbWavReport> {
     let (_caps, profile) = auto_profile()?;
     let bundles = ModelBundlePaths::auto_discover(&profile)?;
+    let installed_asr_models = detect_installed_linux_asr_models(&bundles.models_root);
+    let installed_qwen_backends = detect_installed_linux_qwen_backends(&bundles.models_root);
+
     let mut conditioned_pcm = read_wav_16khz_mono(wav_path)?;
     let audio_duration_ms = (conditioned_pcm.len() as u64).saturating_mul(1_000) / 16_000;
 
@@ -1141,19 +2160,7 @@ pub fn evaluate_ab_wav(wav_path: &Path, app_id: Option<&str>) -> VoxResult<AbWav
     sense_engine.set_hotwords(&lexicon_entries)?;
     zip_engine.set_hotwords(&lexicon_entries)?;
 
-    let slm_arc = NcnnSlmRewriter::from_bundle(&profile, &bundles);
-    if let Some(ref slm) = slm_arc {
-        let _ = slm.preload();
-    }
-    let qwen_model_installed = slm_arc.is_some();
-    let slm_dyn: Option<Arc<dyn Tier3SlmRewriter>> =
-        slm_arc.map(|r| r as Arc<dyn Tier3SlmRewriter>);
-
-    let mode_holder = Arc::new(Mutex::new(QwenPolishMode::OffDeterministicOnly));
-    let polish_backend =
-        ConfigurableLinuxPolishBackend::with_slm_rewriter(Arc::clone(&mode_holder), slm_dyn, None);
-
-    let asr_runs = [
+    let mut asr_runs = vec![
         (
             AsrModelSelection::NcnnSenseVoiceInt8,
             run_single_asr_pass(&mut sense_engine, &mut vad, &conditioned_pcm)?,
@@ -1164,31 +2171,88 @@ pub fn evaluate_ab_wav(wav_path: &Path, app_id: Option<&str>) -> VoxResult<AbWav
         ),
     ];
 
-    let qwen_modes = [QwenPolishMode::OffDeterministicOnly, QwenPolishMode::ForceOn];
-    let mut entries = Vec::with_capacity(4);
+    for opt_asr in [
+        AsrModelSelection::NcnnQwen3Asr0_6bInt8,
+        AsrModelSelection::NcnnQwen3Asr1_7bInt8,
+    ] {
+        if is_linux_asr_model_installed(&bundles.models_root, opt_asr) {
+            if let Ok(mut opt_engine) =
+                build_ncnn_speech_for_selection(profile.clone(), &bundles, opt_asr)
+            {
+                let _ = opt_engine.set_hotwords(&lexicon_entries);
+                if let Ok(pass) = run_single_asr_pass(&mut opt_engine, &mut vad, &conditioned_pcm) {
+                    asr_runs.push((opt_asr, pass));
+                }
+            }
+        }
+    }
+
+    let mut runnable_slm_backends: Vec<(QwenBackendSelection, Arc<dyn Tier3SlmRewriter>)> =
+        Vec::new();
+    for backend in LINUX_INSTALLED_QWEN_BACKENDS {
+        if is_linux_qwen_backend_installed(&bundles.models_root, backend) {
+            if let Some(subdir) = backend.ncnn_bundle_subdir() {
+                let rw = build_ncnn_slm_rewriter(bundles.models_root.join(subdir), &profile);
+                if matches!(rw.preload(), Ok(true)) {
+                    runnable_slm_backends.push((backend, rw as Arc<dyn Tier3SlmRewriter>));
+                }
+            }
+        }
+    }
+    let qwen_model_installed = !runnable_slm_backends.is_empty();
+
+    let det_mode = Arc::new(Mutex::new(QwenPolishMode::OffDeterministicOnly));
+    let det_polish = ConfigurableLinuxPolishBackend::with_slm_rewriter(det_mode, None, None);
+
+    let mut entries = Vec::with_capacity(asr_runs.len() * (1 + runnable_slm_backends.len().max(1)));
 
     for (asr_sel, (raw_tx, asr_total_ms, asr_finalize_ms)) in asr_runs {
-        for qwen_mode in qwen_modes {
-            polish_backend.set_mode(qwen_mode);
-            let req = PolishRequest {
-                session_id: SessionId::INITIAL,
-                raw: raw_tx.clone(),
-                profile: context_profile.clone(),
-                surrounding: surrounding.clone(),
-                lexicon: lexicon_entries.clone(),
-                budget: Millis::new(2_500),
-            };
+        let off_req = PolishRequest {
+            session_id: SessionId::INITIAL,
+            raw: raw_tx.clone(),
+            profile: context_profile.clone(),
+            surrounding: surrounding.clone(),
+            lexicon: lexicon_entries.clone(),
+            budget: Millis::new(2_500),
+        };
+        let t_off = Instant::now();
+        let off_res = det_polish.polish(&off_req)?;
+        let off_elapsed = t_off.elapsed();
+        let off_us = off_elapsed.as_micros() as u64;
+        let off_ms = off_elapsed.as_millis() as u64;
+        entries.push(AbWavMatrixEntry {
+            asr_model: asr_sel,
+            asr_label: asr_sel.display_label().to_owned(),
+            qwen_mode: QwenPolishMode::OffDeterministicOnly,
+            qwen_label: QwenPolishMode::OffDeterministicOnly.display_label().to_owned(),
+            qwen_backend: QwenBackendSelection::Auto,
+            qwen_backend_label: "Rule-Only".to_owned(),
+            polish_tier: off_res.tier_used,
+            raw_transcript: raw_tx.text.clone(),
+            polished_text: off_res.polished_text,
+            asr_total_ms,
+            asr_finalize_ms,
+            polish_ms: off_ms,
+            polish_us: off_us,
+            total_ms: asr_total_ms.saturating_add(off_ms),
+        });
+
+        if runnable_slm_backends.is_empty() {
+            let fallback_mode = Arc::new(Mutex::new(QwenPolishMode::ForceOn));
+            let fallback_polish =
+                ConfigurableLinuxPolishBackend::with_slm_rewriter(fallback_mode, None, None);
             let t_pol = Instant::now();
-            let pol_res = polish_backend.polish(&req)?;
+            let pol_res = fallback_polish.polish(&off_req)?;
             let pol_elapsed = t_pol.elapsed();
             let polish_us = pol_elapsed.as_micros() as u64;
             let polish_ms = pol_elapsed.as_millis() as u64;
-
             entries.push(AbWavMatrixEntry {
                 asr_model: asr_sel,
                 asr_label: asr_sel.display_label().to_owned(),
-                qwen_mode,
-                qwen_label: qwen_mode.display_label().to_owned(),
+                qwen_mode: QwenPolishMode::ForceOn,
+                qwen_label: QwenPolishMode::ForceOn.display_label().to_owned(),
+                qwen_backend: QwenBackendSelection::Auto,
+                qwen_backend_label: "Absent (Fallback)".to_owned(),
                 polish_tier: pol_res.tier_used,
                 raw_transcript: raw_tx.text.clone(),
                 polished_text: pol_res.polished_text,
@@ -1198,6 +2262,49 @@ pub fn evaluate_ab_wav(wav_path: &Path, app_id: Option<&str>) -> VoxResult<AbWav
                 polish_us,
                 total_ms: asr_total_ms.saturating_add(polish_ms),
             });
+        } else {
+            for (backend_sel, slm_hook) in &runnable_slm_backends {
+                let budget_ms = if backend_sel.supports_homophone_correction() {
+                    6_000
+                } else {
+                    2_500
+                };
+                let req = PolishRequest {
+                    session_id: SessionId::INITIAL,
+                    raw: raw_tx.clone(),
+                    profile: context_profile.clone(),
+                    surrounding: surrounding.clone(),
+                    lexicon: lexicon_entries.clone(),
+                    budget: Millis::new(budget_ms),
+                };
+                let force_mode = Arc::new(Mutex::new(QwenPolishMode::ForceOn));
+                let slm_polish = ConfigurableLinuxPolishBackend::with_slm_rewriter(
+                    force_mode,
+                    Some(Arc::clone(slm_hook)),
+                    None,
+                );
+                let t_pol = Instant::now();
+                let pol_res = slm_polish.polish(&req)?;
+                let pol_elapsed = t_pol.elapsed();
+                let polish_us = pol_elapsed.as_micros() as u64;
+                let polish_ms = pol_elapsed.as_millis() as u64;
+                entries.push(AbWavMatrixEntry {
+                    asr_model: asr_sel,
+                    asr_label: asr_sel.display_label().to_owned(),
+                    qwen_mode: QwenPolishMode::ForceOn,
+                    qwen_label: QwenPolishMode::ForceOn.display_label().to_owned(),
+                    qwen_backend: *backend_sel,
+                    qwen_backend_label: backend_sel.display_label().to_owned(),
+                    polish_tier: pol_res.tier_used,
+                    raw_transcript: raw_tx.text.clone(),
+                    polished_text: pol_res.polished_text,
+                    asr_total_ms,
+                    asr_finalize_ms,
+                    polish_ms,
+                    polish_us,
+                    total_ms: asr_total_ms.saturating_add(polish_ms),
+                });
+            }
         }
     }
 
@@ -1210,18 +2317,37 @@ pub fn evaluate_ab_wav(wav_path: &Path, app_id: Option<&str>) -> VoxResult<AbWav
         hardware_tier: format!("{:?}", profile.tier),
         compute_backend: format!("{:?}", profile.backend),
         qwen_model_installed,
+        installed_asr_models,
+        installed_qwen_backends,
         entries,
     })
+}
+
+/// Alias of [`run_wav_ab_matrix`] evaluating installed ASR recognizers against Qwen SLM backends on `wav_path`.
+pub fn evaluate_ab_wav(wav_path: &Path, app_id: Option<&str>) -> VoxResult<AbWavReport> {
+    run_wav_ab_matrix(wav_path, app_id)
 }
 
 /// Formats an [`AbWavReport`] as an aligned monospace comparison table.
 pub fn format_ab_wav_table(report: &AbWavReport) -> String {
     let mut out = String::new();
+    let slm_list = if report.installed_qwen_backends.is_empty() {
+        "none".to_owned()
+    } else {
+        report.installed_qwen_backends.join(", ")
+    };
+    let asr_list = if report.installed_asr_models.is_empty() {
+        "none".to_owned()
+    } else {
+        report.installed_asr_models.join(", ")
+    };
     out.push_str(&format!(
         "VoxFlow A/B WAV Evaluation\n\
          WAV:      {} ({} ms, {:.1} dBFS)\n\
          Context:  {} ({:?})\n\
-         Hardware: {} ({}) | Qwen3-0.6B Installed: {}\n\n",
+         Hardware: {} ({}) | Qwen SLM Active: {}\n\
+         ASR Set:  [{}]\n\
+         SLM Set:  [{}]\n\n",
         report.wav_path,
         report.audio_duration_ms,
         report.conditioned_rms_dbfs,
@@ -1229,20 +2355,24 @@ pub fn format_ab_wav_table(report: &AbWavReport) -> String {
         report.context_profile,
         report.hardware_tier,
         report.compute_backend,
-        if report.qwen_model_installed { "yes" } else { "no" }
+        if report.qwen_model_installed { "yes" } else { "no" },
+        asr_list,
+        slm_list
     ));
 
     out.push_str(&format!(
-        "{:<26} | {:<14} | {:<22} | {:>8} | {:>9} | {:>8}\n",
-        "ASR Model", "Qwen Mode", "Polish Tier", "ASR (ms)", "Polish", "Total"
+        "{:<24} | {:<14} | {:<18} | {:<22} | {:>8} | {:>9} | {:>8}\n",
+        "ASR Model", "Qwen Mode", "Qwen SLM", "Polish Tier", "ASR (ms)", "Polish", "Total"
     ));
-    out.push_str(&"-".repeat(102));
+    out.push_str(&"-".repeat(122));
     out.push('\n');
 
     for entry in &report.entries {
         let asr_short = match entry.asr_model {
             AsrModelSelection::NcnnSenseVoiceInt8 => "SenseVoiceSmall-INT8",
             AsrModelSelection::NcnnZipformerBilingual => "StreamingZipformer-Bi",
+            AsrModelSelection::NcnnQwen3Asr0_6bInt8 => "Qwen3-ASR-0.6B-INT8",
+            AsrModelSelection::NcnnQwen3Asr1_7bInt8 => "Qwen3-ASR-1.7B-INT8",
             other => other.as_slug(),
         };
         let qwen_short = match entry.qwen_mode {
@@ -1251,15 +2381,29 @@ pub fn format_ab_wav_table(report: &AbWavReport) -> String {
             QwenPolishMode::Auto => "Qwen Auto",
             QwenPolishMode::BypassRaw => "Bypass Raw",
         };
+        let backend_short = match entry.qwen_backend {
+            QwenBackendSelection::NcnnQwenInt8 => "Qwen3-0.6B-INT8",
+            QwenBackendSelection::NcnnQwen35_2bInt8 => "Qwen3.5-2B-INT8",
+            QwenBackendSelection::NcnnQwen35_4bInt8 => "Qwen3.5-4B-INT8",
+            QwenBackendSelection::Auto => {
+                if entry.qwen_mode == QwenPolishMode::OffDeterministicOnly {
+                    "-"
+                } else {
+                    "Auto"
+                }
+            }
+            other => other.as_slug(),
+        };
         let polish_col = if entry.polish_ms == 0 {
             format!("{} us", entry.polish_us)
         } else {
             format!("{} ms", entry.polish_ms)
         };
         out.push_str(&format!(
-            "{:<26} | {:<14} | {:<22} | {:>5} ms | {:>9} | {:>5} ms\n",
+            "{:<24} | {:<14} | {:<18} | {:<22} | {:>5} ms | {:>9} | {:>5} ms\n",
             asr_short,
             qwen_short,
+            backend_short,
             format!("{:?}", entry.polish_tier),
             entry.asr_total_ms,
             polish_col,

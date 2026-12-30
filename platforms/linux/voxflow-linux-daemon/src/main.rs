@@ -3,15 +3,17 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use voxflow_linux_daemon::debug_inspector::{
-    evaluate_ab_wav, format_ab_wav_table, validate_linux_asr_model, DebugStatusSummary,
+    download_optional_model_bundle, format_ab_wav_table, run_wav_ab_matrix,
+    validate_linux_asr_model, validate_linux_qwen_backend, DebugStatusSummary,
+    DownloadableModelBundle,
 };
 use voxflow_linux_daemon::platform_bridge::run_hud_self_test;
 use voxflow_linux_daemon::runtime::{
     query_debug_status, query_local_status, run_daemon, send_cli_bean_action,
-    send_cli_session_action, send_cli_set_asr_model, send_cli_set_qwen_mode, transcribe_wav_file,
-    CliBeanAction, CliSessionAction,
+    send_cli_session_action, send_cli_set_asr_model, send_cli_set_qwen_backend,
+    send_cli_set_qwen_mode, transcribe_wav_file, CliBeanAction, CliSessionAction,
 };
-use voxflow_types::{AsrModelSelection, QwenPolishMode};
+use voxflow_types::{AsrModelSelection, QwenBackendSelection, QwenPolishMode};
 
 #[derive(Debug, PartialEq, Eq)]
 enum CliCommand {
@@ -45,6 +47,16 @@ enum CliCommand {
     SetQwenMode {
         qwen_mode: QwenPolishMode,
         socket: Option<PathBuf>,
+        json: bool,
+    },
+    SetQwenBackend {
+        qwen_backend: QwenBackendSelection,
+        socket: Option<PathBuf>,
+        json: bool,
+    },
+    DownloadModel {
+        bundle: DownloadableModelBundle,
+        models_dir: Option<PathBuf>,
         json: bool,
     },
     AbWav {
@@ -83,6 +95,20 @@ fn parse_qwen_slug(raw: &str) -> Result<QwenPolishMode, String> {
     QwenPolishMode::from_slug(raw).map_err(|e| e.to_string())
 }
 
+fn parse_linux_qwen_backend_slug(raw: &str) -> Result<QwenBackendSelection, String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let parsed = if trimmed == "qwen3-0.6b-int8" {
+        QwenBackendSelection::NcnnQwenInt8
+    } else {
+        QwenBackendSelection::from_slug(&trimmed).map_err(|e| e.to_string())?
+    };
+    validate_linux_qwen_backend(parsed).map_err(|e| e.to_string())
+}
+
+fn parse_download_model_slug(raw: &str) -> Result<DownloadableModelBundle, String> {
+    DownloadableModelBundle::from_slug(raw).map_err(|e| e.to_string())
+}
+
 fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
     if args.is_empty() {
         return Ok(CliCommand::Daemon {
@@ -96,6 +122,9 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
     let mut bean_action: Option<CliBeanAction> = None;
     let mut asr_model: Option<AsrModelSelection> = None;
     let mut qwen_mode: Option<QwenPolishMode> = None;
+    let mut qwen_backend: Option<QwenBackendSelection> = None;
+    let mut download_bundle: Option<DownloadableModelBundle> = None;
+    let mut models_dir: Option<PathBuf> = None;
     let mut socket: Option<PathBuf> = None;
     let mut wav_path: Option<PathBuf> = None;
     let mut app_id: Option<String> = None;
@@ -124,6 +153,26 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
             idx += 1;
             continue;
         }
+        if let Some(inline_val) = arg.strip_prefix("--set-qwen-backend=") {
+            qwen_backend = Some(parse_linux_qwen_backend_slug(inline_val)?);
+            mode = Some("set-qwen-backend");
+            idx += 1;
+            continue;
+        }
+        if let Some(inline_val) = arg.strip_prefix("--download-model=") {
+            download_bundle = Some(parse_download_model_slug(inline_val)?);
+            mode = Some("download-model");
+            idx += 1;
+            continue;
+        }
+        if let Some(inline_val) = arg.strip_prefix("--models-dir=") {
+            if inline_val.trim().is_empty() {
+                return Err("--models-dir requires a <dir> argument".to_owned());
+            }
+            models_dir = Some(PathBuf::from(inline_val));
+            idx += 1;
+            continue;
+        }
         if let Some(inline_val) = arg.strip_prefix("--ab-wav=") {
             if inline_val.trim().is_empty() {
                 return Err("--ab-wav requires a <wav_path> argument".to_owned());
@@ -144,7 +193,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 idx += 1;
                 let Some(val) = args.get(idx) else {
                     return Err(
-                        "--set-asr-model requires <auto|ncnn-sense-voice-int8|ncnn-zipformer-bilingual>"
+                        "--set-asr-model requires <auto|ncnn-sense-voice-int8|ncnn-zipformer-bilingual|ncnn-qwen3-asr-0.6b-int8|ncnn-qwen3-asr-1.7b-int8>"
                             .to_owned(),
                     );
                 };
@@ -158,6 +207,35 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 };
                 qwen_mode = Some(parse_qwen_slug(val)?);
                 mode = Some("set-qwen");
+            }
+            "--set-qwen-backend" | "set-qwen-backend" => {
+                idx += 1;
+                let Some(val) = args.get(idx) else {
+                    return Err(
+                        "--set-qwen-backend requires <auto|ncnn-qwen3-0.6b-int8|ncnn-qwen3.5-2b-int8|ncnn-qwen3.5-4b-int8>"
+                            .to_owned(),
+                    );
+                };
+                qwen_backend = Some(parse_linux_qwen_backend_slug(val)?);
+                mode = Some("set-qwen-backend");
+            }
+            "--download-model" | "download-model" => {
+                idx += 1;
+                let Some(val) = args.get(idx) else {
+                    return Err(
+                        "--download-model requires <qwen3-asr-0.6b-int8|qwen3-asr-1.7b-int8|qwen3.5-2b-int8|qwen3.5-4b-int8>"
+                            .to_owned(),
+                    );
+                };
+                download_bundle = Some(parse_download_model_slug(val)?);
+                mode = Some("download-model");
+            }
+            "--models-dir" => {
+                idx += 1;
+                let Some(val) = args.get(idx) else {
+                    return Err("--models-dir requires a <dir> argument".to_owned());
+                };
+                models_dir = Some(PathBuf::from(val));
             }
             "--ab-wav" | "ab-wav" => {
                 idx += 1;
@@ -260,6 +338,21 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
             socket,
             json,
         }),
+        "set-qwen-backend" => Ok(CliCommand::SetQwenBackend {
+            qwen_backend: qwen_backend.unwrap_or(QwenBackendSelection::Auto),
+            socket,
+            json,
+        }),
+        "download-model" => {
+            let Some(bundle) = download_bundle else {
+                return Err("missing bundle id for --download-model".to_owned());
+            };
+            Ok(CliCommand::DownloadModel {
+                bundle,
+                models_dir,
+                json,
+            })
+        }
         "ab-wav" => {
             let Some(path) = wav_path else {
                 return Err("missing <wav_path> for --ab-wav".to_owned());
@@ -302,10 +395,14 @@ fn print_usage() {
          \x20 bean-status | --bean-status           Print Anker Soundcore Work pairing and battery status\n\
          \x20 status | --status                     Print HardwareCapabilities, RuntimeProfile, and Bean status\n\
          \x20 debug-status | --debug-status         Print live overrides, Bean status, and recent WAV captures\n\
-         \x20 --set-asr-model <auto|ncnn-sense-voice-int8|ncnn-zipformer-bilingual>\n\
+         \x20 --set-asr-model <auto|ncnn-sense-voice-int8|ncnn-zipformer-bilingual|ncnn-qwen3-asr-0.6b-int8|ncnn-qwen3-asr-1.7b-int8>\n\
          \x20                                       Live-switch Linux ASR recognizer and persist override\n\
-         \x20 --set-qwen <auto|on|off|bypass>       Live-switch Qwen3-0.6B polish policy and persist override\n\
-         \x20 --ab-wav <path.wav> [--app-id ID]     Compare SenseVoice vs Zipformer x Qwen Off vs Force On\n\
+         \x20 --set-qwen <auto|on|off|bypass>       Live-switch Qwen SLM polish policy and persist override\n\
+         \x20 --set-qwen-backend <auto|ncnn-qwen3-0.6b-int8|ncnn-qwen3.5-2b-int8|ncnn-qwen3.5-4b-int8>\n\
+         \x20                                       Live-switch ncnn Qwen SLM backend (Auto prefers 4B > 2B > 0.6B)\n\
+         \x20 --download-model <qwen3-asr-0.6b-int8|qwen3-asr-1.7b-int8|qwen3.5-2b-int8|qwen3.5-4b-int8>\n\
+         \x20                                       Atomically download and verify optional quantized ncnn bundle\n\
+         \x20 --ab-wav <path.wav> [--app-id ID]     Compare installed ASR models x Qwen Off & installed Qwen SLMs\n\
          \x20 --transcribe-wav <path> [--app-id ID] Run full DSP + ncnn VAD/ASR + FastPolish pipeline on WAV\n\
          \x20 --self-test-hud                       Verify GTK/X11 non-activating capsule HUD & Mutter guard\n\
          \x20 --help                                Show usage\n\
@@ -348,6 +445,19 @@ fn print_debug_status_human(status: &DebugStatusSummary) {
         status.overrides.qwen_mode.as_slug(),
         status.overrides.qwen_mode.display_label(),
         status.qwen_model_installed
+    );
+    println!(
+        "Qwen Backend:    {} ({})",
+        status.overrides.qwen_backend.as_slug(),
+        status.overrides.qwen_backend.display_label()
+    );
+    println!(
+        "Installed ASR:   [{}]",
+        status.installed_asr_models.join(", ")
+    );
+    println!(
+        "Installed Qwen:  [{}]",
+        status.installed_qwen_backends.join(", ")
     );
     println!("Overrides File:  {}", status.overrides_path);
     println!(
@@ -680,7 +790,7 @@ fn main() -> ExitCode {
                     );
                 } else {
                     println!(
-                        "Active Qwen3-0.6B Mode: {} ({})",
+                        "Active Qwen Polish Mode: {} ({})",
                         status.overrides.qwen_mode.as_slug(),
                         status.overrides.qwen_mode.display_label()
                     );
@@ -697,11 +807,76 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        CliCommand::SetQwenBackend {
+            qwen_backend,
+            socket,
+            json,
+        } => match send_cli_set_qwen_backend(qwen_backend, socket.as_deref()) {
+            Ok(status) => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&status)
+                            .expect("serialize debug status JSON")
+                    );
+                } else {
+                    println!(
+                        "Active Qwen SLM Backend: {} ({})",
+                        status.overrides.qwen_backend.as_slug(),
+                        status.overrides.qwen_backend.display_label()
+                    );
+                    println!(
+                        "JSON:\n{}",
+                        serde_json::to_string_pretty(&status)
+                            .expect("serialize debug status JSON")
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("voxflow-linux-daemon set-qwen-backend error: {err}");
+                ExitCode::from(1)
+            }
+        },
+        CliCommand::DownloadModel {
+            bundle,
+            models_dir,
+            json,
+        } => match download_optional_model_bundle(bundle, models_dir.as_deref(), json) {
+            Ok(report) => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report)
+                            .expect("serialize download-model JSON")
+                    );
+                } else {
+                    println!(
+                        "Model Bundle Ready: {} -> {} (files={}, bytes={}, cached={})",
+                        report.bundle,
+                        report.target_dir,
+                        report.files_verified,
+                        report.total_bytes,
+                        report.already_installed
+                    );
+                    println!(
+                        "JSON:\n{}",
+                        serde_json::to_string_pretty(&report)
+                            .expect("serialize download-model JSON")
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("voxflow-linux-daemon download-model error: {err}");
+                ExitCode::from(1)
+            }
+        },
         CliCommand::AbWav {
             wav_path,
             app_id,
             json,
-        } => match evaluate_ab_wav(Path::new(&wav_path), app_id.as_deref()) {
+        } => match run_wav_ab_matrix(Path::new(&wav_path), app_id.as_deref()) {
             Ok(report) => {
                 if json {
                     println!(
@@ -865,8 +1040,75 @@ mod tests {
                 json: false,
             }
         );
+        assert_eq!(
+            parse_cli_args(&to_args(&["--set-asr-model", "ncnn-qwen3-asr-0.6b-int8"])).unwrap(),
+            CliCommand::SetAsrModel {
+                asr_model: AsrModelSelection::NcnnQwen3Asr0_6bInt8,
+                socket: None,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&to_args(&["--set-asr-model=ncnn-qwen3-asr-1.7b-int8", "--json"])).unwrap(),
+            CliCommand::SetAsrModel {
+                asr_model: AsrModelSelection::NcnnQwen3Asr1_7bInt8,
+                socket: None,
+                json: true,
+            }
+        );
         assert!(parse_cli_args(&to_args(&["--set-asr-model", "coreml-sense-voice-ane"])).is_err());
         assert!(parse_cli_args(&to_args(&["--set-asr-model", "apple-on-device-speech"])).is_err());
+
+        assert_eq!(
+            parse_cli_args(&to_args(&["--set-qwen-backend", "ncnn-qwen3.5-2b-int8", "--json"]))
+                .unwrap(),
+            CliCommand::SetQwenBackend {
+                qwen_backend: QwenBackendSelection::NcnnQwen35_2bInt8,
+                socket: None,
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&to_args(&["--set-qwen-backend=ncnn-qwen3.5-4b-int8"])).unwrap(),
+            CliCommand::SetQwenBackend {
+                qwen_backend: QwenBackendSelection::NcnnQwen35_4bInt8,
+                socket: None,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&to_args(&["set-qwen-backend", "ncnn-qwen3-0.6b-int8"])).unwrap(),
+            CliCommand::SetQwenBackend {
+                qwen_backend: QwenBackendSelection::NcnnQwenInt8,
+                socket: None,
+                json: false,
+            }
+        );
+        assert!(parse_cli_args(&to_args(&["--set-qwen-backend", "coreml-qwen3-4b-ane"])).is_err());
+
+        assert_eq!(
+            parse_cli_args(&to_args(&["--download-model", "qwen3-asr-0.6b-int8", "--json"]))
+                .unwrap(),
+            CliCommand::DownloadModel {
+                bundle: DownloadableModelBundle::Qwen3Asr0_6bInt8,
+                models_dir: None,
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&to_args(&[
+                "--download-model=qwen3.5-4b-int8",
+                "--models-dir",
+                "/tmp/vf-models"
+            ]))
+            .unwrap(),
+            CliCommand::DownloadModel {
+                bundle: DownloadableModelBundle::Qwen35_4bInt8,
+                models_dir: Some(PathBuf::from("/tmp/vf-models")),
+                json: false,
+            }
+        );
+        assert!(parse_cli_args(&to_args(&["--download-model", "unknown-bundle"])).is_err());
 
         assert_eq!(
             parse_cli_args(&to_args(&["--set-qwen", "on", "--json"])).unwrap(),

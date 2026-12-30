@@ -7,7 +7,7 @@ use voxflow_core::{
 };
 use voxflow_types::{
     AsrModelSelection, AudioCaptureSourceKind, BeanPhaseTag, PipelineOverrideConfig,
-    QwenPolishMode,
+    QwenBackendSelection, QwenPolishMode,
 };
 use voxflow_ffi::{
     VfHudSnapshot, VF_BEAN_FIRMWARE_UTF8_CAP, VF_BEAN_MAC_UTF8_CAP, VF_BEAN_STATUS_UTF8_CAP,
@@ -43,6 +43,12 @@ pub const VF_LINUX_TRAY_ACTION_SET_QWEN_FORCE_ON: u32 = 11;
 pub const VF_LINUX_TRAY_ACTION_SET_QWEN_OFF: u32 = 12;
 pub const VF_LINUX_TRAY_ACTION_SET_QWEN_BYPASS: u32 = 13;
 pub const VF_LINUX_TRAY_ACTION_CLEAR_DEBUG_HISTORY: u32 = 14;
+pub const VF_LINUX_TRAY_ACTION_SET_ASR_QWEN3_0_6B: u32 = 15;
+pub const VF_LINUX_TRAY_ACTION_SET_ASR_QWEN3_1_7B: u32 = 16;
+pub const VF_LINUX_TRAY_ACTION_SET_QWEN_BACKEND_AUTO: u32 = 17;
+pub const VF_LINUX_TRAY_ACTION_SET_QWEN_BACKEND_0_6B: u32 = 18;
+pub const VF_LINUX_TRAY_ACTION_SET_QWEN_BACKEND_2B: u32 = 19;
+pub const VF_LINUX_TRAY_ACTION_SET_QWEN_BACKEND_4B: u32 = 20;
 
 pub const VF_LINUX_DEBUG_VERSION_CAP: usize = 32;
 pub const VF_LINUX_DEBUG_HARDWARE_CAP: usize = 160;
@@ -65,6 +71,7 @@ pub enum LinuxTrayAction {
     CycleQwenMode,
     SetAsrModel(AsrModelSelection),
     SetQwenMode(QwenPolishMode),
+    SetQwenBackend(QwenBackendSelection),
     ClearDebugHistory,
 }
 
@@ -84,6 +91,12 @@ impl LinuxTrayAction {
             VF_LINUX_TRAY_ACTION_SET_ASR_ZIPFORMER => {
                 Some(Self::SetAsrModel(AsrModelSelection::NcnnZipformerBilingual))
             }
+            VF_LINUX_TRAY_ACTION_SET_ASR_QWEN3_0_6B => {
+                Some(Self::SetAsrModel(AsrModelSelection::NcnnQwen3Asr0_6bInt8))
+            }
+            VF_LINUX_TRAY_ACTION_SET_ASR_QWEN3_1_7B => {
+                Some(Self::SetAsrModel(AsrModelSelection::NcnnQwen3Asr1_7bInt8))
+            }
             VF_LINUX_TRAY_ACTION_SET_QWEN_AUTO => Some(Self::SetQwenMode(QwenPolishMode::Auto)),
             VF_LINUX_TRAY_ACTION_SET_QWEN_FORCE_ON => {
                 Some(Self::SetQwenMode(QwenPolishMode::ForceOn))
@@ -93,6 +106,18 @@ impl LinuxTrayAction {
             }
             VF_LINUX_TRAY_ACTION_SET_QWEN_BYPASS => {
                 Some(Self::SetQwenMode(QwenPolishMode::BypassRaw))
+            }
+            VF_LINUX_TRAY_ACTION_SET_QWEN_BACKEND_AUTO => {
+                Some(Self::SetQwenBackend(QwenBackendSelection::Auto))
+            }
+            VF_LINUX_TRAY_ACTION_SET_QWEN_BACKEND_0_6B => {
+                Some(Self::SetQwenBackend(QwenBackendSelection::NcnnQwenInt8))
+            }
+            VF_LINUX_TRAY_ACTION_SET_QWEN_BACKEND_2B => {
+                Some(Self::SetQwenBackend(QwenBackendSelection::NcnnQwen35_2bInt8))
+            }
+            VF_LINUX_TRAY_ACTION_SET_QWEN_BACKEND_4B => {
+                Some(Self::SetQwenBackend(QwenBackendSelection::NcnnQwen35_4bInt8))
             }
             VF_LINUX_TRAY_ACTION_CLEAR_DEBUG_HISTORY => Some(Self::ClearDebugHistory),
             _ => None,
@@ -106,6 +131,9 @@ impl LinuxTrayAction {
 pub struct VfLinuxDebugInspectorState {
     pub asr_model_tag: u32,
     pub qwen_mode_tag: u32,
+    pub qwen_backend_tag: u32,
+    pub installed_asr_mask: u32,
+    pub installed_qwen_mask: u32,
     pub bean_phase_tag: u32,
     pub bean_battery_pct: i32,
     pub case_battery_pct: i32,
@@ -127,6 +155,9 @@ impl Default for VfLinuxDebugInspectorState {
         Self {
             asr_model_tag: 0,
             qwen_mode_tag: 0,
+            qwen_backend_tag: 0,
+            installed_asr_mask: 0,
+            installed_qwen_mask: 0,
             bean_phase_tag: 0,
             bean_battery_pct: -1,
             case_battery_pct: -1,
@@ -155,6 +186,7 @@ pub struct VfLinuxDebugUtteranceRow {
     pub source_tag: u32,
     pub asr_model_tag: u32,
     pub qwen_mode_tag: u32,
+    pub qwen_backend_tag: u32,
     pub polish_tier_tag: u32,
     pub rms_dbfs: f32,
     pub app_profile_utf8: [c_char; VF_LINUX_DEBUG_APP_CAP],
@@ -172,6 +204,7 @@ impl Default for VfLinuxDebugUtteranceRow {
             source_tag: 0,
             asr_model_tag: 0,
             qwen_mode_tag: 0,
+            qwen_backend_tag: 0,
             polish_tier_tag: 0,
             rms_dbfs: -96.0,
             app_profile_utf8: [0; VF_LINUX_DEBUG_APP_CAP],
@@ -487,6 +520,8 @@ impl DesktopHudHandle {
         secure_field_active: bool,
         overrides: &PipelineOverrideConfig,
         qwen_available: bool,
+        installed_asr_mask: u32,
+        installed_qwen_mask: u32,
         bean: &BeanStatusSummary,
         captures: &[DebugCaptureRecord],
         rows_changed: bool,
@@ -494,6 +529,9 @@ impl DesktopHudHandle {
         let mut ffi_state = VfLinuxDebugInspectorState {
             asr_model_tag: overrides.asr_model.discriminant_u32(),
             qwen_mode_tag: overrides.qwen_mode.discriminant_u32(),
+            qwen_backend_tag: overrides.qwen_backend.discriminant_u32(),
+            installed_asr_mask,
+            installed_qwen_mask,
             bean_phase_tag: bean_phase_to_ffi_tag(bean.phase),
             bean_battery_pct: bean.bean_battery_pct.map_or(-1_i32, i32::from),
             case_battery_pct: bean.case_battery_pct.map_or(-1_i32, i32::from),
@@ -531,6 +569,7 @@ impl DesktopHudHandle {
             };
             row.asr_model_tag = rec.asr_model.discriminant_u32();
             row.qwen_mode_tag = rec.qwen_mode.discriminant_u32();
+            row.qwen_backend_tag = rec.qwen_backend.discriminant_u32();
             row.polish_tier_tag = match rec.polish_tier {
                 PolishTierUsed::BypassPassthrough => 0,
                 PolishTierUsed::Tier1DeterministicAst => 1,

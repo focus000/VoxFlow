@@ -139,7 +139,10 @@ typedef struct VfDesktopState {
     GtkWidget *debug_rms_label;
     GtkWidget *debug_bean_label;
     GtkWidget *debug_asr_combo;
+    GtkWidget *debug_asr_badge_label;
+    GtkWidget *debug_qwen_switch;
     GtkWidget *debug_qwen_combo;
+    GtkWidget *debug_qwen_backend_combo;
     GtkWidget *debug_qwen_badge_label;
     GtkListStore *debug_list_store;
     GtkWidget *debug_tree_view;
@@ -658,6 +661,23 @@ static const char *asr_model_short_label(uint32_t tag) {
             return "SenseVoice-INT8";
         case VF_ASR_MODEL_NCNN_ZIPFORMER_BILINGUAL:
             return "Zipformer-Bi";
+        case VF_ASR_MODEL_NCNN_QWEN3_ASR_0_6B_INT8:
+            return "Qwen3-ASR-0.6B";
+        case VF_ASR_MODEL_NCNN_QWEN3_ASR_1_7B_INT8:
+            return "Qwen3-ASR-1.7B";
+        default:
+            return "Auto";
+    }
+}
+
+static const char *qwen_backend_short_label(uint32_t tag) {
+    switch (tag) {
+        case VF_QWEN_BACKEND_NCNN_INT8:
+            return "0.6B";
+        case VF_QWEN_BACKEND_NCNN_QWEN35_2B_INT8:
+            return "3.5-2B";
+        case VF_QWEN_BACKEND_NCNN_QWEN35_4B_INT8:
+            return "3.5-4B";
         default:
             return "Auto";
     }
@@ -777,6 +797,10 @@ static int asr_tag_to_combo_idx(uint32_t tag) {
             return 1;
         case VF_ASR_MODEL_NCNN_ZIPFORMER_BILINGUAL:
             return 2;
+        case VF_ASR_MODEL_NCNN_QWEN3_ASR_0_6B_INT8:
+            return 3;
+        case VF_ASR_MODEL_NCNN_QWEN3_ASR_1_7B_INT8:
+            return 4;
         default:
             return 0;
     }
@@ -795,6 +819,23 @@ static int qwen_tag_to_combo_idx(uint32_t tag) {
     }
 }
 
+static int qwen_backend_tag_to_combo_idx(uint32_t tag) {
+    switch (tag) {
+        case VF_QWEN_BACKEND_NCNN_INT8:
+            return 1;
+        case VF_QWEN_BACKEND_NCNN_QWEN35_2B_INT8:
+            return 2;
+        case VF_QWEN_BACKEND_NCNN_QWEN35_4B_INT8:
+            return 3;
+        default:
+            return 0;
+    }
+}
+
+static bool qwen_mode_is_enabled_toggle(uint32_t tag) {
+    return tag == VF_QWEN_MODE_AUTO || tag == VF_QWEN_MODE_FORCE_ON;
+}
+
 static void on_debug_asr_combo_changed(GtkComboBox *combo, gpointer user_data) {
     (void)user_data;
     if (g_desktop.debug_suppress_cb) {
@@ -805,9 +846,25 @@ static void on_debug_asr_combo_changed(GtkComboBox *combo, gpointer user_data) {
         push_tray_action(VF_LINUX_TRAY_ACTION_SET_ASR_SENSE_VOICE);
     } else if (idx == 2) {
         push_tray_action(VF_LINUX_TRAY_ACTION_SET_ASR_ZIPFORMER);
+    } else if (idx == 3) {
+        push_tray_action(VF_LINUX_TRAY_ACTION_SET_ASR_QWEN3_0_6B);
+    } else if (idx == 4) {
+        push_tray_action(VF_LINUX_TRAY_ACTION_SET_ASR_QWEN3_1_7B);
     } else if (idx == 0) {
         push_tray_action(VF_LINUX_TRAY_ACTION_SET_ASR_AUTO);
     }
+}
+
+static void on_debug_qwen_switch_active_notify(GObject *obj, GParamSpec *pspec, gpointer user_data) {
+    (void)pspec;
+    (void)user_data;
+    if (g_desktop.debug_suppress_cb) {
+        return;
+    }
+    gboolean enabled = gtk_switch_get_active(GTK_SWITCH(obj));
+    push_tray_action(
+        enabled ? VF_LINUX_TRAY_ACTION_SET_QWEN_FORCE_ON : VF_LINUX_TRAY_ACTION_SET_QWEN_OFF
+    );
 }
 
 static void on_debug_qwen_combo_changed(GtkComboBox *combo, gpointer user_data) {
@@ -824,6 +881,23 @@ static void on_debug_qwen_combo_changed(GtkComboBox *combo, gpointer user_data) 
         push_tray_action(VF_LINUX_TRAY_ACTION_SET_QWEN_BYPASS);
     } else if (idx == 0) {
         push_tray_action(VF_LINUX_TRAY_ACTION_SET_QWEN_AUTO);
+    }
+}
+
+static void on_debug_qwen_backend_combo_changed(GtkComboBox *combo, gpointer user_data) {
+    (void)user_data;
+    if (g_desktop.debug_suppress_cb) {
+        return;
+    }
+    gint idx = gtk_combo_box_get_active(combo);
+    if (idx == 1) {
+        push_tray_action(VF_LINUX_TRAY_ACTION_SET_QWEN_BACKEND_0_6B);
+    } else if (idx == 2) {
+        push_tray_action(VF_LINUX_TRAY_ACTION_SET_QWEN_BACKEND_2B);
+    } else if (idx == 3) {
+        push_tray_action(VF_LINUX_TRAY_ACTION_SET_QWEN_BACKEND_4B);
+    } else if (idx == 0) {
+        push_tray_action(VF_LINUX_TRAY_ACTION_SET_QWEN_BACKEND_AUTO);
     }
 }
 
@@ -1057,19 +1131,62 @@ static void refresh_debug_inspector_widgets(bool repopulate_rows) {
     );
     gtk_label_set_text(GTK_LABEL(g_desktop.debug_bean_label), bean_buf);
 
-    gtk_label_set_text(
-        GTK_LABEL(g_desktop.debug_qwen_badge_label),
-        st->qwen_available ? "Qwen3-0.6B-INT8 Ready" : "Qwen3-0.6B-INT8 Absent (Fallback Rule-Only)"
-    );
+    if (g_desktop.debug_asr_badge_label) {
+        const char *asr_badge_text = "Built-in ncnn ASR Ready";
+        if (st->asr_model_tag == VF_ASR_MODEL_NCNN_QWEN3_ASR_0_6B_INT8) {
+            asr_badge_text = (st->installed_asr_mask & (1u << VF_ASR_MODEL_NCNN_QWEN3_ASR_0_6B_INT8)) != 0u
+                ? "Qwen3-ASR-0.6B-INT8 Ready"
+                : "Absent (--download-model qwen3-asr-0.6b-int8)";
+        } else if (st->asr_model_tag == VF_ASR_MODEL_NCNN_QWEN3_ASR_1_7B_INT8) {
+            asr_badge_text = (st->installed_asr_mask & (1u << VF_ASR_MODEL_NCNN_QWEN3_ASR_1_7B_INT8)) != 0u
+                ? "Qwen3-ASR-1.7B-INT8 Ready"
+                : "Absent (--download-model qwen3-asr-1.7b-int8)";
+        }
+        gtk_label_set_text(GTK_LABEL(g_desktop.debug_asr_badge_label), asr_badge_text);
+    }
+
+    const char *qwen_badge_text = "Qwen SLM Absent (Fallback Rule-Only)";
+    if (st->qwen_backend_tag == VF_QWEN_BACKEND_NCNN_QWEN35_4B_INT8) {
+        qwen_badge_text = (st->installed_qwen_mask & (1u << VF_QWEN_BACKEND_NCNN_QWEN35_4B_INT8)) != 0u
+            ? "Qwen3.5-4B-INT8 Ready"
+            : "Absent (--download-model qwen3.5-4b-int8)";
+    } else if (st->qwen_backend_tag == VF_QWEN_BACKEND_NCNN_QWEN35_2B_INT8) {
+        qwen_badge_text = (st->installed_qwen_mask & (1u << VF_QWEN_BACKEND_NCNN_QWEN35_2B_INT8)) != 0u
+            ? "Qwen3.5-2B-INT8 Ready"
+            : "Absent (--download-model qwen3.5-2b-int8)";
+    } else if (st->qwen_backend_tag == VF_QWEN_BACKEND_NCNN_INT8) {
+        qwen_badge_text = ((st->installed_qwen_mask & (1u << VF_QWEN_BACKEND_NCNN_INT8)) != 0u || st->qwen_available)
+            ? "Qwen3-0.6B-INT8 Ready"
+            : "Qwen3-0.6B-INT8 Absent";
+    } else {
+        if ((st->installed_qwen_mask & (1u << VF_QWEN_BACKEND_NCNN_QWEN35_4B_INT8)) != 0u) {
+            qwen_badge_text = "Auto · Qwen3.5-4B-INT8 Ready";
+        } else if ((st->installed_qwen_mask & (1u << VF_QWEN_BACKEND_NCNN_QWEN35_2B_INT8)) != 0u) {
+            qwen_badge_text = "Auto · Qwen3.5-2B-INT8 Ready";
+        } else if ((st->installed_qwen_mask & (1u << VF_QWEN_BACKEND_NCNN_INT8)) != 0u || st->qwen_available) {
+            qwen_badge_text = "Auto · Qwen3-0.6B-INT8 Ready";
+        }
+    }
+    gtk_label_set_text(GTK_LABEL(g_desktop.debug_qwen_badge_label), qwen_badge_text);
 
     int want_asr = asr_tag_to_combo_idx(st->asr_model_tag);
     int want_qwen = qwen_tag_to_combo_idx(st->qwen_mode_tag);
+    int want_qwen_backend = qwen_backend_tag_to_combo_idx(st->qwen_backend_tag);
+    gboolean want_qwen_switch = qwen_mode_is_enabled_toggle(st->qwen_mode_tag) ? TRUE : FALSE;
     g_desktop.debug_suppress_cb = true;
     if (gtk_combo_box_get_active(GTK_COMBO_BOX(g_desktop.debug_asr_combo)) != want_asr) {
         gtk_combo_box_set_active(GTK_COMBO_BOX(g_desktop.debug_asr_combo), want_asr);
     }
+    if (g_desktop.debug_qwen_switch &&
+        gtk_switch_get_active(GTK_SWITCH(g_desktop.debug_qwen_switch)) != want_qwen_switch) {
+        gtk_switch_set_active(GTK_SWITCH(g_desktop.debug_qwen_switch), want_qwen_switch);
+    }
     if (gtk_combo_box_get_active(GTK_COMBO_BOX(g_desktop.debug_qwen_combo)) != want_qwen) {
         gtk_combo_box_set_active(GTK_COMBO_BOX(g_desktop.debug_qwen_combo), want_qwen);
+    }
+    if (g_desktop.debug_qwen_backend_combo &&
+        gtk_combo_box_get_active(GTK_COMBO_BOX(g_desktop.debug_qwen_backend_combo)) != want_qwen_backend) {
+        gtk_combo_box_set_active(GTK_COMBO_BOX(g_desktop.debug_qwen_backend_combo), want_qwen_backend);
     }
     g_desktop.debug_suppress_cb = false;
 
@@ -1088,7 +1205,7 @@ static void refresh_debug_inspector_widgets(bool repopulate_rows) {
     for (size_t i = 0; i < g_desktop.debug_row_count; ++i) {
         const VfLinuxDebugUtteranceRow *row = &g_desktop.debug_rows[i];
         char id_str[32];
-        char pipe_str[96];
+        char pipe_str[128];
         char dur_str[32];
         char rms_str[32];
         char lat_str[32];
@@ -1099,9 +1216,10 @@ static void refresh_debug_inspector_widgets(bool repopulate_rows) {
         snprintf(
             pipe_str,
             sizeof(pipe_str),
-            "%s · %s (%s)",
+            "%s · %s/%s (%s)",
             asr_model_short_label(row->asr_model_tag),
             qwen_mode_short_label(row->qwen_mode_tag),
+            qwen_backend_short_label(row->qwen_backend_tag),
             polish_tier_short_label(row->polish_tier_tag)
         );
         snprintf(dur_str, sizeof(dur_str), "%llu ms", (unsigned long long)row->duration_ms);
@@ -1224,21 +1342,51 @@ static void ensure_debug_inspector_window_created(void) {
     apply_label_bold(asr_key);
     GtkWidget *asr_combo = gtk_combo_box_text_new();
     gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(asr_combo), "auto", "Auto (Dual Zipformer + SenseVoiceSmall-INT8)");
-    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(asr_combo), "ncnn-sense-voice-int8", "ncnn SenseVoiceSmall-INT8");
-    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(asr_combo), "ncnn-zipformer-bilingual", "ncnn Streaming Zipformer Bilingual");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(asr_combo), "ncnn-sense-voice-int8", "ncnn · SenseVoiceSmall-INT8");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(asr_combo), "ncnn-zipformer-bilingual", "ncnn · Streaming Zipformer Bilingual");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(asr_combo), "ncnn-qwen3-asr-0.6b-int8", "ncnn · Qwen3-ASR-0.6B-INT8 (Audio-LLM)");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(asr_combo), "ncnn-qwen3-asr-1.7b-int8", "ncnn · Qwen3-ASR-1.7B-INT8 (Audio-LLM)");
     gtk_combo_box_set_active(GTK_COMBO_BOX(asr_combo), 0);
     g_signal_connect(asr_combo, "changed", G_CALLBACK(on_debug_asr_combo_changed), NULL);
 
-    GtkWidget *qwen_key = gtk_label_new("Qwen3-0.6B Polish");
+    GtkWidget *asr_badge = gtk_label_new("");
+    gtk_widget_set_halign(asr_badge, GTK_ALIGN_START);
+    apply_label_tabular_monospace(asr_badge);
+
+    GtkWidget *qwen_key = gtk_label_new("Qwen Polish");
     gtk_widget_set_halign(qwen_key, GTK_ALIGN_START);
     apply_label_bold(qwen_key);
+
+    GtkWidget *qwen_row_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    GtkWidget *qwen_switch = gtk_switch_new();
+    gtk_widget_set_valign(qwen_switch, GTK_ALIGN_CENTER);
+    gtk_switch_set_active(GTK_SWITCH(qwen_switch), TRUE);
+    g_signal_connect(qwen_switch, "notify::active", G_CALLBACK(on_debug_qwen_switch_active_notify), NULL);
+
     GtkWidget *qwen_combo = gtk_combo_box_text_new();
-    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(qwen_combo), "auto", "Auto (Smart Router + Qwen3-0.6B)");
-    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(qwen_combo), "on", "Force On (Always Run Qwen3-0.6B)");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(qwen_combo), "auto", "Auto (Smart Router + Qwen SLM)");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(qwen_combo), "on", "Force On (Always Run Qwen SLM)");
     gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(qwen_combo), "off", "Off Rule-Only (Deterministic FastPolish)");
     gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(qwen_combo), "bypass", "Bypass Raw (Trimmed ASR Output)");
     gtk_combo_box_set_active(GTK_COMBO_BOX(qwen_combo), 0);
     g_signal_connect(qwen_combo, "changed", G_CALLBACK(on_debug_qwen_combo_changed), NULL);
+
+    GtkWidget *qwen_backend_key = gtk_label_new("Qwen SLM Model");
+    gtk_widget_set_valign(qwen_backend_key, GTK_ALIGN_CENTER);
+    apply_label_bold(qwen_backend_key);
+
+    GtkWidget *qwen_backend_combo = gtk_combo_box_text_new();
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(qwen_backend_combo), "auto", "Auto");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(qwen_backend_combo), "ncnn-qwen3-0.6b-int8", "Qwen3-0.6B-INT8");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(qwen_backend_combo), "ncnn-qwen3.5-2b-int8", "Qwen3.5-2B-INT8 Homophone Fix");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(qwen_backend_combo), "ncnn-qwen3.5-4b-int8", "Qwen3.5-4B-INT8 Homophone Fix");
+    gtk_combo_box_set_active(GTK_COMBO_BOX(qwen_backend_combo), 0);
+    g_signal_connect(qwen_backend_combo, "changed", G_CALLBACK(on_debug_qwen_backend_combo_changed), NULL);
+
+    gtk_box_pack_start(GTK_BOX(qwen_row_box), qwen_switch, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(qwen_row_box), qwen_combo, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(qwen_row_box), qwen_backend_key, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(qwen_row_box), qwen_backend_combo, FALSE, FALSE, 0);
 
     GtkWidget *qwen_badge = gtk_label_new("");
     gtk_widget_set_halign(qwen_badge, GTK_ALIGN_START);
@@ -1246,8 +1394,9 @@ static void ensure_debug_inspector_window_created(void) {
 
     gtk_grid_attach(GTK_GRID(controls_grid), asr_key, 0, 0, 1, 1);
     gtk_grid_attach(GTK_GRID(controls_grid), asr_combo, 1, 0, 1, 1);
+    gtk_grid_attach(GTK_GRID(controls_grid), asr_badge, 2, 0, 1, 1);
     gtk_grid_attach(GTK_GRID(controls_grid), qwen_key, 0, 1, 1, 1);
-    gtk_grid_attach(GTK_GRID(controls_grid), qwen_combo, 1, 1, 1, 1);
+    gtk_grid_attach(GTK_GRID(controls_grid), qwen_row_box, 1, 1, 1, 1);
     gtk_grid_attach(GTK_GRID(controls_grid), qwen_badge, 2, 1, 1, 1);
     gtk_box_pack_start(GTK_BOX(root), controls_grid, FALSE, FALSE, 0);
 
@@ -1354,7 +1503,10 @@ static void ensure_debug_inspector_window_created(void) {
     g_desktop.debug_rms_label = rms_val;
     g_desktop.debug_bean_label = bean_val;
     g_desktop.debug_asr_combo = asr_combo;
+    g_desktop.debug_asr_badge_label = asr_badge;
+    g_desktop.debug_qwen_switch = qwen_switch;
     g_desktop.debug_qwen_combo = qwen_combo;
+    g_desktop.debug_qwen_backend_combo = qwen_backend_combo;
     g_desktop.debug_qwen_badge_label = qwen_badge;
     g_desktop.debug_list_store = store;
     g_desktop.debug_tree_view = tree;
@@ -1414,6 +1566,17 @@ void vf_linux_desktop_sync_debug_inspector(
     }
 
     refresh_debug_inspector_widgets(rows_changed);
+}
+
+static void on_tray_qwen_toggle_activate(GtkCheckMenuItem *item, gpointer user_data) {
+    (void)user_data;
+    if (g_desktop.tray_suppress_cb) {
+        return;
+    }
+    gboolean active = gtk_check_menu_item_get_active(item);
+    push_tray_action(
+        active ? VF_LINUX_TRAY_ACTION_SET_QWEN_FORCE_ON : VF_LINUX_TRAY_ACTION_SET_QWEN_OFF
+    );
 }
 
 static void on_tray_menu_item_activate(GtkMenuItem *item, gpointer user_data) {
@@ -1531,12 +1694,28 @@ static void popup_sni_tray_menu(gint popup_x, gint popup_y) {
 
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
 
-    char qwen_menu_buf[96];
+    g_desktop.tray_suppress_cb = true;
+    GtkWidget *qwen_toggle_item = gtk_check_menu_item_new_with_label("Qwen SLM Polish");
+    gtk_check_menu_item_set_active(
+        GTK_CHECK_MENU_ITEM(qwen_toggle_item),
+        qwen_mode_is_enabled_toggle(g_desktop.debug_state.qwen_mode_tag) ? TRUE : FALSE
+    );
+    g_signal_connect(
+        qwen_toggle_item,
+        "toggled",
+        G_CALLBACK(on_tray_qwen_toggle_activate),
+        NULL
+    );
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), qwen_toggle_item);
+    g_desktop.tray_suppress_cb = false;
+
+    char qwen_menu_buf[112];
     snprintf(
         qwen_menu_buf,
         sizeof(qwen_menu_buf),
-        "Cycle Qwen3-0.6B Polish (%s)",
-        qwen_mode_short_label(g_desktop.debug_state.qwen_mode_tag)
+        "Cycle Qwen Polish (%s · %s)",
+        qwen_mode_short_label(g_desktop.debug_state.qwen_mode_tag),
+        qwen_backend_short_label(g_desktop.debug_state.qwen_backend_tag)
     );
     GtkWidget *qwen_item = gtk_menu_item_new_with_label(qwen_menu_buf);
     g_signal_connect(
@@ -2683,6 +2862,11 @@ int32_t vf_linux_hud_self_test(VfLinuxHudSelfTestReport *out_report) {
     memset(&dbg_st, 0, sizeof(dbg_st));
     dbg_st.asr_model_tag = VF_ASR_MODEL_NCNN_SENSE_VOICE_INT8;
     dbg_st.qwen_mode_tag = VF_QWEN_MODE_FORCE_ON;
+    dbg_st.qwen_backend_tag = VF_QWEN_BACKEND_NCNN_QWEN35_2B_INT8;
+    dbg_st.installed_asr_mask = (1u << VF_ASR_MODEL_NCNN_SENSE_VOICE_INT8) |
+                                (1u << VF_ASR_MODEL_NCNN_ZIPFORMER_BILINGUAL);
+    dbg_st.installed_qwen_mask = (1u << VF_QWEN_BACKEND_NCNN_INT8) |
+                                 (1u << VF_QWEN_BACKEND_NCNN_QWEN35_2B_INT8);
     dbg_st.bean_phase_tag = VF_BEAN_PHASE_READY_IDLE;
     dbg_st.bean_battery_pct = 95;
     dbg_st.case_battery_pct = 80;
@@ -2704,6 +2888,7 @@ int32_t vf_linux_hud_self_test(VfLinuxHudSelfTestReport *out_report) {
     dbg_row.source_tag = 1;
     dbg_row.asr_model_tag = VF_ASR_MODEL_NCNN_SENSE_VOICE_INT8;
     dbg_row.qwen_mode_tag = VF_QWEN_MODE_FORCE_ON;
+    dbg_row.qwen_backend_tag = VF_QWEN_BACKEND_NCNN_QWEN35_2B_INT8;
     dbg_row.polish_tier_tag = VF_POLISH_TIER_3_SLM;
     dbg_row.rms_dbfs = -21.4f;
     snprintf(dbg_row.app_profile_utf8, sizeof(dbg_row.app_profile_utf8), "%s", "org.telegram.desktop");
@@ -2723,8 +2908,12 @@ int32_t vf_linux_hud_self_test(VfLinuxHudSelfTestReport *out_report) {
     vf_linux_desktop_pump_events();
     bool debug_window_ok = (g_desktop.debug_window != NULL) &&
                            gtk_widget_get_visible(g_desktop.debug_window) &&
+                           (g_desktop.debug_qwen_switch != NULL) &&
+                           (gtk_switch_get_active(GTK_SWITCH(g_desktop.debug_qwen_switch)) == TRUE) &&
                            (gtk_combo_box_get_active(GTK_COMBO_BOX(g_desktop.debug_asr_combo)) == 1) &&
-                           (gtk_combo_box_get_active(GTK_COMBO_BOX(g_desktop.debug_qwen_combo)) == 1);
+                           (gtk_combo_box_get_active(GTK_COMBO_BOX(g_desktop.debug_qwen_combo)) == 1) &&
+                           (g_desktop.debug_qwen_backend_combo != NULL) &&
+                           (gtk_combo_box_get_active(GTK_COMBO_BOX(g_desktop.debug_qwen_backend_combo)) == 2);
     if (g_desktop.debug_window) {
         gboolean hid = gtk_widget_hide_on_delete(g_desktop.debug_window);
         vf_linux_desktop_pump_events();

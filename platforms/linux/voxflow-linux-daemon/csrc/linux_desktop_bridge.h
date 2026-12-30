@@ -41,12 +41,21 @@ enum VfLinuxTrayActionTag {
     VF_LINUX_TRAY_ACTION_SET_QWEN_FORCE_ON = 11,
     VF_LINUX_TRAY_ACTION_SET_QWEN_OFF = 12,
     VF_LINUX_TRAY_ACTION_SET_QWEN_BYPASS = 13,
-    VF_LINUX_TRAY_ACTION_CLEAR_DEBUG_HISTORY = 14
+    VF_LINUX_TRAY_ACTION_CLEAR_DEBUG_HISTORY = 14,
+    VF_LINUX_TRAY_ACTION_SET_ASR_QWEN3_0_6B = 15,
+    VF_LINUX_TRAY_ACTION_SET_ASR_QWEN3_1_7B = 16,
+    VF_LINUX_TRAY_ACTION_SET_QWEN_BACKEND_AUTO = 17,
+    VF_LINUX_TRAY_ACTION_SET_QWEN_BACKEND_0_6B = 18,
+    VF_LINUX_TRAY_ACTION_SET_QWEN_BACKEND_2B = 19,
+    VF_LINUX_TRAY_ACTION_SET_QWEN_BACKEND_4B = 20
 };
 
 typedef struct VfLinuxDebugInspectorState {
     uint32_t asr_model_tag;
     uint32_t qwen_mode_tag;
+    uint32_t qwen_backend_tag;
+    uint32_t installed_asr_mask;
+    uint32_t installed_qwen_mask;
     uint32_t bean_phase_tag;
     int32_t bean_battery_pct;
     int32_t case_battery_pct;
@@ -70,6 +79,7 @@ typedef struct VfLinuxDebugUtteranceRow {
     uint32_t source_tag;
     uint32_t asr_model_tag;
     uint32_t qwen_mode_tag;
+    uint32_t qwen_backend_tag;
     uint32_t polish_tier_tag;
     float rms_dbfs;
     char app_profile_utf8[VF_LINUX_DEBUG_APP_CAP];
