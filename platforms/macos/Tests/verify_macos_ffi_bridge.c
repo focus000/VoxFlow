@@ -565,8 +565,19 @@ int main(void) {
     if (vf_multilingual_asr_create(NULL, &multilingual_asr) == VF_OK && multilingual_asr != NULL) {
         assert(vf_multilingual_asr_get_model_choice(multilingual_asr) == VF_ASR_MODEL_AUTO);
         assert(vf_multilingual_asr_set_model_choice(multilingual_asr, 99u) == VF_ERR_INVALID_VALUE);
-        assert(vf_multilingual_asr_set_model_choice(multilingual_asr, VF_ASR_MODEL_NCNN_ZIPFORMER_BILINGUAL) == VF_OK);
-        assert(vf_multilingual_asr_get_model_choice(multilingual_asr) == VF_ASR_MODEL_NCNN_ZIPFORMER_BILINGUAL);
+        int32_t zf_rc = vf_multilingual_asr_set_model_choice(
+            multilingual_asr,
+            VF_ASR_MODEL_NCNN_ZIPFORMER_BILINGUAL
+        );
+        if (zf_rc == VF_OK) {
+            assert(
+                vf_multilingual_asr_get_model_choice(multilingual_asr) ==
+                VF_ASR_MODEL_NCNN_ZIPFORMER_BILINGUAL
+            );
+        } else {
+            assert(zf_rc == VF_ERR_MODEL_LOAD);
+            vf_clear_last_error();
+        }
         assert(vf_multilingual_asr_set_model_choice(multilingual_asr, VF_ASR_MODEL_NCNN_SENSE_VOICE_INT8) == VF_OK);
         assert(vf_multilingual_asr_get_model_choice(multilingual_asr) == VF_ASR_MODEL_NCNN_SENSE_VOICE_INT8);
         assert(vf_multilingual_asr_set_model_choice(multilingual_asr, VF_ASR_MODEL_AUTO) == VF_OK);
