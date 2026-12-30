@@ -840,6 +840,10 @@ public final class DebugCaptureStore {
                 }
             }
 
+            let allowFixtureSize = bases.allSatisfy(\.isFileURL)
+            let needs17BDecoderRepair = (bundle == .qwen3Asr1_7BInt8) && !allowFixtureSize
+            var shouldRepairQuantize17B = false
+
             for (idx, spec) in fileSpecs.enumerated() {
                 optionalBundleStates[bundle] = .downloading(
                     "Downloading \(bundle.shortTitle) (\(idx + 1)/\(fileSpecs.count))…"
@@ -847,12 +851,24 @@ public final class DebugCaptureStore {
                 let stagedDest = stageBundleDir.appendingPathComponent(spec.relativePath, isDirectory: false)
                 try fm.createDirectory(at: stagedDest.deletingLastPathComponent(), withIntermediateDirectories: true)
 
+                let is17BDecoderFile = needs17BDecoderRepair
+                    && (spec.relativePath == "qwen3_asr_decoder.ncnn.param"
+                        || spec.relativePath == "qwen3_asr_decoder.ncnn.bin")
                 let existingInstalledFile = finalBundleDir.appendingPathComponent(spec.relativePath, isDirectory: false)
-                let allowFixtureSize = bases.allSatisfy(\.isFileURL)
                 let minRequiredBytes: Int64 = allowFixtureSize ? 1 : spec.minBytes
 
-                if Self.isValidDownloadedModelFile(at: existingInstalledFile, minBytes: minRequiredBytes) {
+                if Self.isValidDownloadedModelFile(at: existingInstalledFile, minBytes: minRequiredBytes),
+                   (!is17BDecoderFile
+                    || Self.hasRepairedQwen3Asr1_7BDecoderTail(
+                        at: finalBundleDir.appendingPathComponent("qwen3_asr_decoder.ncnn.bin", isDirectory: false)
+                    ))
+                {
                     try fm.copyItem(at: existingInstalledFile, to: stagedDest)
+                    continue
+                }
+
+                if is17BDecoderFile {
+                    shouldRepairQuantize17B = true
                     continue
                 }
 
@@ -884,6 +900,66 @@ public final class DebugCaptureStore {
 
                 guard fetchedFile else {
                     optionalBundleStates[bundle] = .failed("Missing \(spec.relativePath)")
+                    return false
+                }
+            }
+
+            if shouldRepairQuantize17B {
+                // Tencent/ncnn tools/modelwriter.h:692 signed-int32 ftell(bp) alignment overflow inserts a 1-byte pad at offset 2164644448 (>2 GiB), corrupting upstream ncnn_modelzoo qwen3_asr_1.7b_int8/qwen3_asr_decoder.ncnn.bin past gemm_151; fetch clean BF16 source and repair-quantize locally.
+                optionalBundleStates[bundle] = .downloading("Quantizing \(bundle.shortTitle) clean BF16 -> INT8…")
+                let bf16ParamStage = stageBundleDir.appendingPathComponent(".bf16_decoder.ncnn.param", isDirectory: false)
+                let bf16BinStage = stageBundleDir.appendingPathComponent(".bf16_decoder.ncnn.bin", isDirectory: false)
+                defer {
+                    try? fm.removeItem(at: bf16ParamStage)
+                    try? fm.removeItem(at: bf16BinStage)
+                }
+
+                var fetchedBf16 = false
+                for base in bases {
+                    let bf16Base = base.deletingLastPathComponent().appendingPathComponent("qwen3_asr_1.7b", isDirectory: true)
+                    let pURL = bf16Base.appendingPathComponent("qwen3_asr_decoder.ncnn.param", isDirectory: false)
+                    let bURL = bf16Base.appendingPathComponent("qwen3_asr_decoder.ncnn.bin", isDirectory: false)
+                    guard let (tmpP, respP) = try? await URLSession.shared.download(from: pURL),
+                          ((respP as? HTTPURLResponse)?.statusCode == 200 || pURL.isFileURL),
+                          Self.isValidDownloadedModelFile(at: tmpP, minBytes: 50_000)
+                    else {
+                        continue
+                    }
+                    try? fm.removeItem(at: bf16ParamStage)
+                    try fm.moveItem(at: tmpP, to: bf16ParamStage)
+
+                    guard let (tmpB, respB) = try? await URLSession.shared.download(from: bURL),
+                          ((respB as? HTTPURLResponse)?.statusCode == 200 || bURL.isFileURL),
+                          Self.isValidDownloadedModelFile(at: tmpB, minBytes: 2_700_000_000)
+                    else {
+                        try? fm.removeItem(at: bf16ParamStage)
+                        continue
+                    }
+                    try? fm.removeItem(at: bf16BinStage)
+                    try fm.moveItem(at: tmpB, to: bf16BinStage)
+                    fetchedBf16 = true
+                    break
+                }
+
+                guard fetchedBf16 else {
+                    optionalBundleStates[bundle] = .failed("Missing BF16 qwen3_asr_1.7b decoder")
+                    return false
+                }
+
+                let outParamURL = stageBundleDir.appendingPathComponent("qwen3_asr_decoder.ncnn.param", isDirectory: false)
+                let outBinURL = stageBundleDir.appendingPathComponent("qwen3_asr_decoder.ncnn.bin", isDirectory: false)
+                let quantizedOK = await Task.detached(priority: .userInitiated) {
+                    VoxCoreSession.quantizeBf16DecoderToWq801(
+                        inParamURL: bf16ParamStage,
+                        inBinURL: bf16BinStage,
+                        outParamURL: outParamURL,
+                        outBinURL: outBinURL
+                    )
+                }.value
+                guard quantizedOK,
+                      Self.hasRepairedQwen3Asr1_7BDecoderTail(at: outBinURL)
+                else {
+                    optionalBundleStates[bundle] = .failed("BF16->INT8 decoder repair failed")
                     return false
                 }
             }
@@ -928,8 +1004,22 @@ public final class DebugCaptureStore {
         case .baseNcnnComparisonPack:
             return CoreMLANERunner.hasCompleteNcnnBundle(at: rootDir)
                 || CoreMLANERunner.hasCompleteNcnnASRBundle(at: rootDir)
-        case .qwen3Asr0_6BInt8, .qwen3Asr1_7BInt8:
+        case .qwen3Asr0_6BInt8:
             return CoreMLANERunner.hasCompleteQwen3AsrBundle(at: rootDir, subdir: bundle.subdirectoryName)
+        case .qwen3Asr1_7BInt8:
+            guard CoreMLANERunner.hasCompleteQwen3AsrBundle(at: rootDir, subdir: bundle.subdirectoryName) else {
+                return false
+            }
+            let decURL = rootDir
+                .appendingPathComponent(bundle.subdirectoryName, isDirectory: true)
+                .appendingPathComponent("qwen3_asr_decoder.ncnn.bin", isDirectory: false)
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: decURL.path),
+               let sz = attrs[.size] as? NSNumber,
+               sz.int64Value >= 1_000_000_000
+            {
+                return hasRepairedQwen3Asr1_7BDecoderTail(at: decURL)
+            }
+            return true
         case .coremlQwen3_4BAne:
             return CoreMLANERunner.hasCompleteCoreMLQwen4BBundle(at: rootDir)
         case .ncnnQwen35_2BInt8, .ncnnQwen35_4BInt8:
@@ -1020,6 +1110,31 @@ public final class DebugCaptureStore {
                 BundleRemoteFileSpec(relativePath: "qwen3.5_4b_decoder.ncnn.bin", minBytes: 3_500_000_000),
                 BundleRemoteFileSpec(relativePath: "qwen3.5_4b_proj_out.ncnn.param", minBytes: 100)
             ]
+        }
+    }
+
+    nonisolated private static let repairedQwen3Asr1_7BDecoderTail16: [UInt8] = [
+        0x00, 0x00, 0x17, 0x40, 0x00, 0x00, 0x1A, 0x40,
+        0x00, 0x00, 0x18, 0x40, 0x00, 0x00, 0x0F, 0x40
+    ]
+
+    nonisolated internal static func hasRepairedQwen3Asr1_7BDecoderTail(at url: URL) -> Bool {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let sz = attrs[.size] as? NSNumber,
+              sz.uint64Value == 1_497_862_144,
+              let handle = try? FileHandle(forReadingFrom: url)
+        else {
+            return false
+        }
+        defer { try? handle.close() }
+        do {
+            try handle.seek(toOffset: 1_497_862_144 - 16)
+            guard let data = try handle.read(upToCount: 16), data.count == 16 else {
+                return false
+            }
+            return Array(data) == repairedQwen3Asr1_7BDecoderTail16
+        } catch {
+            return false
         }
     }
 

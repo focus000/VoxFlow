@@ -16,7 +16,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --extra)
       if [[ $# -lt 2 || -z "${2:-}" ]]; then
-        echo "Usage: $0 [--sdk-only] [--extra <qwen3-asr-0.6b-int8|qwen3-asr-1.7b-int8|qwen3.5-2b-int8|qwen3.5-4b-int8|qwen3-4b-ane|all-extras>]" >&2
+        echo "Usage: $0 [--sdk-only] [--extra <streaming-zipformer-small|qwen3-asr-0.6b-int8|qwen3-asr-1.7b-int8|qwen3.5-2b-int8|qwen3.5-4b-int8|qwen3-4b-ane|all-extras>]" >&2
         exit 2
       fi
       EXTRAS+=("$2")
@@ -27,7 +27,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     *)
-      echo "Usage: $0 [--sdk-only] [--extra <qwen3-asr-0.6b-int8|qwen3-asr-1.7b-int8|qwen3.5-2b-int8|qwen3.5-4b-int8|qwen3-4b-ane|all-extras>]" >&2
+      echo "Usage: $0 [--sdk-only] [--extra <streaming-zipformer-small|qwen3-asr-0.6b-int8|qwen3-asr-1.7b-int8|qwen3.5-2b-int8|qwen3.5-4b-int8|qwen3-4b-ane|all-extras>]" >&2
       exit 2
       ;;
   esac
@@ -35,10 +35,10 @@ done
 
 for extra_name in ${EXTRAS[@]+"${EXTRAS[@]}"}; do
   case "${extra_name}" in
-    qwen3-asr-0.6b-int8|qwen3-asr-1.7b-int8|qwen3.5-2b-int8|qwen3.5-4b-int8|qwen3-4b-ane|all-extras)
+    streaming-zipformer-small|qwen3-asr-0.6b-int8|qwen3-asr-1.7b-int8|qwen3.5-2b-int8|qwen3.5-4b-int8|qwen3-4b-ane|all-extras)
       ;;
     *)
-      echo "[error] unknown --extra bundle '${extra_name}' (expected qwen3-asr-0.6b-int8, qwen3-asr-1.7b-int8, qwen3.5-2b-int8, qwen3.5-4b-int8, qwen3-4b-ane, or all-extras)" >&2
+      echo "[error] unknown --extra bundle '${extra_name}' (expected streaming-zipformer-small, qwen3-asr-0.6b-int8, qwen3-asr-1.7b-int8, qwen3.5-2b-int8, qwen3.5-4b-int8, qwen3-4b-ane, or all-extras)" >&2
       exit 2
       ;;
   esac
@@ -49,7 +49,6 @@ mkdir -p \
   "${THIRD_PARTY_DIR}" \
   "${MODELS_DIR}/silero-vad" \
   "${MODELS_DIR}/sense-voice-int8" \
-  "${MODELS_DIR}/streaming-zipformer-small" \
   "${MODELS_DIR}/qwen3-0.6b-int8" \
   "${MODELS_DIR}/test-wavs"
 
@@ -168,13 +167,111 @@ fetch_qwen3_4b_ane_bundle() {
   done
 }
 
+fetch_streaming_zipformer_bundle() {
+  local zf_base="https://huggingface.co/csukuangfj/sherpa-ncnn-streaming-zipformer-small-bilingual-zh-en-2023-02-16/resolve/main"
+  local zf_dir="${MODELS_DIR}/streaming-zipformer-small"
+  mkdir -p "${zf_dir}"
+  fetch_file "${zf_base}/encoder_jit_trace-pnnx.ncnn.param" "${zf_dir}/encoder_jit_trace-pnnx.ncnn.param" 10000
+  fetch_file "${zf_base}/encoder_jit_trace-pnnx.ncnn.bin"   "${zf_dir}/encoder_jit_trace-pnnx.ncnn.bin"   20000000
+  fetch_file "${zf_base}/decoder_jit_trace-pnnx.ncnn.param" "${zf_dir}/decoder_jit_trace-pnnx.ncnn.param" 100
+  fetch_file "${zf_base}/decoder_jit_trace-pnnx.ncnn.bin"   "${zf_dir}/decoder_jit_trace-pnnx.ncnn.bin"   100000
+  fetch_file "${zf_base}/joiner_jit_trace-pnnx.ncnn.param"  "${zf_dir}/joiner_jit_trace-pnnx.ncnn.param"  100
+  fetch_file "${zf_base}/joiner_jit_trace-pnnx.ncnn.bin"    "${zf_dir}/joiner_jit_trace-pnnx.ncnn.bin"    100000
+  fetch_file "${zf_base}/tokens.txt"                        "${zf_dir}/tokens.txt"                        10000
+}
+
+fetch_qwen3_asr_1_7b_repaired_bundle() {
+  local modelzoo_root="${VOXFLOW_NCNN_MODELZOO_BASE:-https://mirrors.sdu.edu.cn/ncnn_modelzoo}"
+  local int8_base="${modelzoo_root}/qwen3_asr_1.7b_int8"
+  local bf16_base="${modelzoo_root}/qwen3_asr_1.7b"
+  local target_dir="${MODELS_DIR}/qwen3-asr-1.7b-int8"
+  local expected_sha="ab8a212fc99211f912b076245fc2dfa34eeca70200818731d732f350f7b85752"
+
+  mkdir -p "${target_dir}"
+  fetch_file "${int8_base}/model.json"                         "${target_dir}/model.json"                         1000
+  fetch_file "${int8_base}/vocab.txt"                          "${target_dir}/vocab.txt"                          1400000
+  fetch_file "${int8_base}/merges.txt"                         "${target_dir}/merges.txt"                         1500000
+  fetch_file "${int8_base}/qwen3_asr_mel.ncnn.param"           "${target_dir}/qwen3_asr_mel.ncnn.param"           100
+  fetch_file "${int8_base}/qwen3_asr_mel.ncnn.bin"             "${target_dir}/qwen3_asr_mel.ncnn.bin"             40000
+  fetch_file "${int8_base}/qwen3_asr_audio_conv.ncnn.param"    "${target_dir}/qwen3_asr_audio_conv.ncnn.param"    500
+  fetch_file "${int8_base}/qwen3_asr_audio_conv.ncnn.bin"      "${target_dir}/qwen3_asr_audio_conv.ncnn.bin"      22000000
+  fetch_file "${int8_base}/qwen3_asr_audio_encoder.ncnn.param" "${target_dir}/qwen3_asr_audio_encoder.ncnn.param" 15000
+  fetch_file "${int8_base}/qwen3_asr_audio_encoder.ncnn.bin"   "${target_dir}/qwen3_asr_audio_encoder.ncnn.bin"   550000000
+  fetch_file "${int8_base}/qwen3_asr_text_embed.ncnn.param"    "${target_dir}/qwen3_asr_text_embed.ncnn.param"    100
+  fetch_file "${int8_base}/qwen3_asr_text_embed.ncnn.bin"      "${target_dir}/qwen3_asr_text_embed.ncnn.bin"      580000000
+  fetch_file "${int8_base}/qwen3_asr_lm_head.ncnn.param"       "${target_dir}/qwen3_asr_lm_head.ncnn.param"       100
+
+  if [[ -f "${target_dir}/qwen3_asr_decoder.ncnn.bin" && -f "${target_dir}/qwen3_asr_decoder.ncnn.param" ]]; then
+    local tail_ok
+    tail_ok="$(python3 - "${target_dir}/qwen3_asr_decoder.ncnn.bin" <<'PY'
+import os, sys
+p = sys.argv[1]
+if os.path.getsize(p) != 1497862144:
+    print("0")
+else:
+    with open(p, "rb") as f:
+        f.seek(-16, 2)
+        print("1" if f.read(16).hex() == "0000174000001a400000184000000f40" else "0")
+PY
+)"
+    if [[ "${tail_ok}" == "1" ]]; then
+      echo "[ok] cached repaired ${target_dir}/qwen3_asr_decoder.ncnn.bin (1497862144 bytes)"
+      return 0
+    fi
+  fi
+
+  # Tencent/ncnn tools/modelwriter.h:692 signed-int32 ftell(bp) alignment overflow inserts a spurious 1-byte pad at offset 2164644448 (>2^31) in upstream ncnn_modelzoo/qwen3_asr_1.7b, corrupting upstream qwen3_asr_1.7b_int8/qwen3_asr_decoder.ncnn.bin from gemm_152 onward; quantize from clean BF16 locally.
+  local bf16_param="${CACHE_DIR}/qwen3_asr_1.7b_bf16_decoder.ncnn.param.$$"
+  local bf16_bin="${CACHE_DIR}/qwen3_asr_1.7b_bf16_decoder.ncnn.bin.$$"
+  local quant_cpp="${CACHE_DIR}/vf_quant_wq801.$$.cpp"
+  local quant_bin="${CACHE_DIR}/vf_quant_wq801.$$"
+  local tmp_param="${target_dir}/qwen3_asr_decoder.ncnn.param.tmp.$$"
+  local tmp_bin="${target_dir}/qwen3_asr_decoder.ncnn.bin.tmp.$$"
+  trap 'rm -f "${bf16_param}" "${bf16_bin}" "${quant_cpp}" "${quant_bin}" "${tmp_param}" "${tmp_bin}"' RETURN
+
+  fetch_file "${bf16_base}/qwen3_asr_decoder.ncnn.param" "${bf16_param}" 50000
+  fetch_file "${bf16_base}/qwen3_asr_decoder.ncnn.bin"   "${bf16_bin}"   2700000000
+
+  cat > "${quant_cpp}" <<'CPP'
+#include "wq801_repair_quantizer.h"
+#include <cstdio>
+#include <string>
+
+int main(int argc, char** argv) {
+    if (argc < 5) return 2;
+    std::string err;
+    if (!voxflow_wq801::quantize_bf16_decoder_to_wq801_files(argv[1], argv[2], argv[3], argv[4], &err)) {
+        std::fprintf(stderr, "[error] WQ801 quantizer failed: %s\n", err.c_str());
+        return 1;
+    }
+    return 0;
+}
+CPP
+
+  c++ -std=c++17 -O3 -I "${ROOT_DIR}/cpp/voxflow_ncnn_bridge/src" "${quant_cpp}" -o "${quant_bin}"
+  echo "[quantize] repairing ${bf16_bin} -> ${target_dir}/qwen3_asr_decoder.ncnn.bin (WQ801 INT8)"
+  "${quant_bin}" "${bf16_param}" "${bf16_bin}" "${tmp_param}" "${tmp_bin}"
+  local actual_sha
+  actual_sha="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "${tmp_bin}")"
+  if [[ "${actual_sha}" != "${expected_sha}" ]]; then
+    echo "[error] repaired qwen3_asr_decoder.ncnn.bin sha256 mismatch (${actual_sha} != ${expected_sha})" >&2
+    exit 1
+  fi
+  mv -f "${tmp_param}" "${target_dir}/qwen3_asr_decoder.ncnn.param"
+  mv -f "${tmp_bin}" "${target_dir}/qwen3_asr_decoder.ncnn.bin"
+  echo "[ok] verified repaired ${target_dir}/qwen3_asr_decoder.ncnn.bin (${expected_sha})"
+}
+
 fetch_extra_bundle() {
   case "$1" in
+    streaming-zipformer-small)
+      fetch_streaming_zipformer_bundle
+      ;;
     qwen3-asr-0.6b-int8)
       fetch_qwen3_asr_bundle "qwen3_asr_0.6b_int8" "qwen3-asr-0.6b-int8" 300000000 300000000 450000000
       ;;
     qwen3-asr-1.7b-int8)
-      fetch_qwen3_asr_bundle "qwen3_asr_1.7b_int8" "qwen3-asr-1.7b-int8" 550000000 580000000 1400000000
+      fetch_qwen3_asr_1_7b_repaired_bundle
       ;;
     qwen3.5-2b-int8)
       fetch_qwen35_slm_bundle "qwen3.5_2b_int8" "qwen3.5-2b-int8" "qwen3.5_2b" 950000000 1350000000
@@ -186,6 +283,7 @@ fetch_extra_bundle() {
       fetch_qwen3_4b_ane_bundle
       ;;
     all-extras)
+      fetch_extra_bundle "streaming-zipformer-small"
       fetch_extra_bundle "qwen3-asr-0.6b-int8"
       fetch_extra_bundle "qwen3-asr-1.7b-int8"
       fetch_extra_bundle "qwen3.5-2b-int8"
@@ -342,16 +440,6 @@ SENSEVOICE_TAR="${CACHE_DIR}/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2024-0
 fetch_file "${SENSEVOICE_URL}" "${SENSEVOICE_TAR}" 150000000
 extract_archive_flat "${SENSEVOICE_TAR}" "${MODELS_DIR}/sense-voice-int8" "model.ncnn.bin" "e3f4f1059cfb94785cea3cff45a5119d02505ed0159ec23232c0be77de9023d0"
 
-ZIPFORMER_BASE="https://huggingface.co/csukuangfj/sherpa-ncnn-streaming-zipformer-small-bilingual-zh-en-2023-02-16/resolve/main"
-ZIPFORMER_DIR="${MODELS_DIR}/streaming-zipformer-small"
-fetch_file "${ZIPFORMER_BASE}/encoder_jit_trace-pnnx.ncnn.param" "${ZIPFORMER_DIR}/encoder_jit_trace-pnnx.ncnn.param" 10000
-fetch_file "${ZIPFORMER_BASE}/encoder_jit_trace-pnnx.ncnn.bin"   "${ZIPFORMER_DIR}/encoder_jit_trace-pnnx.ncnn.bin"   20000000
-fetch_file "${ZIPFORMER_BASE}/decoder_jit_trace-pnnx.ncnn.param" "${ZIPFORMER_DIR}/decoder_jit_trace-pnnx.ncnn.param" 100
-fetch_file "${ZIPFORMER_BASE}/decoder_jit_trace-pnnx.ncnn.bin"   "${ZIPFORMER_DIR}/decoder_jit_trace-pnnx.ncnn.bin"   100000
-fetch_file "${ZIPFORMER_BASE}/joiner_jit_trace-pnnx.ncnn.param"  "${ZIPFORMER_DIR}/joiner_jit_trace-pnnx.ncnn.param"  100
-fetch_file "${ZIPFORMER_BASE}/joiner_jit_trace-pnnx.ncnn.bin"    "${ZIPFORMER_DIR}/joiner_jit_trace-pnnx.ncnn.bin"    100000
-fetch_file "${ZIPFORMER_BASE}/tokens.txt"                        "${ZIPFORMER_DIR}/tokens.txt"                        10000
-
 WAV_DIR="${MODELS_DIR}/test-wavs"
 fetch_file "https://github.com/k2-fsa/sherpa-ncnn/releases/download/models/lei-jun-test.wav" "${WAV_DIR}/lei-jun-test.wav" 1000000
 fetch_file "https://github.com/k2-fsa/sherpa-ncnn/releases/download/models/Obama.wav"        "${WAV_DIR}/Obama.wav"        1000000
@@ -424,13 +512,6 @@ required_files = [
     "sense-voice-int8/model.ncnn.param",
     "sense-voice-int8/model.ncnn.bin",
     "sense-voice-int8/tokens.txt",
-    "streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.param",
-    "streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.bin",
-    "streaming-zipformer-small/decoder_jit_trace-pnnx.ncnn.param",
-    "streaming-zipformer-small/decoder_jit_trace-pnnx.ncnn.bin",
-    "streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.param",
-    "streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.bin",
-    "streaming-zipformer-small/tokens.txt",
     "qwen3-0.6b-int8/model.json",
     "qwen3-0.6b-int8/vocab.txt",
     "qwen3-0.6b-int8/merges.txt",
@@ -448,9 +529,13 @@ for req in required_files:
     if not os.path.isfile(full):
         raise RuntimeError(f"Missing required model file: {req}")
 
+base_bundles = {"silero-vad", "sense-voice-int8", "qwen3-0.6b-int8", "test-wavs"}
 entries = []
 for dirpath, dirnames, filenames in os.walk(models_dir):
-    dirnames[:] = sorted(d for d in dirnames if d != "coreml-ane")
+    if os.path.abspath(dirpath) == os.path.abspath(models_dir):
+        dirnames[:] = sorted(d for d in dirnames if d in base_bundles)
+    else:
+        dirnames[:] = sorted(dirnames)
     for fname in sorted(filenames):
         if fname.startswith("MANIFEST.json"):
             continue

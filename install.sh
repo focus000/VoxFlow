@@ -9,13 +9,6 @@ silero-vad/silero.ncnn.bin
 sense-voice-int8/model.ncnn.param
 sense-voice-int8/model.ncnn.bin
 sense-voice-int8/tokens.txt
-streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.param
-streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.bin
-streaming-zipformer-small/decoder_jit_trace-pnnx.ncnn.param
-streaming-zipformer-small/decoder_jit_trace-pnnx.ncnn.bin
-streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.param
-streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.bin
-streaming-zipformer-small/tokens.txt
 qwen3-0.6b-int8/model.json
 qwen3-0.6b-int8/vocab.txt
 qwen3-0.6b-int8/merges.txt
@@ -64,7 +57,7 @@ Installs the latest VoxFlow GitHub release for this machine.
   Linux x86_64 without apt    voxflow-<tag>-linux-x86_64.tar.gz into ~/.local
 
 Environment:
-  VOXFLOW_VERSION         install this tag instead of the latest release (v0.1.12 or 0.1.12)
+  VOXFLOW_VERSION         install this tag instead of the latest release (v0.1.13 or 0.1.13)
   VOXFLOW_INSTALL_MODE    system or user (default: auto)
   VOXFLOW_INSTALL_METHOD  Linux only: deb or tarball (default: deb when dpkg and apt-get exist)
 EOF

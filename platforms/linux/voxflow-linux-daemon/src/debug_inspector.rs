@@ -103,8 +103,8 @@ const LINUX_INSTALLED_ASR_MODELS: [AsrModelSelection; 4] = [
 ];
 
 const LINUX_QWEN_BACKEND_AUTO_PRIORITY: [QwenBackendSelection; 3] = [
-    QwenBackendSelection::NcnnQwen35_4bInt8,
     QwenBackendSelection::NcnnQwen35_2bInt8,
+    QwenBackendSelection::NcnnQwen35_4bInt8,
     QwenBackendSelection::NcnnQwenInt8,
 ];
 
@@ -178,7 +178,7 @@ pub fn is_linux_qwen_backend_installed(
     }
 }
 
-/// Selects the strongest installed local `ncnn` Qwen SLM on Linux (`4B` > `2B` > `0.6B`).
+/// Selects the latency-accuracy Pareto-optimal installed local `ncnn` Qwen SLM on Linux (`2B` > `4B` > `0.6B`).
 pub fn preferred_auto_linux_qwen_backend(models_root: &Path) -> Option<QwenBackendSelection> {
     LINUX_QWEN_BACKEND_AUTO_PRIORITY
         .into_iter()
@@ -1280,7 +1280,7 @@ pub struct ConfigurableLinuxPolishBackend {
 }
 
 impl ConfigurableLinuxPolishBackend {
-    /// Builds a configurable Linux polish backend auto-picking `4B` > `2B` > `0.6B` under `models_root`.
+    /// Builds a configurable Linux polish backend auto-picking `2B` > `4B` > `0.6B` under `models_root`.
     pub fn from_profile_and_bundle(
         profile: &RuntimeProfile,
         bundles: &ModelBundlePaths,
@@ -1839,7 +1839,31 @@ fn verify_bundle_file(path: &Path, file_name: &str, min_bytes: u64) -> VoxResult
     Ok(size)
 }
 
+const REPAIRED_QWEN3_ASR_1_7B_DECODER_BYTES: u64 = 1_497_862_144;
+const REPAIRED_QWEN3_ASR_1_7B_DECODER_TAIL16: [u8; 16] = [
+    0x00, 0x00, 0x17, 0x40, 0x00, 0x00, 0x1A, 0x40, 0x00, 0x00, 0x18, 0x40, 0x00, 0x00, 0x0F, 0x40,
+];
+
+fn has_repaired_qwen3_asr_1_7b_decoder_tail(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if meta.len() != REPAIRED_QWEN3_ASR_1_7B_DECODER_BYTES {
+        return false;
+    }
+    if file.seek(SeekFrom::End(-16)).is_err() {
+        return false;
+    }
+    let mut tail = [0_u8; 16];
+    file.read_exact(&mut tail).is_ok() && tail == REPAIRED_QWEN3_ASR_1_7B_DECODER_TAIL16
+}
+
 fn verify_existing_bundle_dir(
+    bundle: DownloadableModelBundle,
     dir: &Path,
     files: &[(&str, u64)],
     enforce_min_bytes: bool,
@@ -1853,7 +1877,74 @@ fn verify_existing_bundle_dir(
         let sz = verify_bundle_file(&dir.join(name), name, req_min).ok()?;
         total = total.saturating_add(sz);
     }
+    if enforce_min_bytes
+        && bundle == DownloadableModelBundle::Qwen3Asr1_7bInt8
+        && !has_repaired_qwen3_asr_1_7b_decoder_tail(&dir.join("qwen3_asr_decoder.ncnn.bin"))
+    {
+        return None;
+    }
     Some(total)
+}
+
+fn curl_download_checked(
+    url: &str,
+    part_path: &Path,
+    file_name: &str,
+    min_bytes: u64,
+    bundle_slug: &str,
+    quiet: bool,
+) -> VoxResult<u64> {
+    let _ = fs::remove_file(part_path);
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-fL",
+        "--retry",
+        "5",
+        "--retry-delay",
+        "2",
+        "--connect-timeout",
+        "20",
+    ]);
+    if quiet {
+        cmd.arg("-sS");
+    } else {
+        cmd.arg("-#");
+    }
+    cmd.arg("-o").arg(part_path).arg(url);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::null());
+    if quiet {
+        cmd.stderr(Stdio::piped());
+    } else {
+        cmd.stderr(Stdio::inherit());
+    }
+
+    let output = cmd.output().map_err(|e| VoxError::ContextUnavailable {
+        detail: format!("failed invoking curl for '{url}': {e}"),
+    })?;
+    if !output.status.success() {
+        let _ = fs::remove_file(part_path);
+        let stderr_msg = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(VoxError::ModelLoad {
+            model_id: bundle_slug.to_owned(),
+            detail: if stderr_msg.is_empty() {
+                format!("curl failed downloading '{url}' ({})", output.status)
+            } else {
+                format!(
+                    "curl failed downloading '{url}' ({}): {stderr_msg}",
+                    output.status
+                )
+            },
+        });
+    }
+
+    match verify_bundle_file(part_path, file_name, min_bytes) {
+        Ok(sz) => Ok(sz),
+        Err(err) => {
+            let _ = fs::remove_file(part_path);
+            Err(err)
+        }
+    }
 }
 
 /// Downloads and atomically stages `bundle` from `mirror_base_url` into `models_root/<subdir>`.
@@ -1878,7 +1969,8 @@ pub fn download_optional_model_bundle_from_mirror(
     let target_dir = models_root.join(bundle.target_subdir());
     let files = bundle.files();
 
-    if let Some(existing_bytes) = verify_existing_bundle_dir(&target_dir, files, enforce_min_bytes)
+    if let Some(existing_bytes) =
+        verify_existing_bundle_dir(bundle, &target_dir, files, enforce_min_bytes)
     {
         return Ok(ModelDownloadReport {
             bundle: bundle.as_slug().to_owned(),
@@ -1902,8 +1994,13 @@ pub fn download_optional_model_bundle_from_mirror(
         detail: format!("failed creating staging dir '{}': {e}", stage_dir.display()),
     })?;
 
+    let needs_1_7b_bf16_repair =
+        enforce_min_bytes && bundle == DownloadableModelBundle::Qwen3Asr1_7bInt8;
+
     let download_res = (|| -> VoxResult<u64> {
         let mut total_bytes = 0_u64;
+        let mut need_quantize_1_7b = false;
+
         for &(file_name, prod_min_bytes) in files {
             let min_bytes = if enforce_min_bytes {
                 prod_min_bytes
@@ -1911,8 +2008,20 @@ pub fn download_optional_model_bundle_from_mirror(
                 1
             };
             let staged_dest = stage_dir.join(file_name);
+            let is_1_7b_decoder = needs_1_7b_bf16_repair
+                && (file_name == "qwen3_asr_decoder.ncnn.param"
+                    || file_name == "qwen3_asr_decoder.ncnn.bin");
+
             let existing_candidate = target_dir.join(file_name);
-            if let Ok(reused_sz) = verify_bundle_file(&existing_candidate, file_name, min_bytes) {
+            let existing_ok = verify_bundle_file(&existing_candidate, file_name, min_bytes)
+                .ok()
+                .filter(|_| {
+                    !is_1_7b_decoder
+                        || has_repaired_qwen3_asr_1_7b_decoder_tail(
+                            &target_dir.join("qwen3_asr_decoder.ncnn.bin"),
+                        )
+                });
+            if let Some(reused_sz) = existing_ok {
                 if fs::hard_link(&existing_candidate, &staged_dest).is_ok()
                     || fs::copy(&existing_candidate, &staged_dest).is_ok()
                 {
@@ -1921,10 +2030,13 @@ pub fn download_optional_model_bundle_from_mirror(
                 }
             }
 
+            if is_1_7b_decoder {
+                need_quantize_1_7b = true;
+                continue;
+            }
+
             let url = format!("{bundle_mirror_url}/{file_name}");
             let part_path = stage_dir.join(format!("{file_name}.part.{pid}"));
-            let _ = fs::remove_file(&part_path);
-
             if !quiet {
                 eprintln!(
                     "[voxflow] downloading {} -> {}",
@@ -1932,57 +2044,14 @@ pub fn download_optional_model_bundle_from_mirror(
                     target_dir.join(file_name).display()
                 );
             }
-
-            let mut cmd = Command::new("curl");
-            cmd.args([
-                "-fL",
-                "--retry",
-                "5",
-                "--retry-delay",
-                "2",
-                "--connect-timeout",
-                "20",
-            ]);
-            if quiet {
-                cmd.arg("-sS");
-            } else {
-                cmd.arg("-#");
-            }
-            cmd.arg("-o").arg(&part_path).arg(&url);
-            cmd.stdin(Stdio::null());
-            cmd.stdout(Stdio::null());
-            if quiet {
-                cmd.stderr(Stdio::piped());
-            } else {
-                cmd.stderr(Stdio::inherit());
-            }
-
-            let output = cmd.output().map_err(|e| VoxError::ContextUnavailable {
-                detail: format!("failed invoking curl for '{url}': {e}"),
-            })?;
-            if !output.status.success() {
-                let _ = fs::remove_file(&part_path);
-                let stderr_msg = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-                return Err(VoxError::ModelLoad {
-                    model_id: bundle.as_slug().to_owned(),
-                    detail: if stderr_msg.is_empty() {
-                        format!("curl failed downloading '{url}' ({})", output.status)
-                    } else {
-                        format!(
-                            "curl failed downloading '{url}' ({}): {stderr_msg}",
-                            output.status
-                        )
-                    },
-                });
-            }
-
-            let verified_size = match verify_bundle_file(&part_path, file_name, min_bytes) {
-                Ok(sz) => sz,
-                Err(err) => {
-                    let _ = fs::remove_file(&part_path);
-                    return Err(err);
-                }
-            };
+            let verified_size = curl_download_checked(
+                &url,
+                &part_path,
+                file_name,
+                min_bytes,
+                bundle.as_slug(),
+                quiet,
+            )?;
 
             fs::rename(&part_path, &staged_dest).map_err(|e| VoxError::ContextUnavailable {
                 detail: format!(
@@ -1993,6 +2062,59 @@ pub fn download_optional_model_bundle_from_mirror(
             })?;
             total_bytes = total_bytes.saturating_add(verified_size);
         }
+
+        if need_quantize_1_7b {
+            // Tencent/ncnn tools/modelwriter.h:692 signed-int32 ftell(bp) alignment overflow inserts a 1-byte pad at offset 2164644448 (>2 GiB), corrupting upstream ncnn_modelzoo qwen3_asr_1.7b_int8/qwen3_asr_decoder.ncnn.bin past gemm_151; fetch clean BF16 source and repair-quantize locally.
+            let bf16_base = format!("{trimmed_base}/qwen3_asr_1.7b");
+            let bf16_param = stage_dir.join(format!("bf16_decoder.ncnn.param.part.{pid}"));
+            let bf16_bin = stage_dir.join(format!("bf16_decoder.ncnn.bin.part.{pid}"));
+            let param_url = format!("{bf16_base}/qwen3_asr_decoder.ncnn.param");
+            let bin_url = format!("{bf16_base}/qwen3_asr_decoder.ncnn.bin");
+            if !quiet {
+                eprintln!(
+                    "[voxflow] downloading clean BF16 decoder {} -> local WQ801 INT8 repair",
+                    bin_url
+                );
+            }
+            let _ = curl_download_checked(
+                &param_url,
+                &bf16_param,
+                "qwen3_asr_decoder.ncnn.param",
+                50_000,
+                bundle.as_slug(),
+                quiet,
+            )?;
+            let _ = curl_download_checked(
+                &bin_url,
+                &bf16_bin,
+                "qwen3_asr_decoder.ncnn.bin",
+                2_700_000_000,
+                bundle.as_slug(),
+                quiet,
+            )?;
+            let out_param = stage_dir.join("qwen3_asr_decoder.ncnn.param");
+            let out_bin = stage_dir.join("qwen3_asr_decoder.ncnn.bin");
+            let quant_res = voxflow_asr::quantize_bf16_decoder_to_wq801(
+                &bf16_param,
+                &bf16_bin,
+                &out_param,
+                &out_bin,
+            );
+            let _ = fs::remove_file(&bf16_param);
+            let _ = fs::remove_file(&bf16_bin);
+            quant_res?;
+            let p_sz = verify_bundle_file(&out_param, "qwen3_asr_decoder.ncnn.param", 50_000)?;
+            let b_sz =
+                verify_bundle_file(&out_bin, "qwen3_asr_decoder.ncnn.bin", 1_400_000_000)?;
+            if !has_repaired_qwen3_asr_1_7b_decoder_tail(&out_bin) {
+                return Err(VoxError::ModelLoad {
+                    model_id: bundle.as_slug().to_owned(),
+                    detail: "repaired Qwen3-ASR-1.7B decoder tail signature mismatch".to_owned(),
+                });
+            }
+            total_bytes = total_bytes.saturating_add(p_sz).saturating_add(b_sz);
+        }
+
         Ok(total_bytes)
     })();
 
@@ -2156,20 +2278,21 @@ pub fn run_wav_ab_matrix(wav_path: &Path, app_id: Option<&str>) -> VoxResult<AbW
 
     let mut vad = NcnnSileroVad::from_profile(&profile)?;
     let mut sense_engine = NcnnSpeechEngine::sense_voice_only(profile.clone(), &bundles)?;
-    let mut zip_engine = NcnnSpeechEngine::zipformer_only(profile.clone(), &bundles)?;
     sense_engine.set_hotwords(&lexicon_entries)?;
-    zip_engine.set_hotwords(&lexicon_entries)?;
 
-    let mut asr_runs = vec![
-        (
-            AsrModelSelection::NcnnSenseVoiceInt8,
-            run_single_asr_pass(&mut sense_engine, &mut vad, &conditioned_pcm)?,
-        ),
-        (
+    let mut asr_runs = vec![(
+        AsrModelSelection::NcnnSenseVoiceInt8,
+        run_single_asr_pass(&mut sense_engine, &mut vad, &conditioned_pcm)?,
+    )];
+
+    if bundles.has_streaming_zipformer() {
+        let mut zip_engine = NcnnSpeechEngine::zipformer_only(profile.clone(), &bundles)?;
+        zip_engine.set_hotwords(&lexicon_entries)?;
+        asr_runs.push((
             AsrModelSelection::NcnnZipformerBilingual,
             run_single_asr_pass(&mut zip_engine, &mut vad, &conditioned_pcm)?,
-        ),
-    ];
+        ));
+    }
 
     for opt_asr in [
         AsrModelSelection::NcnnQwen3Asr0_6bInt8,

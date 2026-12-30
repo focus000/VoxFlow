@@ -1,7 +1,7 @@
 //! Linux Zero-Config Voice Input Method Daemon (`voxflow-linux-daemon`).
 //!
-//! Wires `voxflow-hw`, `voxflow-audio`, `voxflow-asr` (`ncnn` Silero VAD + StreamingZipformer +
-//! SenseVoiceSmall-INT8), `voxflow-ctx`, `voxflow-dict`, `voxflow-polish` (`FastPolishEngine`),
+//! Wires `voxflow-hw`, `voxflow-audio`, `voxflow-asr` (`ncnn` Silero VAD + non-streaming
+//! `SenseVoiceSmall-INT8` / `Qwen3-ASR`), `voxflow-ctx`, `voxflow-dict`, `voxflow-polish` (`FastPolishEngine`),
 //! `voxflow-bean` (Anker Soundcore Work `D3200` BLE GATT + Opus DSP), and `voxflow-core`
 //! (`VoxOrchestrator`) behind a Unix domain socket IPC server for `fcitx5-voxflow` and
 //! `ibus-voxflow`, paired with a non-activating Wayland `wlr-layer-shell` / X11 click-through
@@ -1466,15 +1466,17 @@ mod tests {
             QwenBackendSelection::Auto
         );
 
-        let switched_zip = send_cli_set_asr_model(
-            AsrModelSelection::NcnnZipformerBilingual,
-            Some(&sock_path),
-        )
-        .expect("live switch to zipformer");
-        assert_eq!(
-            switched_zip.overrides.asr_model,
+        let has_zipformer = models_dir
+            .join("streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.bin")
+            .is_file();
+        let target_asr = if has_zipformer {
             AsrModelSelection::NcnnZipformerBilingual
-        );
+        } else {
+            AsrModelSelection::NcnnSenseVoiceInt8
+        };
+        let switched_asr =
+            send_cli_set_asr_model(target_asr, Some(&sock_path)).expect("live switch asr");
+        assert_eq!(switched_asr.overrides.asr_model, target_asr);
 
         let switched_bypass =
             send_cli_set_qwen_mode(QwenPolishMode::BypassRaw, Some(&sock_path))
@@ -1527,10 +1529,7 @@ mod tests {
         let after_non_secure = query_debug_status(Some(&sock_path)).unwrap();
         assert_eq!(after_non_secure.recent_captures.len(), 1);
         let first_cap = &after_non_secure.recent_captures[0];
-        assert_eq!(
-            first_cap.asr_model,
-            AsrModelSelection::NcnnZipformerBilingual
-        );
+        assert_eq!(first_cap.asr_model, target_asr);
         assert_eq!(first_cap.qwen_mode, QwenPolishMode::BypassRaw);
         assert!(Path::new(&first_cap.wav_path).is_file());
         assert!(!first_cap.raw_transcript.trim().is_empty());
@@ -1585,7 +1584,7 @@ mod tests {
 
         let ab_report =
             evaluate_ab_wav(&zh_wav, Some("org.telegram.desktop")).expect("ab-wav matrix");
-        assert!(ab_report.entries.len() >= 4);
+        assert!(ab_report.entries.len() >= 2);
         for entry in &ab_report.entries {
             assert!(!entry.raw_transcript.trim().is_empty());
             assert!(!entry.polished_text.trim().is_empty());
@@ -1604,7 +1603,9 @@ mod tests {
         }
         let table = format_ab_wav_table(&ab_report);
         assert!(table.contains("SenseVoiceSmall-INT8"));
-        assert!(table.contains("StreamingZipformer-Bi"));
+        if has_zipformer {
+            assert!(table.contains("StreamingZipformer-Bi"));
+        }
         assert!(table.contains("Qwen Force On"));
         assert!(table.contains("Qwen SLM"));
 
@@ -1705,23 +1706,6 @@ mod tests {
         );
         assert!(ctrl.has_qwen_model());
 
-        let q2b_dir = fake_models.join("qwen3.5-2b-int8");
-        std::fs::create_dir_all(&q2b_dir).unwrap();
-        std::fs::write(
-            q2b_dir.join("qwen3.5_2b_decoder.ncnn.bin"),
-            b"sentinel-2b",
-        )
-        .unwrap();
-        assert_eq!(
-            preferred_auto_linux_qwen_backend(&fake_models),
-            Some(QwenBackendSelection::NcnnQwen35_2bInt8)
-        );
-        assert_eq!(
-            ctrl.resolved_qwen_backend(),
-            Some(QwenBackendSelection::NcnnQwen35_2bInt8),
-            "installing qwen3.5-2b-int8 must immediately upgrade Auto backend without restart"
-        );
-
         let q4b_dir = fake_models.join("qwen3.5-4b-int8");
         std::fs::create_dir_all(&q4b_dir).unwrap();
         std::fs::write(
@@ -1736,7 +1720,24 @@ mod tests {
         assert_eq!(
             ctrl.resolved_qwen_backend(),
             Some(QwenBackendSelection::NcnnQwen35_4bInt8),
-            "installing qwen3.5-4b-int8 must immediately upgrade Auto backend above 2B"
+            "installing qwen3.5-4b-int8 must immediately upgrade Auto backend above 0.6B"
+        );
+
+        let q2b_dir = fake_models.join("qwen3.5-2b-int8");
+        std::fs::create_dir_all(&q2b_dir).unwrap();
+        std::fs::write(
+            q2b_dir.join("qwen3.5_2b_decoder.ncnn.bin"),
+            b"sentinel-2b",
+        )
+        .unwrap();
+        assert_eq!(
+            preferred_auto_linux_qwen_backend(&fake_models),
+            Some(QwenBackendSelection::NcnnQwen35_2bInt8)
+        );
+        assert_eq!(
+            ctrl.resolved_qwen_backend(),
+            Some(QwenBackendSelection::NcnnQwen35_2bInt8),
+            "installing qwen3.5-2b-int8 must select the latency-Pareto 2B bundle for Auto"
         );
         assert_eq!(
             detect_installed_linux_qwen_backends(&fake_models),

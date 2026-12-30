@@ -620,20 +620,25 @@ fn measure_cold_startup(
     let silero_vad_cold_load_ms = t_vad.elapsed().as_secs_f64() * 1_000.0;
     drop(probe_vad);
 
-    let t_zf = Instant::now();
-    let probe_zf = SafeZipformer::load(
-        &bundle.zipformer_encoder_param,
-        &bundle.zipformer_encoder_bin,
-        &bundle.zipformer_decoder_param,
-        &bundle.zipformer_decoder_bin,
-        &bundle.zipformer_joiner_param,
-        &bundle.zipformer_joiner_bin,
-        &bundle.zipformer_tokens,
-        4,
-        stream_opt,
-    )?;
-    let streaming_zipformer_cold_load_ms = t_zf.elapsed().as_secs_f64() * 1_000.0;
-    drop(probe_zf);
+    let streaming_zipformer_cold_load_ms = if bundle.has_streaming_zipformer() {
+        let t_zf = Instant::now();
+        let probe_zf = SafeZipformer::load(
+            &bundle.zipformer_encoder_param,
+            &bundle.zipformer_encoder_bin,
+            &bundle.zipformer_decoder_param,
+            &bundle.zipformer_decoder_bin,
+            &bundle.zipformer_joiner_param,
+            &bundle.zipformer_joiner_bin,
+            &bundle.zipformer_tokens,
+            4,
+            stream_opt,
+        )?;
+        let elapsed = t_zf.elapsed().as_secs_f64() * 1_000.0;
+        drop(probe_zf);
+        elapsed
+    } else {
+        0.0
+    };
 
     let t_sv = Instant::now();
     let probe_sv = SafeSenseVoice::load(
@@ -892,7 +897,14 @@ pub fn run_e2e_audio(
     let iters = warm_iterations.max(5);
     let (caps, profile): (HardwareCapabilities, RuntimeProfile) = auto_profile()?;
     let microarch = HostMicroarchAudit::probe();
-    let bundle = ModelBundlePaths::auto_discover(&profile)?;
+    let workspace_models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+    let bundle = if std::env::var_os("VOXFLOW_MODELS_DIR").is_none()
+        && workspace_models.join("test-wavs/Obama.wav").is_file()
+    {
+        ModelBundlePaths::resolve(&workspace_models, &profile)
+    } else {
+        ModelBundlePaths::auto_discover(&profile)?
+    };
 
     let lexicon = UserLexicon::from_terms_and_screen_names(
         &[

@@ -95,21 +95,28 @@ pub fn run_hw_probe(probe_trials: usize) -> VoxResult<HwProbeReport> {
     let mut audited_specs: Vec<(&str, PathBuf)> = vec![
         ("silero_vad.param", bundle.silero_vad_param.clone()),
         ("silero_vad.bin", bundle.silero_vad_bin.clone()),
-        ("zipformer_encoder.param", bundle.zipformer_encoder_param.clone()),
-        ("zipformer_encoder.bin", bundle.zipformer_encoder_bin.clone()),
-        ("zipformer_decoder.param", bundle.zipformer_decoder_param.clone()),
-        ("zipformer_decoder.bin", bundle.zipformer_decoder_bin.clone()),
-        ("zipformer_joiner.param", bundle.zipformer_joiner_param.clone()),
-        ("zipformer_joiner.bin", bundle.zipformer_joiner_bin.clone()),
-        ("zipformer_tokens.txt", bundle.zipformer_tokens.clone()),
         ("sense_voice_int8.param", bundle.sense_voice_param.clone()),
         ("sense_voice_int8.bin", bundle.sense_voice_bin.clone()),
         ("sense_voice_tokens.txt", bundle.sense_voice_tokens.clone()),
     ];
+    if bundle.has_streaming_zipformer() {
+        audited_specs.extend([
+            ("zipformer_encoder.param", bundle.zipformer_encoder_param.clone()),
+            ("zipformer_encoder.bin", bundle.zipformer_encoder_bin.clone()),
+            ("zipformer_decoder.param", bundle.zipformer_decoder_param.clone()),
+            ("zipformer_decoder.bin", bundle.zipformer_decoder_bin.clone()),
+            ("zipformer_joiner.param", bundle.zipformer_joiner_param.clone()),
+            ("zipformer_joiner.bin", bundle.zipformer_joiner_bin.clone()),
+            ("zipformer_tokens.txt", bundle.zipformer_tokens.clone()),
+        ]);
+    }
     if bundle.has_qwen3_slm() {
+        audited_specs.push(("qwen3_model.json", bundle.qwen3_slm_dir.join("model.json")));
         audited_specs.push(("qwen3_decoder.param", bundle.qwen3_slm_dir.join("qwen3_decoder.ncnn.param")));
         audited_specs.push(("qwen3_decoder.bin", bundle.qwen3_slm_dir.join("qwen3_decoder.ncnn.bin")));
+        audited_specs.push(("qwen3_embed_token.param", bundle.qwen3_slm_dir.join("qwen3_embed_token.ncnn.param")));
         audited_specs.push(("qwen3_embed_token.bin", bundle.qwen3_slm_dir.join("qwen3_embed_token.ncnn.bin")));
+        audited_specs.push(("qwen3_proj_out.param", bundle.qwen3_slm_dir.join("qwen3_proj_out.ncnn.param")));
         audited_specs.push(("qwen3_vocab.txt", bundle.qwen3_slm_dir.join("vocab.txt")));
         audited_specs.push(("qwen3_merges.txt", bundle.qwen3_slm_dir.join("merges.txt")));
     }

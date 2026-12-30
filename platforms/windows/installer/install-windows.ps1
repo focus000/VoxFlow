@@ -68,13 +68,6 @@ $RequiredModelHashes = [ordered]@{
     "sense-voice-int8/model.ncnn.param"                            = "5360612cabac83b51426b036bf93aa5806e0d5ec15de20b57ae024e7b6a25bb7"
     "sense-voice-int8/model.ncnn.bin"                              = "e3f4f1059cfb94785cea3cff45a5119d02505ed0159ec23232c0be77de9023d0"
     "sense-voice-int8/tokens.txt"                                  = "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc"
-    "streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.param"  = "8025162b7d5042a4b06f3794fcd6bda7533eec65ce50533df7d8b0d91ff70887"
-    "streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.bin"    = "0d3678d99dbb821d127511552c5c8451319a24469c5e5fbd9da1f7084254240f"
-    "streaming-zipformer-small/decoder_jit_trace-pnnx.ncnn.param"  = "cb88f5894978fd3e85369d2f8ea55621809fceb2b5158243fb0cd025eb4f1aaf"
-    "streaming-zipformer-small/decoder_jit_trace-pnnx.ncnn.bin"    = "4d1bb6ff7176907da2d19f451ba5ac13d72b56c675c8c41abd6e2f35e99bd435"
-    "streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.param"   = "75f733e68e479904181fdcf48a6a717b2b0fecbd364413e73bd44f25828922ce"
-    "streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.bin"     = "2ee60ac939e61494ef3cacf2768e0d786ed7461e636664f078dd6829877b6377"
-    "streaming-zipformer-small/tokens.txt"                         = "a8e0e4ec53810e433789b54a5c0134a7eaa2ffca595a6334d54c00da858841d3"
     "qwen3-0.6b-int8/model.json"                                   = "33e433565ba3fb4982c8bf854e64f62952a6193ce94c26154f82bc1ae1ed6ee5"
     "qwen3-0.6b-int8/vocab.txt"                                    = "36c3749fd3c87e2402f612459b45ae4e6ce5488a3ecde47a8a3ea3ed3d5dda5a"
     "qwen3-0.6b-int8/merges.txt"                                   = "599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3"
@@ -216,10 +209,9 @@ function Install-UpstreamModelsFallback {
     New-Item -ItemType Directory -Path $dlTmp -Force | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $StageDir "silero-vad") -Force | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $StageDir "sense-voice-int8") -Force | Out-Null
-    New-Item -ItemType Directory -Path (Join-Path $StageDir "streaming-zipformer-small") -Force | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $StageDir "qwen3-0.6b-int8") -Force | Out-Null
 
-    Write-Host "Fetching quantized ncnn models from upstream sherpa-ncnn, HuggingFace, and ncnn modelzoo mirrors..."
+    Write-Host "Fetching quantized ncnn models from upstream sherpa-ncnn and ncnn modelzoo mirrors..."
     $sileroTar = Join-Path $dlTmp "silero.tar.bz2"
     Invoke-FileDownload -Url "https://github.com/k2-fsa/sherpa-ncnn/releases/download/models/sherpa-ncnn-silero-vad.tar.bz2" -Destination $sileroTar
     & tar.exe -xjf $sileroTar --strip-components=1 -C (Join-Path $StageDir "silero-vad")
@@ -232,20 +224,6 @@ function Install-UpstreamModelsFallback {
     $svTestWavs = Join-Path $StageDir "sense-voice-int8\test_wavs"
     if (Test-Path $svTestWavs) {
         Remove-Item -Recurse -Force $svTestWavs
-    }
-
-    $zfBase = "https://huggingface.co/csukuangfj/sherpa-ncnn-streaming-zipformer-small-bilingual-zh-en-2023-02-16/resolve/main"
-    $zfFiles = @(
-        "encoder_jit_trace-pnnx.ncnn.param",
-        "encoder_jit_trace-pnnx.ncnn.bin",
-        "decoder_jit_trace-pnnx.ncnn.param",
-        "decoder_jit_trace-pnnx.ncnn.bin",
-        "joiner_jit_trace-pnnx.ncnn.param",
-        "joiner_jit_trace-pnnx.ncnn.bin",
-        "tokens.txt"
-    )
-    foreach ($f in $zfFiles) {
-        Invoke-FileDownload -Url "$zfBase/$f" -Destination (Join-Path $StageDir "streaming-zipformer-small\$f")
     }
 
     $qwenBase = "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3_0.6b_int8"

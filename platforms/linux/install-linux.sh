@@ -27,13 +27,6 @@ REQUIRED_MODEL_HASHES=(
     "5360612cabac83b51426b036bf93aa5806e0d5ec15de20b57ae024e7b6a25bb7:sense-voice-int8/model.ncnn.param"
     "e3f4f1059cfb94785cea3cff45a5119d02505ed0159ec23232c0be77de9023d0:sense-voice-int8/model.ncnn.bin"
     "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc:sense-voice-int8/tokens.txt"
-    "8025162b7d5042a4b06f3794fcd6bda7533eec65ce50533df7d8b0d91ff70887:streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.param"
-    "0d3678d99dbb821d127511552c5c8451319a24469c5e5fbd9da1f7084254240f:streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.bin"
-    "cb88f5894978fd3e85369d2f8ea55621809fceb2b5158243fb0cd025eb4f1aaf:streaming-zipformer-small/decoder_jit_trace-pnnx.ncnn.param"
-    "4d1bb6ff7176907da2d19f451ba5ac13d72b56c675c8c41abd6e2f35e99bd435:streaming-zipformer-small/decoder_jit_trace-pnnx.ncnn.bin"
-    "75f733e68e479904181fdcf48a6a717b2b0fecbd364413e73bd44f25828922ce:streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.param"
-    "2ee60ac939e61494ef3cacf2768e0d786ed7461e636664f078dd6829877b6377:streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.bin"
-    "a8e0e4ec53810e433789b54a5c0134a7eaa2ffca595a6334d54c00da858841d3:streaming-zipformer-small/tokens.txt"
     "33e433565ba3fb4982c8bf854e64f62952a6193ce94c26154f82bc1ae1ed6ee5:qwen3-0.6b-int8/model.json"
     "36c3749fd3c87e2402f612459b45ae4e6ce5488a3ecde47a8a3ea3ed3d5dda5a:qwen3-0.6b-int8/vocab.txt"
     "599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3:qwen3-0.6b-int8/merges.txt"
@@ -338,9 +331,9 @@ download_upstream_models_fallback() {
     local stage_dir="$1"
     local dl_tmp="${stage_dir}.dl"
     rm -rf "${stage_dir}" "${dl_tmp}"
-    mkdir -p "${dl_tmp}" "${stage_dir}/silero-vad" "${stage_dir}/sense-voice-int8" "${stage_dir}/streaming-zipformer-small" "${stage_dir}/qwen3-0.6b-int8"
+    mkdir -p "${dl_tmp}" "${stage_dir}/silero-vad" "${stage_dir}/sense-voice-int8" "${stage_dir}/qwen3-0.6b-int8"
 
-    printf 'Fetching quantized ncnn models from upstream sherpa-ncnn, HuggingFace, and ncnn modelzoo mirrors...\n'
+    printf 'Fetching quantized ncnn models from upstream sherpa-ncnn and ncnn modelzoo mirrors...\n'
     curl -fL --retry 4 --retry-delay 2 --connect-timeout 20 \
         -o "${dl_tmp}/silero.tar.bz2" \
         "https://github.com/k2-fsa/sherpa-ncnn/releases/download/models/sherpa-ncnn-silero-vad.tar.bz2"
@@ -351,21 +344,6 @@ download_upstream_models_fallback() {
         "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2"
     tar -xjf "${dl_tmp}/sense-voice.tar.bz2" --strip-components=1 --exclude='*/test_wavs*' -C "${stage_dir}/sense-voice-int8"
     rm -rf "${stage_dir}/sense-voice-int8/test_wavs"
-
-    local zf_base="https://huggingface.co/csukuangfj/sherpa-ncnn-streaming-zipformer-small-bilingual-zh-en-2023-02-16/resolve/main"
-    local zf_file
-    for zf_file in \
-        encoder_jit_trace-pnnx.ncnn.param \
-        encoder_jit_trace-pnnx.ncnn.bin \
-        decoder_jit_trace-pnnx.ncnn.param \
-        decoder_jit_trace-pnnx.ncnn.bin \
-        joiner_jit_trace-pnnx.ncnn.param \
-        joiner_jit_trace-pnnx.ncnn.bin \
-        tokens.txt; do
-        curl -fL --retry 4 --retry-delay 2 --connect-timeout 20 \
-            -o "${stage_dir}/streaming-zipformer-small/${zf_file}" \
-            "${zf_base}/${zf_file}"
-    done
 
     local qwen_base="https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3_0.6b_int8"
     local qwen_file

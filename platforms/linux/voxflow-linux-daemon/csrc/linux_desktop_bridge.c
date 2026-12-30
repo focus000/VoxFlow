@@ -1054,7 +1054,7 @@ static void refresh_debug_inspector_widgets(bool repopulate_rows) {
         ver_buf,
         sizeof(ver_buf),
         "%s · Debug Inspector",
-        st->version_utf8[0] != '\0' ? st->version_utf8 : "VoxFlow v0.1.12"
+        st->version_utf8[0] != '\0' ? st->version_utf8 : "VoxFlow v0.1.13"
     );
     gtk_label_set_text(GTK_LABEL(g_desktop.debug_version_label), ver_buf);
 
@@ -1276,7 +1276,7 @@ static void ensure_debug_inspector_window_created(void) {
     gtk_container_add(GTK_CONTAINER(win), root);
 
     GtkWidget *header_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-    GtkWidget *ver_lbl = gtk_label_new("VoxFlow v0.1.12 · Debug Inspector");
+    GtkWidget *ver_lbl = gtk_label_new("VoxFlow v0.1.13 · Debug Inspector");
     gtk_widget_set_halign(ver_lbl, GTK_ALIGN_START);
     apply_label_bold(ver_lbl);
     GtkWidget *hw_lbl = gtk_label_new("");
@@ -1333,7 +1333,7 @@ static void ensure_debug_inspector_window_created(void) {
     gtk_widget_set_halign(asr_key, GTK_ALIGN_START);
     apply_label_bold(asr_key);
     GtkWidget *asr_combo = gtk_combo_box_text_new();
-    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(asr_combo), "auto", "Auto (Dual Zipformer + SenseVoiceSmall-INT8)");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(asr_combo), "auto", "Auto (Non-Streaming SenseVoiceSmall-INT8 + VAD)");
     gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(asr_combo), "ncnn-sense-voice-int8", "ncnn · SenseVoiceSmall-INT8");
     gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(asr_combo), "ncnn-zipformer-bilingual", "ncnn · Streaming Zipformer Bilingual");
     gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(asr_combo), "ncnn-qwen3-asr-0.6b-int8", "ncnn · Qwen3-ASR-0.6B-INT8 (Audio-LLM)");
@@ -2860,7 +2860,7 @@ int32_t vf_linux_hud_self_test(VfLinuxHudSelfTestReport *out_report) {
     dbg_st.case_battery_pct = 80;
     dbg_st.rms_dbfs = -22.5f;
     dbg_st.qwen_available = true;
-    snprintf(dbg_st.version_utf8, sizeof(dbg_st.version_utf8), "%s", "VoxFlow v0.1.12");
+    snprintf(dbg_st.version_utf8, sizeof(dbg_st.version_utf8), "%s", "VoxFlow v0.1.13");
     snprintf(dbg_st.hardware_utf8, sizeof(dbg_st.hardware_utf8), "%s", "SelfTest x86_64");
     snprintf(dbg_st.session_state_utf8, sizeof(dbg_st.session_state_utf8), "%s", "Idle");
     snprintf(dbg_st.audio_backend_utf8, sizeof(dbg_st.audio_backend_utf8), "%s", "closed_idle");

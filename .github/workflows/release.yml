@@ -110,7 +110,7 @@ jobs:
 
           LC_ALL=C tar -C models --exclude='sense-voice-int8/test_wavs' \
             --sort=name --mtime='UTC 2026-01-01' --owner=0 --group=0 --numeric-owner \
-            -cf - MANIFEST.json silero-vad streaming-zipformer-small sense-voice-int8 qwen3-0.6b-int8 \
+            -cf - MANIFEST.json silero-vad sense-voice-int8 qwen3-0.6b-int8 \
             | gzip -n -6 > "${OUT_DIR}/voxflow-models-ncnn-${VERSION}.tar.gz"
 
           LC_ALL=C tar -C models/coreml-ane \

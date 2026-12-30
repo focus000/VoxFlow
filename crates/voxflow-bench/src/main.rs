@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use std::process;
 
 use voxflow_bench::{
-    render_e2e_audio, render_eval_25, render_full_suite, render_hw_probe, render_statechart_stress,
-    run_e2e_audio, run_eval_25, run_full_suite, run_hw_probe, run_statechart_stress,
-    write_json_atomic,
+    render_e2e_audio, render_eval_25, render_full_suite, render_hw_probe, render_pareto_bench,
+    render_statechart_stress, run_e2e_audio, run_eval_25, run_full_suite, run_hw_probe,
+    run_pareto_bench, run_statechart_stress, write_json_atomic,
 };
 use voxflow_types::{VoxError, VoxResult};
 
@@ -16,6 +16,7 @@ enum Subcommand {
     HwProbe,
     Eval25,
     E2eAudio,
+    ParetoBench,
     StatechartStress,
     All,
 }
@@ -41,7 +42,7 @@ struct CliConfig {
 
 fn print_usage() {
     eprintln!(
-        "Usage: voxflow-bench [hw-probe | eval-25 | e2e-audio | statechart-stress | all] [OPTIONS]\n\
+        "Usage: voxflow-bench [hw-probe | eval-25 | e2e-audio | pareto-bench | statechart-stress | all] [OPTIONS]\n\
          \n\
          Options:\n\
          \x20 --json                   Print structured JSON to stdout\n\
@@ -87,6 +88,7 @@ fn parse_cli() -> VoxResult<Option<CliConfig>> {
             "hw-probe" if subcommand.is_none() => subcommand = Some(Subcommand::HwProbe),
             "eval-25" if subcommand.is_none() => subcommand = Some(Subcommand::Eval25),
             "e2e-audio" if subcommand.is_none() => subcommand = Some(Subcommand::E2eAudio),
+            "pareto-bench" if subcommand.is_none() => subcommand = Some(Subcommand::ParetoBench),
             "statechart-stress" if subcommand.is_none() => {
                 subcommand = Some(Subcommand::StatechartStress);
             }
@@ -185,6 +187,11 @@ fn run() -> VoxResult<()> {
         Subcommand::E2eAudio => {
             let rep = run_e2e_audio(cfg.audio_iters, cfg.extra_wav_dir.as_deref())?;
             let human = render_e2e_audio(&rep);
+            emit_output(&rep, &human, cfg.format, cfg.json_out.as_ref())?;
+        }
+        Subcommand::ParetoBench => {
+            let rep = run_pareto_bench(cfg.eval_iters)?;
+            let human = render_pareto_bench(&rep);
             emit_output(&rep, &human, cfg.format, cfg.json_out.as_ref())?;
         }
         Subcommand::StatechartStress => {

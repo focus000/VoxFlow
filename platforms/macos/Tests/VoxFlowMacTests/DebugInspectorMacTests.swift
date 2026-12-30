@@ -550,16 +550,36 @@ struct DebugInspectorMacTests {
         #expect(ncnnSenseVoiceEval.asrBackendUsed.contains("ncnn"))
         #expect(ncnnSenseVoiceEval.asrLatencyMs > 0.0)
 
-        let ncnnZipformerEval = runner.evaluateSamplesForDebug(
-            samples16k: clipSamples,
-            asrModelRaw: DebugASRModelChoice.ncnnZipformerBilingual.rawValue,
-            qwenModeRaw: DebugQwenPolishMode.bypassRaw.rawValue,
-            qwenBackendRaw: DebugQwenBackendChoice.auto.rawValue,
-            profileTag: VoxContextProfileTag.proseDocument.rawValue
-        )
-        #expect(ncnnZipformerEval.rawTranscript.lowercased().contains("thank"))
-        #expect(ncnnZipformerEval.finalText == ncnnZipformerEval.rawTranscript)
-        #expect(ncnnZipformerEval.asrBackendUsed.contains("Zipformer"))
+        if FileManager.default.fileExists(
+            atPath: modelsRoot.appendingPathComponent("streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.bin").path
+        ) {
+            let ncnnZipformerEval = runner.evaluateSamplesForDebug(
+                samples16k: clipSamples,
+                asrModelRaw: DebugASRModelChoice.ncnnZipformerBilingual.rawValue,
+                qwenModeRaw: DebugQwenPolishMode.bypassRaw.rawValue,
+                qwenBackendRaw: DebugQwenBackendChoice.auto.rawValue,
+                profileTag: VoxContextProfileTag.proseDocument.rawValue
+            )
+            #expect(ncnnZipformerEval.rawTranscript.lowercased().contains("thank"))
+            #expect(ncnnZipformerEval.finalText == ncnnZipformerEval.rawTranscript)
+            #expect(ncnnZipformerEval.asrBackendUsed.contains("Zipformer"))
+        }
+
+        if DebugCaptureStore.isOptionalBundleComplete(.qwen3Asr1_7BInt8, inRootDirectory: modelsRoot) {
+            let enWavURL = modelsRoot.appendingPathComponent("sense-voice-int8/test_wavs/en.wav", isDirectory: false)
+            if FileManager.default.fileExists(atPath: enWavURL.path) {
+                let enSamples = try DebugCaptureStore.readPCM16Mono16kWAV(from: enWavURL)
+                let qwen17Eval = runner.evaluateSamplesForDebug(
+                    samples16k: enSamples,
+                    asrModelRaw: DebugASRModelChoice.ncnnQwen3Asr1_7B.rawValue,
+                    qwenModeRaw: DebugQwenPolishMode.offDeterministic.rawValue,
+                    qwenBackendRaw: DebugQwenBackendChoice.auto.rawValue,
+                    profileTag: VoxContextProfileTag.proseDocument.rawValue
+                )
+                #expect(qwen17Eval.rawTranscript.lowercased().contains("tribal chief"))
+                #expect(qwen17Eval.asrBackendUsed.contains("Qwen3-ASR-1.7B"))
+            }
+        }
 
         #if arch(arm64)
         if CoreMLANERunner.hostHasNeuralEngineComputeDevice,

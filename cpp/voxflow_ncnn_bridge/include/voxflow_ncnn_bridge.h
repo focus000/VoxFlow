@@ -260,6 +260,14 @@ int32_t vf_qwen3_asr_create(
 /// Releases all resources owned by a `vf_qwen3_asr_handle_t`.
 void vf_qwen3_asr_destroy(vf_qwen3_asr_handle_t* handle);
 
+/// Sets optional dictionary hotword context (`UTF-8`) and language hint (`VF_LANG_*`) on `handle`.
+int32_t vf_qwen3_asr_set_context_hint(
+    vf_qwen3_asr_handle_t* handle,
+    const char* context_utf8,
+    size_t context_len,
+    int32_t language_id
+);
+
 /// Runs end-to-end multimodal `Qwen3-ASR` audio encoding and KV-cached greedy decoding on mono PCM samples.
 int32_t vf_qwen3_asr_decode(
     vf_qwen3_asr_handle_t* handle,
@@ -268,6 +276,24 @@ int32_t vf_qwen3_asr_decode(
     uint32_t sample_rate_hz,
     uint32_t max_new_tokens,
     vf_transcript_view_t* out_view
+);
+
+/// Runs `Qwen3-ASR` greedy decoding with an empty system prompt for context-free hotword echo verification.
+int32_t vf_qwen3_asr_decode_unbiased(
+    vf_qwen3_asr_handle_t* handle,
+    const float* pcm_samples,
+    size_t sample_count,
+    uint32_t sample_rate_hz,
+    uint32_t max_new_tokens,
+    vf_transcript_view_t* out_view
+);
+
+/// Repairs upstream `pnnx` 2-GiB 1-byte signed-int padding and quantizes a BF16 `ncnn` decoder to `18=801` INT8.
+int32_t vf_ncnn_quantize_bf16_decoder_to_wq801(
+    const char* in_param_path,
+    const char* in_bf16_bin_path,
+    const char* out_param_path,
+    const char* out_wq801_bin_path
 );
 
 typedef struct vf_slm_handle vf_slm_handle_t;

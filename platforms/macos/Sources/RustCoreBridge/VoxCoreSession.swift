@@ -502,6 +502,24 @@ public final class VoxCoreSession: @unchecked Sendable {
         }
     }
 
+    /// Quantizes an upstream BF16 `ncnn` decoder (`inParamURL`, `inBinURL`) into 64-element block `WQ801` (`18=801`) INT8 (`outParamURL`, `outBinURL`), repairing upstream `Tencent/ncnn` `tools/modelwriter.h:692` 2-GiB 1-byte signed-int alignment overflow in `qwen3_asr_1.7b`.
+    public static func quantizeBf16DecoderToWq801(
+        inParamURL: URL,
+        inBinURL: URL,
+        outParamURL: URL,
+        outBinURL: URL
+    ) -> Bool {
+        inParamURL.path.withCString { inP in
+            inBinURL.path.withCString { inB in
+                outParamURL.path.withCString { outP in
+                    outBinURL.path.withCString { outB in
+                        vf_ncnn_quantize_bf16_to_wq801(inP, inB, outP, outB) == VoxFFIStatus.ok.rawValue
+                    }
+                }
+            }
+        }
+    }
+
     private static func withOptionalCString<T>(
         _ value: String?,
         _ body: (UnsafePointer<CChar>?) -> T

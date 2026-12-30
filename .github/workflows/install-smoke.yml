@@ -55,7 +55,6 @@ jobs:
           lipo -archs "/Library/Input Methods/VoxFlow.app/Contents/MacOS/VoxFlowMac" | grep -q "x86_64"
           test -s "${HOME}/Library/Application Support/VoxFlow/models/sense-voice-int8/model.ncnn.bin"
           test -s "${HOME}/Library/Application Support/VoxFlow/models/silero-vad/silero.ncnn.bin"
-          test -s "${HOME}/Library/Application Support/VoxFlow/models/streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.bin"
           test -s "${HOME}/Library/Application Support/VoxFlow/models/qwen3-0.6b-int8/qwen3_decoder.ncnn.bin"
           test ! -d "${HOME}/Library/Application Support/VoxFlow/CoreMLModels"
           INSTALLED="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "/Library/Input Methods/VoxFlow.app/Contents/Info.plist")"
@@ -180,7 +179,6 @@ jobs:
           /usr/bin/voxflow-linux-daemon --status | tee /tmp/vf-status.txt
           grep -F "VoxFlow Linux Daemon ${VOXFLOW_TAG}" /tmp/vf-status.txt
           test -s "${HOME}/.local/share/voxflow/models/sense-voice-int8/model.ncnn.bin"
-          test -s "${HOME}/.local/share/voxflow/models/streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.bin"
           test -s "${HOME}/.local/share/voxflow/models/qwen3-0.6b-int8/qwen3_decoder.ncnn.bin"
 
       - name: Rerun .deb install in place
@@ -248,7 +246,6 @@ jobs:
             "bin\voxflow_tsf.dll",
             "models\silero-vad\silero.ncnn.bin",
             "models\sense-voice-int8\model.ncnn.bin",
-            "models\streaming-zipformer-small\encoder_jit_trace-pnnx.ncnn.bin",
             "models\qwen3-0.6b-int8\qwen3_decoder.ncnn.bin"
           )) {
             $p = Join-Path $root $rel

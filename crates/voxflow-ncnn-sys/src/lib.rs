@@ -354,6 +354,12 @@ pub mod ffi {
             out_handle: *mut *mut VfQwen3AsrHandle,
         ) -> i32;
         pub fn vf_qwen3_asr_destroy(handle: *mut VfQwen3AsrHandle);
+        pub fn vf_qwen3_asr_set_context_hint(
+            handle: *mut VfQwen3AsrHandle,
+            context_utf8: *const c_char,
+            context_len: usize,
+            language_id: i32,
+        ) -> i32;
         pub fn vf_qwen3_asr_decode(
             handle: *mut VfQwen3AsrHandle,
             pcm_samples: *const f32,
@@ -361,6 +367,20 @@ pub mod ffi {
             sample_rate_hz: u32,
             max_new_tokens: u32,
             out_view: *mut VfTranscriptView,
+        ) -> i32;
+        pub fn vf_qwen3_asr_decode_unbiased(
+            handle: *mut VfQwen3AsrHandle,
+            pcm_samples: *const f32,
+            sample_count: usize,
+            sample_rate_hz: u32,
+            max_new_tokens: u32,
+            out_view: *mut VfTranscriptView,
+        ) -> i32;
+        pub fn vf_ncnn_quantize_bf16_decoder_to_wq801(
+            in_param_path: *const c_char,
+            in_bf16_bin_path: *const c_char,
+            out_param_path: *const c_char,
+            out_wq801_bin_path: *const c_char,
         ) -> i32;
 
         pub fn vf_slm_create(
@@ -1134,6 +1154,41 @@ impl SafeQwen3Asr {
         }
     }
 
+    /// Configures optional dictionary hotwords (`context`) and language hint (`VF_LANG_*`) on `Qwen3-ASR`.
+    pub fn set_context_hint(&mut self, context: &str, language_id: i32) -> VoxResult<()> {
+        #[cfg(not(target_os = "ios"))]
+        {
+            let ctx_ptr = if context.is_empty() {
+                std::ptr::null()
+            } else {
+                context.as_ptr().cast::<c_char>()
+            };
+            let rc = unsafe {
+                ffi::vf_qwen3_asr_set_context_hint(
+                    self.ptr.as_ptr(),
+                    ctx_ptr,
+                    context.len(),
+                    language_id,
+                )
+            };
+            if rc != VF_NCNN_STATUS_OK {
+                return Err(VoxError::Inference {
+                    stage: "qwen3_asr_set_context_hint",
+                    detail: last_bridge_error(),
+                });
+            }
+            Ok(())
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let _ = (context, language_id);
+            Err(VoxError::Inference {
+                stage: "qwen3_asr_set_context_hint",
+                detail: last_bridge_error(),
+            })
+        }
+    }
+
     /// Decodes a complete mono PCM utterance using `Qwen3-ASR` mel + conv + audio transformer + KV-cached text decoder.
     pub fn decode(
         &mut self,
@@ -1175,6 +1230,88 @@ impl SafeQwen3Asr {
                 detail: last_bridge_error(),
             })
         }
+    }
+
+    /// Decodes a complete mono PCM utterance without dictionary system-prompt context for hotword echo verification.
+    pub fn decode_unbiased(
+        &mut self,
+        pcm: &[f32],
+        sample_rate_hz: u32,
+        max_new_tokens: u32,
+    ) -> VoxResult<DecodedTranscript> {
+        #[cfg(not(target_os = "ios"))]
+        {
+            let mut view = ffi::VfTranscriptView::default();
+            let pcm_ptr = if pcm.is_empty() {
+                std::ptr::null()
+            } else {
+                pcm.as_ptr()
+            };
+            let rc = unsafe {
+                ffi::vf_qwen3_asr_decode_unbiased(
+                    self.ptr.as_ptr(),
+                    pcm_ptr,
+                    pcm.len(),
+                    sample_rate_hz,
+                    max_new_tokens,
+                    &mut view,
+                )
+            };
+            if rc != VF_NCNN_STATUS_OK {
+                return Err(VoxError::Inference {
+                    stage: "qwen3_asr_decode_unbiased",
+                    detail: last_bridge_error(),
+                });
+            }
+            Ok(unsafe { copy_transcript_view(&view) })
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let _ = (pcm, sample_rate_hz, max_new_tokens);
+            Err(VoxError::Inference {
+                stage: "qwen3_asr_decode_unbiased",
+                detail: last_bridge_error(),
+            })
+        }
+    }
+}
+
+/// Repairs upstream `pnnx` 2-GiB 1-byte padding and quantizes a BF16 `ncnn` decoder to `18=801` INT8.
+pub fn quantize_bf16_decoder_to_wq801(
+    in_param: &Path,
+    in_bf16_bin: &Path,
+    out_param: &Path,
+    out_wq801_bin: &Path,
+) -> VoxResult<()> {
+    let c_in_p = path_to_cstring(in_param, "in_param")?;
+    let c_in_b = path_to_cstring(in_bf16_bin, "in_bf16_bin")?;
+    let c_out_p = path_to_cstring(out_param, "out_param")?;
+    let c_out_b = path_to_cstring(out_wq801_bin, "out_wq801_bin")?;
+    #[cfg(not(target_os = "ios"))]
+    {
+        let rc = unsafe {
+            ffi::vf_ncnn_quantize_bf16_decoder_to_wq801(
+                c_in_p.as_ptr(),
+                c_in_b.as_ptr(),
+                c_out_p.as_ptr(),
+                c_out_b.as_ptr(),
+            )
+        };
+        if rc != VF_NCNN_STATUS_OK {
+            return Err(VoxError::ModelLoad {
+                model_id: "qwen3-asr-1.7b-wq801".to_owned(),
+                detail: last_bridge_error(),
+            });
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (c_in_p, c_in_b, c_out_p, c_out_b);
+        Err(VoxError::ModelLoad {
+            model_id: "qwen3-asr-1.7b-wq801".to_owned(),
+            detail: last_bridge_error(),
+        })
     }
 }
 

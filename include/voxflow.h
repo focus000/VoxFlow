@@ -398,7 +398,7 @@ int32_t vf_session_pop_observation_json(
     size_t *out_written
 );
 
-/** Opaque handle owning a local multilingual `Silero VAD + Bilingual Zipformer + SenseVoiceSmall` engine. */
+/** Opaque handle owning a local multilingual `Silero VAD + SenseVoiceSmall-INT8 / Qwen3-ASR` engine. */
 typedef struct VfMultilingualAsrHandle VfMultilingualAsrHandle;
 
 /** Creates a zero-config multilingual ASR engine from `models_dir_utf8` (auto-discovers when `NULL` or empty). */
@@ -419,10 +419,10 @@ int32_t vf_multilingual_asr_vad_prob(
     float *out_speech_prob
 );
 
-/** Resets streaming Zipformer encoder/decoder state, Silero VAD state, and utterance PCM buffers. */
+/** Resets Silero VAD state, non-streaming VAD pause-piece buffers, and optional streaming Zipformer state. */
 int32_t vf_multilingual_asr_reset(VfMultilingualAsrHandle *handle);
 
-/** Pushes mono PCM Float32 audio into Bilingual Streaming Zipformer + VAD and writes partial UTF-8 text. */
+/** Pushes mono PCM Float32 audio into the active ASR engine (`""` partial for non-streaming recognizers; live partial only when optional `StreamingZipformer` is selected). */
 int32_t vf_multilingual_asr_push_pcm(
     VfMultilingualAsrHandle *handle,
     const float *pcm_f32,
@@ -725,6 +725,14 @@ int32_t vf_ncnn_polish_preview_with_backend(
     size_t *out_written,
     uint32_t *out_tier_tag,
     uint64_t *out_latency_ms
+);
+
+/** Repairs upstream `Tencent/ncnn` 2-GiB 1-byte signed-int alignment overflow and quantizes a BF16 `ncnn` decoder to 64-element block `WQ801` (`18=801`) INT8. */
+int32_t vf_ncnn_quantize_bf16_to_wq801(
+    const char *in_param_utf8,
+    const char *in_bf16_bin_utf8,
+    const char *out_param_utf8,
+    const char *out_wq801_bin_utf8
 );
 
 #ifdef __cplusplus

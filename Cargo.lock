@@ -1106,7 +1106,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "voxflow-asr"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "voxflow-hw",
  "voxflow-ncnn-sys",
@@ -1116,7 +1116,7 @@ dependencies = [
 
 [[package]]
 name = "voxflow-audio"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "cpal",
  "voxflow-types",
@@ -1124,7 +1124,7 @@ dependencies = [
 
 [[package]]
 name = "voxflow-bean"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "aes",
  "ctr",
@@ -1144,7 +1144,7 @@ dependencies = [
 
 [[package]]
 name = "voxflow-bench"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "serde",
  "serde_json",
@@ -1161,7 +1161,7 @@ dependencies = [
 
 [[package]]
 name = "voxflow-core"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "serde",
  "voxflow-types",
@@ -1169,14 +1169,14 @@ dependencies = [
 
 [[package]]
 name = "voxflow-ctx"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "voxflow-types",
 ]
 
 [[package]]
 name = "voxflow-dict"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "serde",
  "serde_json",
@@ -1185,7 +1185,7 @@ dependencies = [
 
 [[package]]
 name = "voxflow-ffi"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "serde_json",
  "voxflow-asr",
@@ -1200,7 +1200,7 @@ dependencies = [
 
 [[package]]
 name = "voxflow-hw"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "voxflow-ncnn-sys",
  "voxflow-types",
@@ -1208,7 +1208,7 @@ dependencies = [
 
 [[package]]
 name = "voxflow-linux-daemon"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "cc",
  "libc",
@@ -1229,14 +1229,14 @@ dependencies = [
 
 [[package]]
 name = "voxflow-ncnn-sys"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "voxflow-types",
 ]
 
 [[package]]
 name = "voxflow-polish"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "serde",
  "serde_json",
@@ -1247,7 +1247,7 @@ dependencies = [
 
 [[package]]
 name = "voxflow-types"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "serde",
  "serde_json",

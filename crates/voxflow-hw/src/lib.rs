@@ -219,7 +219,7 @@ pub fn select_runtime_profile_with_options(
                     use_mapped_model_loading: true,
                     enable_tier2_tagger: true,
                     enable_tier3_slm: true,
-                    streaming_model_id: "parakeet-eou-120m-coreml".to_owned(),
+                    streaming_model_id: String::new(),
                     final_model_id: if use_int8 {
                         "sense-voice-small-coreml".to_owned()
                     } else {
@@ -248,7 +248,7 @@ pub fn select_runtime_profile_with_options(
                 use_mapped_model_loading: true,
                 enable_tier2_tagger: true,
                 enable_tier3_slm: allow_slm,
-                streaming_model_id: "parakeet-eou-120m-coreml".to_owned(),
+                streaming_model_id: String::new(),
                 final_model_id: if use_int8 {
                     "sense-voice-small-coreml".to_owned()
                 } else {
@@ -292,7 +292,7 @@ pub fn select_runtime_profile_with_options(
             use_mapped_model_loading: true,
             enable_tier2_tagger: true,
             enable_tier3_slm: true,
-            streaming_model_id: "streaming-zipformer-bilingual".to_owned(),
+            streaming_model_id: String::new(),
             final_model_id: "sense-voice-fp16".to_owned(),
             slm_model_id: Some("qwen3-0.6b-int8".to_owned()),
         };
@@ -325,7 +325,7 @@ pub fn select_runtime_profile_with_options(
             use_mapped_model_loading: true,
             enable_tier2_tagger: true,
             enable_tier3_slm: true,
-            streaming_model_id: "streaming-zipformer-small".to_owned(),
+            streaming_model_id: String::new(),
             final_model_id: "sense-voice-int8".to_owned(),
             slm_model_id: Some("qwen3-0.6b-int8".to_owned()),
         };
@@ -353,7 +353,7 @@ pub fn select_runtime_profile_with_options(
                 use_mapped_model_loading: true,
                 enable_tier2_tagger: true,
                 enable_tier3_slm: true,
-                streaming_model_id: "streaming-zipformer-small".to_owned(),
+                streaming_model_id: String::new(),
                 final_model_id: "sense-voice-int8".to_owned(),
                 slm_model_id: Some("qwen3-0.6b-int8".to_owned()),
             };
@@ -378,8 +378,8 @@ pub fn select_runtime_profile_with_options(
             use_mapped_model_loading: true,
             enable_tier2_tagger: false,
             enable_tier3_slm: false,
-            streaming_model_id: "streaming-zipformer-small".to_owned(),
-            final_model_id: "streaming-zipformer-small".to_owned(),
+            streaming_model_id: String::new(),
+            final_model_id: "sense-voice-int8".to_owned(),
             slm_model_id: None,
         };
     }
@@ -402,7 +402,7 @@ pub fn select_runtime_profile_with_options(
             use_mapped_model_loading: true,
             enable_tier2_tagger: true,
             enable_tier3_slm: allow_slm,
-            streaming_model_id: "streaming-zipformer-small".to_owned(),
+            streaming_model_id: String::new(),
             final_model_id: "sense-voice-int8".to_owned(),
             slm_model_id: allow_slm.then(|| "qwen3-0.6b-int8".to_owned()),
         };
@@ -422,7 +422,7 @@ pub fn select_runtime_profile_with_options(
             use_mapped_model_loading: true,
             enable_tier2_tagger: true,
             enable_tier3_slm: false,
-            streaming_model_id: "streaming-zipformer-small".to_owned(),
+            streaming_model_id: String::new(),
             final_model_id: "sense-voice-int8".to_owned(),
             slm_model_id: None,
         };
@@ -442,8 +442,8 @@ pub fn select_runtime_profile_with_options(
         use_mapped_model_loading: true,
         enable_tier2_tagger: false,
         enable_tier3_slm: false,
-        streaming_model_id: "streaming-zipformer-small".to_owned(),
-        final_model_id: "streaming-zipformer-small".to_owned(),
+        streaming_model_id: String::new(),
+        final_model_id: "sense-voice-int8".to_owned(),
         slm_model_id: None,
     }
 }
@@ -668,12 +668,13 @@ impl ModelBundlePaths {
             models_root.join("sense-voice-int8")
         };
 
-        let preferred_zf = models_root.join(&profile.streaming_model_id);
-        let zf_dir = if preferred_zf
-            .join("encoder_jit_trace-pnnx.ncnn.param")
-            .is_file()
+        let zf_dir = if !profile.streaming_model_id.is_empty()
+            && models_root
+                .join(&profile.streaming_model_id)
+                .join("encoder_jit_trace-pnnx.ncnn.param")
+                .is_file()
         {
-            preferred_zf
+            models_root.join(&profile.streaming_model_id)
         } else {
             models_root.join("streaming-zipformer-small")
         };
@@ -701,6 +702,17 @@ impl ModelBundlePaths {
             zipformer_tokens: zf_dir.join("tokens.txt"),
             qwen3_slm_dir,
         }
+    }
+
+    /// Returns `true` when all optional `StreamingZipformer` `ncnn` files exist on disk.
+    pub fn has_streaming_zipformer(&self) -> bool {
+        self.zipformer_encoder_param.is_file()
+            && self.zipformer_encoder_bin.is_file()
+            && self.zipformer_decoder_param.is_file()
+            && self.zipformer_decoder_bin.is_file()
+            && self.zipformer_joiner_param.is_file()
+            && self.zipformer_joiner_bin.is_file()
+            && self.zipformer_tokens.is_file()
     }
 
     /// Returns `true` when all required `Qwen3-0.6B-INT8` `ncnn` files exist on disk.
@@ -951,7 +963,8 @@ mod tests {
         let p_e = RuntimeProfile::auto_select_with_options(&tier_e, false);
         assert_eq!(p_e.tier, HardwareTier::ELowResourceCpu);
         assert!(!p_e.enable_tier2_tagger);
-        assert_eq!(p_e.final_model_id, "streaming-zipformer-small");
+        assert!(p_e.streaming_model_id.is_empty());
+        assert_eq!(p_e.final_model_id, "sense-voice-int8");
     }
 
     #[test]
@@ -964,9 +977,6 @@ mod tests {
         assert!(bundles.sense_voice_param.is_file());
         assert!(bundles.sense_voice_bin.is_file());
         assert!(bundles.sense_voice_tokens.is_file());
-        assert!(bundles.zipformer_encoder_param.is_file());
-        assert!(bundles.zipformer_encoder_bin.is_file());
-        assert!(bundles.zipformer_tokens.is_file());
     }
 
     #[test]

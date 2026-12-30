@@ -575,6 +575,9 @@ public:
             return m;
         }
         if (type == 8 && w == constant_k_ * constant_n_) {
+            if (m.refcount == nullptr) {
+                m = m.clone();
+            }
             b_data_ = m;
         } else if (type == 1 && !scales_checked_ && w == block_count_ * constant_n_) {
             scales_checked_ = true;
@@ -587,9 +590,6 @@ public:
                         if (!cloned_for_write) {
                             if (m.refcount == nullptr) {
                                 m = m.clone();
-                            }
-                            if (!b_data_.empty() && b_data_.refcount == nullptr) {
-                                b_data_ = b_data_.clone();
                             }
                             scales = static_cast<float*>(m.data);
                             cloned_for_write = true;

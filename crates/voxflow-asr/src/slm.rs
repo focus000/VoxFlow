@@ -59,20 +59,15 @@ impl NcnnSlmRewriter {
         }
     }
 
-    /// Auto-discovers `models/qwen3-0.6b-int8` for `profile` when present on disk.
+    /// Auto-discovers the latency-accuracy Pareto-optimal installed `ncnn` SLM (`Qwen3.5-2B-INT8` > `Qwen3.5-4B-INT8` > `Qwen3-0.6B-INT8`) for `profile`.
     pub fn from_profile(profile: &RuntimeProfile) -> Option<Arc<Self>> {
         let bundles = ModelBundlePaths::auto_discover(profile).ok()?;
         Self::from_bundle(profile, &bundles)
     }
 
-    /// Resolves `qwen3-0.6b-int8` from an already-discovered [`ModelBundlePaths`].
+    /// Resolves the latency-accuracy Pareto-optimal installed `ncnn` SLM (`Qwen3.5-2B-INT8` > `Qwen3.5-4B-INT8` > `Qwen3-0.6B-INT8`) from `bundles`.
     pub fn from_bundle(profile: &RuntimeProfile, bundles: &ModelBundlePaths) -> Option<Arc<Self>> {
-        if !bundles.has_qwen3_slm() {
-            return None;
-        }
-        let mut opt = ExecOptions::for_batch_final(profile);
-        opt.use_vulkan_compute = false;
-        Some(Arc::new(Self::new(bundles.qwen3_slm_dir.clone(), opt)))
+        Self::from_models_dir_for_backend(profile, &bundles.models_root, QwenBackendSelection::Auto)
     }
 
     /// Resolves the requested `ncnn` SLM bundle (`0.6B`, `2B`, or `4B`) under `models_dir` for `backend`.
@@ -105,12 +100,12 @@ impl NcnnSlmRewriter {
                 Some(Arc::new(Self::new(bundles.qwen35_4b_slm_dir(), opt)))
             }
             QwenBackendSelection::Auto => {
-                if bundles.has_qwen3_slm() {
-                    Some(Arc::new(Self::new(bundles.qwen3_slm_dir, opt)))
-                } else if bundles.has_qwen35_2b_slm() {
+                if bundles.has_qwen35_2b_slm() {
                     Some(Arc::new(Self::new(bundles.qwen35_2b_slm_dir(), opt)))
                 } else if bundles.has_qwen35_4b_slm() {
                     Some(Arc::new(Self::new(bundles.qwen35_4b_slm_dir(), opt)))
+                } else if bundles.has_qwen3_slm() {
+                    Some(Arc::new(Self::new(bundles.qwen3_slm_dir, opt)))
                 } else {
                     None
                 }
@@ -207,7 +202,7 @@ impl Tier3SlmRewriter for NcnnSlmRewriter {
     }
 }
 
-/// Builds a [`FastPolishEngine`] wired with [`NcnnSlmRewriter`] whenever `qwen3-0.6b-int8` exists on disk.
+/// Builds a [`FastPolishEngine`] wired with [`NcnnSlmRewriter`] whenever an `ncnn` Qwen SLM bundle is installed on disk.
 pub fn build_local_polish_engine(profile: &RuntimeProfile) -> FastPolishEngine {
     if let Some(rewriter) = NcnnSlmRewriter::from_profile(profile) {
         FastPolishEngine::with_slm_hook(rewriter)
@@ -261,6 +256,7 @@ mod tests {
             )
             .is_none()
         );
+        bundles.models_root = PathBuf::from("/nonexistent");
         bundles.qwen3_slm_dir = PathBuf::from("/nonexistent/qwen3-0.6b-int8");
         assert!(NcnnSlmRewriter::from_bundle(&profile, &bundles).is_none());
     }

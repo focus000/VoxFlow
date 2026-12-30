@@ -209,7 +209,11 @@ public final class CoreMLANERunner: @unchecked Sendable {
     public static let senseVoiceMinWaveformSamples = 3_200
     public static let senseVoiceMaxWaveformSamples = 480_000
     public static let senseVoiceStreamingMinStepSamples = 4_800
-    public static let senseVoiceStreamingTrailingWindowSamples = 120_000
+    public static let nonStreamingNaturalCutSamples16k = 14 * 16_000
+    public static let nonStreamingPauseCutSamples16k = 6_144
+    public static let nonStreamingHardMaxSamples16k = 26 * 16_000
+    public static let nonStreamingValleySearchStartSamples16k = 18 * 16_000
+    public static let nonStreamingValleyWindowSamples16k = 1_536
     public static let senseVoiceWarmupBucketFrames = 128
     public static let senseVoiceMaxANEBucketFrames = 1_024
     public static let senseVoiceDefaultBuckets: [Int] = [128, 256, 512, 1_024]
@@ -257,13 +261,6 @@ public final class CoreMLANERunner: @unchecked Sendable {
         "sense-voice-int8/model.ncnn.param",
         "sense-voice-int8/model.ncnn.bin",
         "sense-voice-int8/tokens.txt",
-        "streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.param",
-        "streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.bin",
-        "streaming-zipformer-small/decoder_jit_trace-pnnx.ncnn.param",
-        "streaming-zipformer-small/decoder_jit_trace-pnnx.ncnn.bin",
-        "streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.param",
-        "streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.bin",
-        "streaming-zipformer-small/tokens.txt",
         "qwen3-0.6b-int8/model.json",
         "qwen3-0.6b-int8/vocab.txt",
         "qwen3-0.6b-int8/merges.txt",
@@ -495,7 +492,8 @@ public final class CoreMLANERunner: @unchecked Sendable {
 
     private var accumulatedSegmentPCM: [Float] = []
     private var pendingStreamingPCM: [Float] = []
-    private var samplesAtLastPartialPass: Int = 0
+    private var completedPieceTranscripts: [String] = []
+    private var trailingSilenceSamples16k: Int = 0
     private var lastSpeechSampleCount: Int = 0
     private var segmentHasSpeechEnergy: Bool = false
     private var latestPartialText: String = ""
@@ -639,15 +637,50 @@ public final class CoreMLANERunner: @unchecked Sendable {
         return try await inspectANEComputePlan(contentsOf: compiledModelURL, configuration: config)
     }
 
+    /// Purges the current process's `com.apple.e5rt.e5bundlecache` directory under `~/Library/Caches` when Apple's `E5RT` compiler hits a truncated cached `.e5bundle`.
+    public static func purgeCurrentProcessE5BundleCache() {
+        guard let cachesRoot = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+            return
+        }
+        let processName = ProcessInfo.processInfo.processName
+        let bundleID = Bundle.main.bundleIdentifier
+        var candidateDirs: [URL] = [
+            cachesRoot.appendingPathComponent("com.apple.e5rt.e5bundlecache", isDirectory: true),
+            cachesRoot
+                .appendingPathComponent(processName, isDirectory: true)
+                .appendingPathComponent("com.apple.e5rt.e5bundlecache", isDirectory: true)
+        ]
+        if let bundleID, !bundleID.isEmpty {
+            candidateDirs.append(
+                cachesRoot
+                    .appendingPathComponent(bundleID, isDirectory: true)
+                    .appendingPathComponent("com.apple.e5rt.e5bundlecache", isDirectory: true)
+            )
+        }
+        for dir in candidateDirs where FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.removeItem(at: dir)
+        }
+    }
+
     /// Inspects `MLComputePlan` for a compiled `.mlmodelc` bundle and counts operations whose preferred compute device is `.neuralEngine`.
     public static func inspectANEComputePlan(
         contentsOf compiledModelURL: URL,
         configuration: MLModelConfiguration
     ) async throws -> (aneOpCount: Int, totalOpCount: Int) {
-        let computePlan = try await MLComputePlan.load(
-            contentsOf: compiledModelURL,
-            configuration: configuration
-        )
+        let computePlan: MLComputePlan
+        do {
+            computePlan = try await MLComputePlan.load(
+                contentsOf: compiledModelURL,
+                configuration: configuration
+            )
+        } catch {
+            // CoreML E5RT caches compiled .e5bundle segmentation analytics per process under ~/Library/Caches/<proc>/com.apple.e5rt.e5bundlecache; purge and retry once if a stale entry throws Code=0.
+            purgeCurrentProcessE5BundleCache()
+            computePlan = try await MLComputePlan.load(
+                contentsOf: compiledModelURL,
+                configuration: configuration
+            )
+        }
         let fnName = configuration.functionName ?? "main"
         guard case let .program(program) = computePlan.modelStructure,
               let targetFunction = program.functions[fnName] ?? program.functions["main"] ?? program.functions.values.first
@@ -667,7 +700,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
         return (aneOpCount, totalOpCount)
     }
 
-    /// Verifies that all required `ncnn` VAD, SenseVoiceSmall-INT8, Streaming Zipformer, and Qwen3-0.6B-INT8 files exist and are non-empty.
+    /// Verifies that all required base `ncnn` Silero VAD, SenseVoiceSmall-INT8, and Qwen3-0.6B-INT8 files exist and are non-empty.
     public static func hasCompleteNcnnBundle(at directory: URL) -> Bool {
         let fm = FileManager.default
         for rel in requiredNcnnRelativeFiles {
@@ -682,7 +715,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
         return true
     }
 
-    /// Verifies that `ncnn` Silero VAD, SenseVoiceSmall-INT8, and Streaming Zipformer ASR files exist and are non-empty.
+    /// Verifies that base `ncnn` Silero VAD and SenseVoiceSmall-INT8 ASR files exist and are non-empty.
     public static func hasCompleteNcnnASRBundle(at directory: URL) -> Bool {
         let fm = FileManager.default
         for rel in requiredNcnnRelativeFiles where !rel.hasPrefix("qwen3-0.6b-int8/") {
@@ -1114,7 +1147,8 @@ public final class CoreMLANERunner: @unchecked Sendable {
             activeSpeechSession = nil
             accumulatedSegmentPCM.removeAll(keepingCapacity: true)
             pendingStreamingPCM.removeAll(keepingCapacity: true)
-            samplesAtLastPartialPass = 0
+            completedPieceTranscripts.removeAll(keepingCapacity: true)
+            trailingSilenceSamples16k = 0
             lastSpeechSampleCount = 0
             segmentHasSpeechEnergy = false
             latestPartialText = ""
@@ -1132,7 +1166,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
         }
     }
 
-    /// Path A Streaming ASR callback (`VfStreamPushPcmFn`): buffers zero-drop PCM while `aned` warms up, then runs sliding-window CoreML ANE (`<= 7.5 s` bucket 128), `ncnn` (`SenseVoiceSmall`, `StreamingZipformer`, or `Qwen3-ASR`), or On-Device `SFSpeechRecognizer`.
+    /// Audio ingestion callback (`VfStreamPushPcmFn`): accumulates non-streaming `16 kHz` audio and finalizes `>= 14 s` pause-delimited pieces on CoreML ANE or `ncnn` (`""` live partial), while forwarding partials only when optional `StreamingZipformer` or On-Device `SFSpeechRecognizer` is selected.
     public func pushStreamingPCM(pcm: UnsafeBufferPointer<Float>, sampleRateHz: UInt32) -> String {
         guard !pcm.isEmpty else { return "" }
         let asrOverride = debugStateBox.withLock { $0.asrModelOverrideRaw }
@@ -1215,7 +1249,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
                         let dropCount = accumulatedSegmentPCM.count - Self.senseVoiceStreamingMinStepSamples
                         accumulatedSegmentPCM.removeFirst(dropCount)
                     }
-                    samplesAtLastPartialPass = 0
+                    trailingSilenceSamples16k = 0
                     lastSpeechSampleCount = 0
                     return ""
                 }
@@ -1223,30 +1257,53 @@ public final class CoreMLANERunner: @unchecked Sendable {
                 accumulatedSegmentPCM.append(contentsOf: normalized)
                 if chunkHasSpeech {
                     segmentHasSpeechEnergy = true
+                    trailingSilenceSamples16k = 0
                     lastSpeechSampleCount = accumulatedSegmentPCM.count
+                } else {
+                    trailingSilenceSamples16k += normalized.count
                 }
-                guard accumulatedSegmentPCM.count >= Self.senseVoiceStreamingMinStepSamples,
-                      (accumulatedSegmentPCM.count - samplesAtLastPartialPass) >= Self.senseVoiceStreamingMinStepSamples,
-                      (chunkHasSpeech || lastSpeechSampleCount > samplesAtLastPartialPass)
-                else {
-                    return latestPartialText
+
+                let reachedNaturalPauseCut = accumulatedSegmentPCM.count >= Self.nonStreamingNaturalCutSamples16k
+                    && trailingSilenceSamples16k >= Self.nonStreamingPauseCutSamples16k
+                let reachedHardCeiling = accumulatedSegmentPCM.count >= Self.nonStreamingHardMaxSamples16k
+
+                guard reachedNaturalPauseCut || reachedHardCeiling else {
+                    return ""
                 }
-                samplesAtLastPartialPass = accumulatedSegmentPCM.count
-                let windowSlice = accumulatedSegmentPCM.suffix(Self.senseVoiceStreamingTrailingWindowSamples)
-                switch runSenseVoiceCoreMLWindowLocked(pipeline: pipeline, samples: windowSlice) {
-                case .decoded(let partial):
-                    if !partial.isEmpty {
-                        latestPartialText = partial
+
+                let pieceSamples: [Float]
+                if reachedNaturalPauseCut {
+                    pieceSamples = accumulatedSegmentPCM
+                    accumulatedSegmentPCM.removeAll(keepingCapacity: true)
+                    segmentHasSpeechEnergy = false
+                    trailingSilenceSamples16k = 0
+                    lastSpeechSampleCount = 0
+                } else {
+                    let splitIndex = Self.findQuietestValleySplitIndex(in: accumulatedSegmentPCM)
+                    pieceSamples = Array(accumulatedSegmentPCM[0..<splitIndex])
+                    accumulatedSegmentPCM.removeFirst(splitIndex)
+                    segmentHasSpeechEnergy = Self.samplesHaveSpeechEnergy(accumulatedSegmentPCM)
+                    trailingSilenceSamples16k = segmentHasSpeechEnergy ? 0 : accumulatedSegmentPCM.count
+                    lastSpeechSampleCount = segmentHasSpeechEnergy ? accumulatedSegmentPCM.count : 0
+                }
+
+                switch transcribeSenseVoiceCoreMLUtteranceLocked(pipeline: pipeline, samples: pieceSamples) {
+                case .decoded(let pieceText):
+                    let trimmed = pieceText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        completedPieceTranscripts.append(trimmed)
                     }
-                    return latestPartialText
+                    return ""
                 case .nanDetected:
-                    markCoreMLANEUnavailableLocked(reason: "SenseVoiceSmall_int8 streaming logits produced NaN")
-                    if let handle = ensureMultilingualASRLocked() {
+                    markCoreMLANEUnavailableLocked(reason: "SenseVoiceSmall_int8 piece logits produced NaN")
+                    let combinedFallback = pieceSamples + accumulatedSegmentPCM
+                    accumulatedSegmentPCM = combinedFallback
+                    if let handle = ensureMultilingualASRLocked(forceNcnn: true) {
                         replayAccumulatedPCMToMultilingualASRLocked(handle: handle)
                     }
-                    return latestPartialText
+                    return ""
                 case .failed:
-                    return latestPartialText
+                    return ""
                 }
             }
 
@@ -1313,7 +1370,8 @@ public final class CoreMLANERunner: @unchecked Sendable {
         let outcome: (text: String, backend: String) = aneSerialQueue.sync {
             defer {
                 pendingStreamingPCM.removeAll(keepingCapacity: true)
-                samplesAtLastPartialPass = 0
+                completedPieceTranscripts.removeAll(keepingCapacity: true)
+                trailingSilenceSamples16k = 0
                 lastSpeechSampleCount = 0
                 segmentHasSpeechEnergy = false
                 latestPartialText = ""
@@ -1372,8 +1430,12 @@ public final class CoreMLANERunner: @unchecked Sendable {
             }
 
             if let pipeline = senseVoicePipeline {
-                guard !accumulatedSegmentPCM.isEmpty else {
-                    return (latestPartialText, "CoreML ANE · SenseVoiceSmall-INT8")
+                guard segmentHasSpeechEnergy && !accumulatedSegmentPCM.isEmpty else {
+                    accumulatedSegmentPCM.removeAll(keepingCapacity: true)
+                    let mergedPieces = Self.joinTranscriptChunks(completedPieceTranscripts)
+                    let resolved = mergedPieces.isEmpty ? latestPartialText : mergedPieces
+                    publishRuntimeStatusLocked(.coremlANE)
+                    return (resolved, "CoreML ANE · SenseVoiceSmall-INT8")
                 }
                 switch transcribeSenseVoiceCoreMLUtteranceLocked(
                     pipeline: pipeline,
@@ -1381,7 +1443,12 @@ public final class CoreMLANERunner: @unchecked Sendable {
                 ) {
                 case .decoded(let transcript):
                     accumulatedSegmentPCM.removeAll(keepingCapacity: true)
-                    let resolved = transcript.isEmpty ? latestPartialText : transcript
+                    let trimmedTail = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmedTail.isEmpty {
+                        completedPieceTranscripts.append(trimmedTail)
+                    }
+                    let merged = Self.joinTranscriptChunks(completedPieceTranscripts)
+                    let resolved = merged.isEmpty ? latestPartialText : merged
                     latestPartialText = resolved
                     publishRuntimeStatusLocked(.coremlANE)
                     logger.debug("CoreML ANE SenseVoiceSmall utterance completed (transcript=\(resolved, privacy: .private))")
@@ -1398,14 +1465,19 @@ public final class CoreMLANERunner: @unchecked Sendable {
                         }
                         let rescued = finalizeMultilingualASRLocked(handle: handle)
                             .trimmingCharacters(in: .whitespacesAndNewlines)
-                        let resolved = rescued.isEmpty ? latestPartialText : rescued
+                        if !rescued.isEmpty {
+                            completedPieceTranscripts.append(rescued)
+                        }
+                        let merged = Self.joinTranscriptChunks(completedPieceTranscripts)
+                        let resolved = merged.isEmpty ? latestPartialText : merged
                         latestPartialText = resolved
                         return (resolved, "ncnn · SenseVoiceSmall-INT8 (ANE Fallback)")
                     }
-                    return (latestPartialText, "CoreML ANE Fallback")
+                    return (Self.joinTranscriptChunks(completedPieceTranscripts), "CoreML ANE Fallback")
                 case .failed:
                     accumulatedSegmentPCM.removeAll(keepingCapacity: true)
-                    return (latestPartialText, "CoreML ANE · SenseVoiceSmall-INT8")
+                    let merged = Self.joinTranscriptChunks(completedPieceTranscripts)
+                    return (merged.isEmpty ? latestPartialText : merged, "CoreML ANE · SenseVoiceSmall-INT8")
                 }
             }
 
@@ -2469,6 +2541,36 @@ public final class CoreMLANERunner: @unchecked Sendable {
         return buckets.isEmpty ? senseVoiceDefaultBuckets : buckets
     }
 
+    private static func findQuietestValleySplitIndex(in samples: [Float]) -> Int {
+        let win = nonStreamingValleyWindowSamples16k
+        guard samples.count > win * 2 else {
+            return max(1, samples.count / 2)
+        }
+        let searchStart = min(nonStreamingValleySearchStartSamples16k, samples.count - win)
+        let searchEnd = samples.count - win
+        guard searchStart < searchEnd else {
+            return max(1, samples.count - win)
+        }
+        var bestCenter = (searchStart + searchEnd) / 2
+        var bestEnergy = Float.greatestFiniteMagnitude
+        let step = 512
+        var start = searchStart
+        while start <= searchEnd {
+            var meanSq: Float = 0.0
+            samples.withUnsafeBufferPointer { buf in
+                if let base = buf.baseAddress {
+                    vDSP_measqv(base.advanced(by: start), 1, &meanSq, vDSP_Length(win))
+                }
+            }
+            if meanSq < bestEnergy {
+                bestEnergy = meanSq
+                bestCenter = start + win / 2
+            }
+            start += step
+        }
+        return min(max(1, bestCenter), samples.count - 1)
+    }
+
     private static func joinTranscriptChunks(_ chunks: [String]) -> String {
         var combined = ""
         for rawChunk in chunks {
@@ -2481,7 +2583,8 @@ public final class CoreMLANERunner: @unchecked Sendable {
             if let lastScalar = combined.unicodeScalars.last,
                let firstScalar = chunk.unicodeScalars.first,
                lastScalar.isASCII,
-               firstScalar.isASCII
+               firstScalar.isASCII,
+               !".!?,;:)]}".unicodeScalars.contains(firstScalar)
             {
                 combined.append(" ")
             }

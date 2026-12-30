@@ -1,6 +1,7 @@
 #include "bridge_internal.h"
 #include "qwen35_layers.h"
 #include "qwen_shared.h"
+#include "wq801_repair_quantizer.h"
 
 #include <algorithm>
 #include <cctype>
@@ -149,8 +150,11 @@ struct vf_qwen3_asr_handle {
     int32_t chunk_frames = 100;
     int32_t tokens_per_chunk = 13;
 
-    std::vector<int32_t> prefix_ids;
-    std::vector<int32_t> suffix_ids;
+    std::vector<int32_t> default_prefix_ids;
+    std::vector<int32_t> biased_prefix_ids;
+    std::vector<int32_t> default_suffix_ids;
+    std::vector<int32_t> active_suffix_ids;
+    std::string forced_lang_code;
     std::vector<float> inv_freq;
 
     std::string last_text;
@@ -499,6 +503,7 @@ int32_t vf_qwen3_asr_create(const vf_qwen3_asr_config_t* config, vf_qwen3_asr_ha
         configure_fp32_net(handle->audio_conv_net, threads);
         configure_fp32_net(handle->audio_encoder_net, threads);
         configure_fp32_net(handle->text_decoder_net, threads);
+        voxflow_qwen::register_safe_wq_gemm_layer(handle->audio_conv_net);
         voxflow_qwen::register_safe_wq_gemm_layer(handle->audio_encoder_net);
         voxflow_qwen::register_safe_wq_gemm_layer(handle->text_decoder_net);
 
@@ -514,8 +519,10 @@ int32_t vf_qwen3_asr_create(const vf_qwen3_asr_config_t* config, vf_qwen3_asr_ha
             return VF_NCNN_ERR_MODEL_LOAD;
         }
 
-        handle->prefix_ids = {151644, 8948, 198, 151645, 198, 151644, 872, 198, handle->audio_start_id};
-        handle->suffix_ids = {handle->audio_end_id, 151645, 198, 151644, 77091, 198};
+        handle->default_prefix_ids = {151644, 8948, 198, 151645, 198, 151644, 872, 198, handle->audio_start_id};
+        handle->biased_prefix_ids = handle->default_prefix_ids;
+        handle->default_suffix_ids = {handle->audio_end_id, 151645, 198, 151644, 77091, 198};
+        handle->active_suffix_ids = handle->default_suffix_ids;
         handle->init_rope_table();
 
         *out_handle = handle.release();
@@ -533,12 +540,95 @@ void vf_qwen3_asr_destroy(vf_qwen3_asr_handle_t* handle) {
     delete handle;
 }
 
-int32_t vf_qwen3_asr_decode(
+int32_t vf_qwen3_asr_set_context_hint(
+    vf_qwen3_asr_handle_t* handle,
+    const char* context_utf8,
+    size_t context_len,
+    int32_t language_id
+) {
+    if (handle == nullptr || (context_len > 0 && context_utf8 == nullptr)) {
+        voxflow_bridge::set_last_error("vf_qwen3_asr_set_context_hint received null argument");
+        return VF_NCNN_ERR_INVALID_VALUE;
+    }
+
+    try {
+        std::string ctx;
+        if (context_len > 0) {
+            ctx = trim_ascii_ws(std::string(context_utf8, context_len));
+        }
+
+        if (ctx.empty()) {
+            handle->biased_prefix_ids = handle->default_prefix_ids;
+        } else {
+            std::vector<int32_t> ctx_ids = handle->tokenizer.encode(ctx);
+            const size_t max_ctx_tokens = (handle->hidden_size > 1024) ? 512u : 128u;
+            if (ctx_ids.size() > max_ctx_tokens) {
+                ctx_ids.resize(max_ctx_tokens);
+            }
+            std::vector<int32_t> built;
+            built.reserve(ctx_ids.size() + 10);
+            built.insert(built.end(), {151644, 8948, 198});
+            built.insert(built.end(), ctx_ids.begin(), ctx_ids.end());
+            built.insert(built.end(), {151645, 198, 151644, 872, 198, handle->audio_start_id});
+            handle->biased_prefix_ids = std::move(built);
+        }
+
+        std::string lang_prompt;
+        std::string lang_code;
+        switch (language_id) {
+            case VF_LANG_ZH:
+                lang_prompt = "language Chinese";
+                lang_code = "zh";
+                break;
+            case VF_LANG_EN:
+                lang_prompt = "language English";
+                lang_code = "en";
+                break;
+            case VF_LANG_YUE:
+                lang_prompt = "language Cantonese";
+                lang_code = "yue";
+                break;
+            case VF_LANG_JA:
+                lang_prompt = "language Japanese";
+                lang_code = "ja";
+                break;
+            case VF_LANG_KO:
+                lang_prompt = "language Korean";
+                lang_code = "ko";
+                break;
+            default:
+                break;
+        }
+
+        handle->forced_lang_code = lang_code;
+        if (lang_prompt.empty()) {
+            handle->active_suffix_ids = handle->default_suffix_ids;
+        } else {
+            std::vector<int32_t> lang_ids = handle->tokenizer.encode(lang_prompt);
+            std::vector<int32_t> suffix = handle->default_suffix_ids;
+            suffix.insert(suffix.end(), lang_ids.begin(), lang_ids.end());
+            suffix.push_back(handle->asr_text_id);
+            handle->active_suffix_ids = std::move(suffix);
+        }
+        return VF_NCNN_OK;
+    } catch (const std::exception& e) {
+        voxflow_bridge::set_last_error(e.what());
+        return VF_NCNN_ERR_INVALID_VALUE;
+    } catch (...) {
+        voxflow_bridge::set_last_error("unexpected exception in vf_qwen3_asr_set_context_hint");
+        return VF_NCNN_ERR_INVALID_VALUE;
+    }
+}
+
+namespace {
+
+int32_t run_qwen3_asr_decode_impl(
     vf_qwen3_asr_handle_t* handle,
     const float* pcm_samples,
     size_t sample_count,
     uint32_t sample_rate_hz,
     uint32_t max_new_tokens,
+    bool apply_context_bias,
     vf_transcript_view_t* out_view
 ) {
     if (handle == nullptr || out_view == nullptr || (sample_count > 0 && pcm_samples == nullptr)) {
@@ -589,13 +679,18 @@ int32_t vf_qwen3_asr_decode(
             return VF_NCNN_OK;
         }
 
+        const std::vector<int32_t>& prefix =
+            apply_context_bias ? handle->biased_prefix_ids : handle->default_prefix_ids;
+        const std::vector<int32_t>& suffix =
+            apply_context_bias ? handle->active_suffix_ids : handle->default_suffix_ids;
+
         const int32_t audio_len = audio_emb.h;
         std::vector<int32_t> token_ids;
-        token_ids.reserve(handle->prefix_ids.size() + static_cast<size_t>(audio_len) + handle->suffix_ids.size());
-        token_ids.insert(token_ids.end(), handle->prefix_ids.begin(), handle->prefix_ids.end());
+        token_ids.reserve(prefix.size() + static_cast<size_t>(audio_len) + suffix.size());
+        token_ids.insert(token_ids.end(), prefix.begin(), prefix.end());
         const int32_t first_audio_index = static_cast<int32_t>(token_ids.size());
         token_ids.insert(token_ids.end(), static_cast<size_t>(audio_len), handle->audio_pad_id);
-        token_ids.insert(token_ids.end(), handle->suffix_ids.begin(), handle->suffix_ids.end());
+        token_ids.insert(token_ids.end(), suffix.begin(), suffix.end());
         const int32_t seq_len = static_cast<int32_t>(token_ids.size());
 
         ncnn::Mat prompt_embeds = handle->embed_lm_head.embed_tokens(token_ids.data(), token_ids.size());
@@ -674,11 +769,14 @@ int32_t vf_qwen3_asr_decode(
         if (split_it != generated_ids.end()) {
             lang_ids.assign(generated_ids.begin(), split_it);
             text_ids.assign(split_it + 1, generated_ids.end());
+            handle->last_lang = normalize_qwen3_asr_language(handle->tokenizer.decode(lang_ids));
         } else {
             text_ids = std::move(generated_ids);
+            if (apply_context_bias && !handle->forced_lang_code.empty()) {
+                handle->last_lang = handle->forced_lang_code;
+            }
         }
 
-        handle->last_lang = normalize_qwen3_asr_language(handle->tokenizer.decode(lang_ids));
         handle->last_text = trim_ascii_ws(handle->tokenizer.decode(text_ids));
 
         out_view->text_utf8 = handle->last_text.c_str();
@@ -694,6 +792,103 @@ int32_t vf_qwen3_asr_decode(
     } catch (...) {
         voxflow_bridge::set_last_error("unexpected exception in vf_qwen3_asr_decode");
         return VF_NCNN_ERR_INFERENCE;
+    }
+}
+
+inline float bf16_bits_to_fp32(uint16_t b) noexcept {
+    const uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(float));
+    return f;
+}
+
+inline size_t align4_size(size_t n) noexcept {
+    return (n + 3u) & ~static_cast<size_t>(3u);
+}
+
+struct ScopedCFile {
+    std::FILE* fp = nullptr;
+    ScopedCFile(const char* path, const char* mode) noexcept : fp(std::fopen(path, mode)) {}
+    ~ScopedCFile() {
+        if (fp != nullptr) {
+            std::fclose(fp);
+        }
+    }
+    ScopedCFile(const ScopedCFile&) = delete;
+    ScopedCFile& operator=(const ScopedCFile&) = delete;
+};
+
+}
+
+int32_t vf_qwen3_asr_decode(
+    vf_qwen3_asr_handle_t* handle,
+    const float* pcm_samples,
+    size_t sample_count,
+    uint32_t sample_rate_hz,
+    uint32_t max_new_tokens,
+    vf_transcript_view_t* out_view
+) {
+    return run_qwen3_asr_decode_impl(
+        handle,
+        pcm_samples,
+        sample_count,
+        sample_rate_hz,
+        max_new_tokens,
+        true,
+        out_view
+    );
+}
+
+int32_t vf_qwen3_asr_decode_unbiased(
+    vf_qwen3_asr_handle_t* handle,
+    const float* pcm_samples,
+    size_t sample_count,
+    uint32_t sample_rate_hz,
+    uint32_t max_new_tokens,
+    vf_transcript_view_t* out_view
+) {
+    return run_qwen3_asr_decode_impl(
+        handle,
+        pcm_samples,
+        sample_count,
+        sample_rate_hz,
+        max_new_tokens,
+        false,
+        out_view
+    );
+}
+
+int32_t vf_ncnn_quantize_bf16_decoder_to_wq801(
+    const char* in_param_path,
+    const char* in_bf16_bin_path,
+    const char* out_param_path,
+    const char* out_wq801_bin_path
+) {
+    if (in_param_path == nullptr || in_bf16_bin_path == nullptr ||
+        out_param_path == nullptr || out_wq801_bin_path == nullptr) {
+        voxflow_bridge::set_last_error("vf_ncnn_quantize_bf16_decoder_to_wq801 received null path");
+        return VF_NCNN_ERR_INVALID_VALUE;
+    }
+
+    try {
+        std::string err;
+        if (!voxflow_wq801::quantize_bf16_decoder_to_wq801_files(
+                in_param_path,
+                in_bf16_bin_path,
+                out_param_path,
+                out_wq801_bin_path,
+                &err
+            )) {
+            voxflow_bridge::set_last_error(err);
+            return VF_NCNN_ERR_MODEL_LOAD;
+        }
+        return VF_NCNN_OK;
+    } catch (const std::exception& e) {
+        voxflow_bridge::set_last_error(e.what());
+        return VF_NCNN_ERR_MODEL_LOAD;
+    } catch (...) {
+        voxflow_bridge::set_last_error("unexpected exception in vf_ncnn_quantize_bf16_decoder_to_wq801");
+        return VF_NCNN_ERR_MODEL_LOAD;
     }
 }
 

@@ -7,6 +7,7 @@
 pub mod e2e_audio;
 pub mod eval25;
 pub mod hw_probe;
+pub mod pareto;
 pub mod render;
 pub mod stats;
 pub mod stress;
@@ -23,6 +24,10 @@ pub use e2e_audio::{
 };
 pub use eval25::{run_eval_25, Eval25Report, EvalCaseBenchmark};
 pub use hw_probe::{run_hw_probe, HwProbeReport, LavapipeTrapProof, ModelFileAudit};
+pub use pareto::{
+    render_pareto_bench, run_pareto_bench, ParetoAsrVertexResult, ParetoBenchReport,
+    ParetoSlmVertexResult,
+};
 pub use render::{
     render_e2e_audio, render_eval_25, render_full_suite, render_hw_probe, render_statechart_stress,
     BenchSuiteReport,

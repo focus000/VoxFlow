@@ -497,6 +497,65 @@ pub unsafe extern "C" fn vf_ncnn_polish_preview_with_backend(
     })
 }
 
+/// Repairs upstream `Tencent/ncnn` 2-GiB 1-byte signed-int alignment overflow and quantizes a BF16 `ncnn` decoder to 64-element block `WQ801` (`18=801`) INT8.
+#[no_mangle]
+pub unsafe extern "C" fn vf_ncnn_quantize_bf16_to_wq801(
+    in_param_utf8: *const c_char,
+    in_bf16_bin_utf8: *const c_char,
+    out_param_utf8: *const c_char,
+    out_wq801_bin_utf8: *const c_char,
+) -> i32 {
+    ffi_guard_status(|| {
+        let in_param = unsafe { parse_opt_cstr(in_param_utf8, "in_param_utf8")? }.ok_or_else(|| {
+            (
+                VF_ERR_INVALID_VALUE,
+                "in_param_utf8 must not be NULL".to_owned(),
+            )
+        })?;
+        let in_bin =
+            unsafe { parse_opt_cstr(in_bf16_bin_utf8, "in_bf16_bin_utf8")? }.ok_or_else(|| {
+                (
+                    VF_ERR_INVALID_VALUE,
+                    "in_bf16_bin_utf8 must not be NULL".to_owned(),
+                )
+            })?;
+        let out_param =
+            unsafe { parse_opt_cstr(out_param_utf8, "out_param_utf8")? }.ok_or_else(|| {
+                (
+                    VF_ERR_INVALID_VALUE,
+                    "out_param_utf8 must not be NULL".to_owned(),
+                )
+            })?;
+        let out_bin = unsafe { parse_opt_cstr(out_wq801_bin_utf8, "out_wq801_bin_utf8")? }
+            .ok_or_else(|| {
+                (
+                    VF_ERR_INVALID_VALUE,
+                    "out_wq801_bin_utf8 must not be NULL".to_owned(),
+                )
+            })?;
+
+        #[cfg(target_os = "ios")]
+        {
+            let _ = (in_param, in_bin, out_param, out_bin);
+            Err((
+                VF_ERR_MODEL_LOAD,
+                "ncnn BF16->WQ801 quantizer is disabled on iOS".to_owned(),
+            ))
+        }
+
+        #[cfg(not(target_os = "ios"))]
+        {
+            voxflow_asr::quantize_bf16_decoder_to_wq801(
+                std::path::Path::new(&in_param),
+                std::path::Path::new(&in_bin),
+                std::path::Path::new(&out_param),
+                std::path::Path::new(&out_bin),
+            )
+            .map_err(vox_err_tuple)
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

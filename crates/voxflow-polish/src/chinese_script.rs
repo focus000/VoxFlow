@@ -1,5 +1,10 @@
+#[path = "chinese_script_tables.rs"]
+mod chinese_script_tables;
+
 use voxflow_ctx::ChineseScriptVariant;
 use voxflow_dict::is_cjk_han;
+
+use chinese_script_tables::{SIMP_TO_TRAD_SORTED, TRAD_TO_SIMP_SORTED};
 
 const PHRASE_SIMP_TO_TW: &[(&str, &str)] = &[
     ("专案", "專案"),
@@ -13,215 +18,99 @@ const PHRASE_SIMP_TO_TW: &[(&str, &str)] = &[
     ("精华卡片", "精華卡片"),
     ("丢进", "丟進"),
     ("里面", "裡面"),
+    ("家里", "家裡"),
+    ("这里", "這裡"),
+    ("那里", "那裡"),
+    ("哪里", "哪裡"),
+    ("心里", "心裡"),
+    ("手里", "手裡"),
     ("然后", "然後"),
     ("觉得", "覺得"),
     ("这个", "這個"),
     ("那个", "那個"),
     ("不过", "不過"),
     ("蛮好", "蠻好"),
+    ("头发", "頭髮"),
+    ("理发", "理髮"),
+    ("台风", "颱風"),
+    ("皇后", "皇后"),
+    ("太后", "太后"),
+    ("干部", "幹部"),
+    ("骨干", "骨幹"),
+    ("干活", "幹活"),
+    ("干脆", "乾脆"),
+    ("干净", "乾淨"),
+    ("干燥", "乾燥"),
+    ("复杂", "複雜"),
+    ("复制", "複製"),
+    ("重复", "重複"),
+    ("恢复", "恢復"),
+    ("制造", "製造"),
+    ("制作", "製作"),
+    ("制度", "制度"),
+    ("限制", "限制"),
+    ("控制", "控制"),
+    ("发布", "發布"),
+    ("公布", "公布"),
+    ("分布", "分布"),
+    ("手表", "手錶"),
+    ("日历", "日曆"),
+    ("公历", "公曆"),
+    ("农历", "農曆"),
+    ("面条", "麵條"),
+    ("方便面", "方便麵"),
+    ("面包", "麵包"),
 ];
 
-const CHAR_SIMP_TO_TRAD: &[(char, char)] = &[
-    ('个', '個'),
-    ('过', '過'),
-    ('们', '們'),
-    ('这', '這'),
-    ('会', '會'),
-    ('来', '來'),
-    ('时', '時'),
-    ('间', '間'),
-    ('机', '機'),
-    ('构', '構'),
-    ('图', '圖'),
-    ('审', '審'),
-    ('盘', '盤'),
-    ('点', '點'),
-    ('启', '啟'),
-    ('动', '動'),
-    ('态', '態'),
-    ('调', '調'),
-    ('联', '聯'),
-    ('总', '總'),
-    ('预', '預'),
-    ('题', '題'),
-    ('烦', '煩'),
-    ('谢', '謝'),
-    ('张', '張'),
-    ('伟', '偉'),
-    ('线', '線'),
-    ('块', '塊'),
-    ('帮', '幫'),
-    ('监', '監'),
-    ('现', '現'),
-    ('书', '書'),
-    ('馆', '館'),
-    ('儿', '兒'),
-    ('链', '鏈'),
-    ('检', '檢'),
-    ('丢', '丟'),
-    ('换', '換'),
-    ('实', '實'),
-    ('进', '進'),
-    ('确', '確'),
-    ('认', '認'),
-    ('专', '專'),
-    ('记', '記'),
-    ('忆', '憶'),
-    ('体', '體'),
-    ('测', '測'),
-    ('试', '試'),
-    ('报', '報'),
-    ('户', '戶'),
-    ('语', '語'),
-    ('笔', '筆'),
-    ('华', '華'),
-    ('觉', '覺'),
-    ('蛮', '蠻'),
-    ('给', '給'),
-    ('发', '發'),
-    ('后', '後'),
-    ('里', '裡'),
-    ('开', '開'),
-    ('关', '關'),
-    ('门', '門'),
-    ('问', '問'),
-    ('电', '電'),
-    ('车', '車'),
-    ('长', '長'),
-    ('东', '東'),
-    ('见', '見'),
-    ('说', '說'),
-    ('话', '話'),
-    ('请', '請'),
-    ('读', '讀'),
-    ('写', '寫'),
-    ('听', '聽'),
-    ('欢', '歡'),
-    ('学', '學'),
-    ('习', '習'),
-    ('国', '國'),
-    ('网', '網'),
-    ('络', '絡'),
-    ('统', '統'),
-    ('设', '設'),
-    ('计', '計'),
-    ('备', '備'),
-    ('码', '碼'),
-    ('软', '軟'),
-    ('数', '數'),
-    ('据', '據'),
-    ('处', '處'),
-    ('业', '業'),
-    ('务', '務'),
-    ('产', '產'),
-    ('应', '應'),
-    ('该', '該'),
-    ('让', '讓'),
-    ('对', '對'),
-    ('错', '錯'),
-    ('结', '結'),
-    ('达', '達'),
-    ('还', '還'),
-    ('没', '沒'),
-    ('无', '無'),
-    ('为', '為'),
-    ('与', '與'),
-    ('从', '從'),
-    ('两', '兩'),
-    ('万', '萬'),
-    ('亿', '億'),
-    ('转', '轉'),
-    ('传', '傳'),
-    ('优', '優'),
-    ('选', '選'),
-    ('录', '錄'),
-    ('声', '聲'),
-    ('环', '環'),
-    ('识', '識'),
-    ('别', '別'),
-    ('译', '譯'),
-    ('词', '詞'),
-    ('库', '庫'),
-    ('键', '鍵'),
-    ('显', '顯'),
-    ('隐', '隱'),
-    ('载', '載'),
-    ('装', '裝'),
-    ('删', '刪'),
-    ('导', '導'),
-    ('边', '邊'),
-    ('缘', '緣'),
-    ('缓', '緩'),
-    ('释', '釋'),
-    ('执', '執'),
-    ('编', '編'),
-    ('辑', '輯'),
-    ('档', '檔'),
-    ('夹', '夾'),
-    ('页', '頁'),
-    ('标', '標'),
-    ('签', '籤'),
-    ('栏', '欄'),
-    ('单', '單'),
-    ('择', '擇'),
-    ('输', '輸'),
-    ('仪', '儀'),
-    ('误', '誤'),
-    ('证', '證'),
-    ('权', '權'),
-    ('频', '頻'),
-    ('质', '質'),
-    ('迟', '遲'),
-    ('稳', '穩'),
-    ('简', '簡'),
-    ('汉', '漢'),
-    ('麦', '麥'),
-    ('风', '風'),
-    ('蓝', '藍'),
-    ('连', '連'),
-    ('断', '斷'),
-    ('续', '續'),
-    ('暂', '暫'),
-    ('贴', '貼'),
-    ('运', '運'),
-    ('维', '維'),
-    ('护', '護'),
-    ('镜', '鏡'),
-    ('仓', '倉'),
-    ('号', '號'),
-    ('级', '級'),
-    ('层', '層'),
-    ('节', '節'),
-    ('组', '組'),
-    ('变', '變'),
-    ('参', '參'),
-    ('异', '異'),
-    ('锁', '鎖'),
-    ('队', '隊'),
-    ('栈', '棧'),
-];
+fn lookup_char(table: &[(char, char)], key: char) -> char {
+    match table.binary_search_by_key(&key, |&(k, _)| k) {
+        Ok(idx) => table[idx].1,
+        Err(_) => key,
+    }
+}
+
+fn contains_japanese_kana(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(
+            c,
+            '\u{3040}'..='\u{309F}'
+                | '\u{30A0}'..='\u{30FF}'
+                | '\u{31F0}'..='\u{31FF}'
+                | '\u{FF66}'..='\u{FF9F}'
+        )
+    })
+}
 
 /// Enforces locale-locked Chinese script variant (`Simplified`, `TraditionalTw`, `TraditionalHk`)
-/// across Han spans without mutating Latin words or translating across languages.
+/// across Han spans without mutating Latin words, Japanese Kanji, or translating across languages.
 pub fn enforce_chinese_script(text: &str, variant: ChineseScriptVariant) -> String {
-    if !text.chars().any(is_cjk_han) {
+    if !text.chars().any(is_cjk_han) || contains_japanese_kana(text) {
         return text.to_owned();
     }
 
     match variant {
         ChineseScriptVariant::TraditionalTw | ChineseScriptVariant::TraditionalHk => {
-            let mut working = text.to_owned();
-            for &(simp, tw) in PHRASE_SIMP_TO_TW {
-                if working.contains(simp) {
-                    working = working.replace(simp, tw);
+            let mut out = String::with_capacity(text.len());
+            let mut rest = text;
+            while !rest.is_empty() {
+                let mut matched_phrase = None;
+                for &(simp, tw) in PHRASE_SIMP_TO_TW {
+                    if rest.starts_with(simp) {
+                        matched_phrase = Some((simp.len(), tw));
+                        break;
+                    }
                 }
-            }
-            let mut out = String::with_capacity(working.len());
-            for ch in working.chars() {
-                if let Some(&(_, trad)) = CHAR_SIMP_TO_TRAD.iter().find(|&&(s, _)| s == ch) {
-                    out.push(trad);
+                if let Some((advance, tw)) = matched_phrase {
+                    out.push_str(tw);
+                    rest = &rest[advance..];
                 } else {
-                    out.push(ch);
+                    let ch = rest.chars().next().unwrap();
+                    if is_cjk_han(ch) {
+                        out.push(lookup_char(SIMP_TO_TRAD_SORTED, ch));
+                    } else {
+                        out.push(ch);
+                    }
+                    rest = &rest[ch.len_utf8()..];
                 }
             }
             if variant == ChineseScriptVariant::TraditionalHk {
@@ -230,30 +119,62 @@ pub fn enforce_chinese_script(text: &str, variant: ChineseScriptVariant) -> Stri
             out
         }
         ChineseScriptVariant::Simplified => {
-            let mut working = text.to_owned();
-            for &(simp, tw) in PHRASE_SIMP_TO_TW {
-                if working.contains(tw) {
-                    working = working.replace(tw, simp);
-                }
-            }
-            let mut out = String::with_capacity(working.len());
-            for ch in working.chars() {
-                match ch {
-                    '裏' => out.push('里'),
-                    '製' => out.push('制'),
-                    '復' | '複' => out.push('复'),
-                    '佈' => out.push('布'),
-                    _ => {
-                        if let Some(&(simp, _)) = CHAR_SIMP_TO_TRAD.iter().find(|&&(_, t)| t == ch)
-                        {
-                            out.push(simp);
-                        } else {
-                            out.push(ch);
-                        }
-                    }
+            let mut out = String::with_capacity(text.len());
+            for ch in text.chars() {
+                if is_cjk_han(ch) {
+                    out.push(lookup_char(TRAD_TO_SIMP_SORTED, ch));
+                } else {
+                    out.push(ch);
                 }
             }
             out
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_qwen3_asr_traditional_transcripts_to_simplified() {
+        let raw = "開放時間：早上九點至下午五點。離線語音輸入法與神經網路推理引擎、伺服器、資料庫、執行緒、螢幕與滑鼠。";
+        let simp = enforce_chinese_script(raw, ChineseScriptVariant::Simplified);
+        assert_eq!(
+            simp,
+            "开放时间：早上九点至下午五点。离线语音输入法与神经网路推理引擎、伺服器、资料库、执行绪、萤幕与滑鼠。"
+        );
+    }
+
+    #[test]
+    fn preserves_polysemous_traditional_phrases_and_hk_variants() {
+        let raw = "皇后在公里外的平台看头发和台风报告，顺便复制复杂资料放进家里里面。";
+        let tw = enforce_chinese_script(raw, ChineseScriptVariant::TraditionalTw);
+        assert!(tw.contains("皇后"));
+        assert!(tw.contains("公里"));
+        assert!(tw.contains("平台"));
+        assert!(tw.contains("頭髮"));
+        assert!(tw.contains("颱風"));
+        assert!(tw.contains("複製複雜資料"));
+        assert!(tw.contains("家裡裡面"));
+
+        let hk = enforce_chinese_script(raw, ChineseScriptVariant::TraditionalHk);
+        assert!(hk.contains("家裏裏面"));
+
+        let back = enforce_chinese_script(&tw, ChineseScriptVariant::Simplified);
+        assert_eq!(back, raw);
+    }
+
+    #[test]
+    fn preserves_japanese_shinjitai_kanji_when_kana_is_present() {
+        let ja = "うちの中学は便当性で持って気ない場合は五十円の額校半売のパンを買う。";
+        assert_eq!(
+            enforce_chinese_script(ja, ChineseScriptVariant::Simplified),
+            ja
+        );
+        assert_eq!(
+            enforce_chinese_script(ja, ChineseScriptVariant::TraditionalTw),
+            ja
+        );
     }
 }

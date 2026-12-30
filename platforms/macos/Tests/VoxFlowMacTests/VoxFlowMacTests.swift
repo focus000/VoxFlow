@@ -1296,8 +1296,10 @@ struct MacCoreMLANESenseVoiceTests {
         session: VoxCoreSession,
         context: EditorContextSnapshot,
         pcm: [Float],
-        clock: inout UInt64
+        clock: inout UInt64,
+        probe: ReentrantCallbackProbe? = nil
     ) throws -> Double {
+        let preeditsBefore = probe?.preeditTexts.count ?? 0
         clock += 2_000
         try session.triggerDown(at: MonotonicMillis(clock), context: context)
         var offset = 0
@@ -1309,6 +1311,9 @@ struct MacCoreMLANESenseVoiceTests {
                 try session.pushAudio(samples: buf, sampleRate: .nominal16kHz, at: MonotonicMillis(clock))
             }
             offset = end
+        }
+        if let probe {
+            #expect(probe.preeditTexts.count == preeditsBefore)
         }
         let t0 = DispatchTime.now().uptimeNanoseconds
         try session.triggerUp(at: MonotonicMillis(clock + 300))
@@ -1445,10 +1450,11 @@ struct MacCoreMLANESenseVoiceTests {
                 session: session,
                 context: ctx,
                 pcm: zhSamples,
-                clock: &clock
+                clock: &clock,
+                probe: probe
             )
             #expect(runner.isCoreMLANEActive)
-            #expect(!probe.preeditTexts.isEmpty)
+            #expect(probe.preeditTexts.count <= 1)
             #expect(probe.committedTexts.count == 1)
             let zhText = probe.committedTexts[0]
             print("[COREML-ANE-E2E zh.wav] stop_to_commit=\(String(format: "%.2f", zhStopToCommitMs))ms preedits=\(probe.preeditTexts.count) committed='\(zhText)'")
@@ -2693,11 +2699,11 @@ struct MacBookProDeduplicationAndSpeechRegressionTests {
         #expect(downloadingStatus.menuBarSummary == "Engine: Downloading Local Speech Models…")
     }
 
-    @Test("Electron / Cursor / WeChat AX Bypass & Monotonic v0.1.12 Version Rank")
+    @Test("Electron / Cursor / WeChat AX Bypass & Monotonic v0.1.13 Version Rank")
     @MainActor
     func electronAxBypassAndVersionRank() {
-        #expect(VoxFlowCoordinator.appVersionDisplayString == "v0.1.12")
-        #expect(VoxFlowCoordinator.versionRank() == 112)
+        #expect(VoxFlowCoordinator.appVersionDisplayString == "v0.1.13")
+        #expect(VoxFlowCoordinator.versionRank() == 113)
 
         let injector = AXContextInjector()
         for bundleID in [

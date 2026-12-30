@@ -317,11 +317,11 @@ public final class VoxFlowCoordinator {
     public static let openWelcomeNotificationName = Notification.Name("com.voxflow.macos.openWelcome")
     public static let openDebugInspectorNotificationName = Notification.Name("com.voxflow.macos.openDebugInspector")
 
-    /// Semantic release version formatted as `vX.Y.Z` from `CFBundleShortVersionString` (falling back to `"v0.1.12"` in unbundled SPM tests).
+    /// Semantic release version formatted as `vX.Y.Z` from `CFBundleShortVersionString` (falling back to `"v0.1.13"` in unbundled SPM tests).
     public nonisolated static var appVersionDisplayString: String {
         let raw = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !raw.isEmpty else { return "v0.1.12" }
+        guard !raw.isEmpty else { return "v0.1.13" }
         return raw.hasPrefix("v") ? raw : "v\(raw)"
     }
 
@@ -347,7 +347,7 @@ public final class VoxFlowCoordinator {
         {
             return buildInt
         }
-        return 112
+        return 113
     }
 
     nonisolated private static let modelAutoFetchGuard = OSAllocatedUnfairLock(initialState: false)
@@ -357,13 +357,6 @@ public final class VoxFlowCoordinator {
         "sense-voice-int8/model.ncnn.param",
         "sense-voice-int8/model.ncnn.bin",
         "sense-voice-int8/tokens.txt",
-        "streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.param",
-        "streaming-zipformer-small/encoder_jit_trace-pnnx.ncnn.bin",
-        "streaming-zipformer-small/decoder_jit_trace-pnnx.ncnn.param",
-        "streaming-zipformer-small/decoder_jit_trace-pnnx.ncnn.bin",
-        "streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.param",
-        "streaming-zipformer-small/joiner_jit_trace-pnnx.ncnn.bin",
-        "streaming-zipformer-small/tokens.txt",
         "qwen3-0.6b-int8/model.json",
         "qwen3-0.6b-int8/vocab.txt",
         "qwen3-0.6b-int8/merges.txt",

@@ -217,7 +217,10 @@ if [[ "${INSTALL_IMK}" -eq 1 ]]; then
         TMP_NCNN="${USER_SUPPORT_DIR}/.models.install.$$"
         rm -rf "${TMP_NCNN}"
         mkdir -p "${TMP_NCNN}"
-        cp -R "${REPO_ROOT}/models/silero-vad" "${REPO_ROOT}/models/sense-voice-int8" "${REPO_ROOT}/models/streaming-zipformer-small" "${TMP_NCNN}/"
+        cp -R "${REPO_ROOT}/models/silero-vad" "${REPO_ROOT}/models/sense-voice-int8" "${TMP_NCNN}/"
+        if [[ -d "${REPO_ROOT}/models/streaming-zipformer-small" ]]; then
+            cp -R "${REPO_ROOT}/models/streaming-zipformer-small" "${TMP_NCNN}/"
+        fi
         if [[ -d "${REPO_ROOT}/models/qwen3-0.6b-int8" ]]; then
             cp -R "${REPO_ROOT}/models/qwen3-0.6b-int8" "${TMP_NCNN}/"
         fi

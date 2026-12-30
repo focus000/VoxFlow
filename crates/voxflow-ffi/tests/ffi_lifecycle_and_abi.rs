@@ -925,13 +925,19 @@ fn ffi_multilingual_asr_transcribes_real_mandarin_and_english_wavs() {
     use voxflow_hw::{auto_profile, ModelBundlePaths};
 
     let (_, profile) = auto_profile().expect("auto_profile");
-    let Ok(bundles) = ModelBundlePaths::auto_discover(&profile) else {
+    let workspace_models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+    let Ok(bundles) = (if workspace_models.join("sense-voice-int8").is_dir() {
+        Ok(ModelBundlePaths::resolve(&workspace_models, &profile))
+    } else {
+        ModelBundlePaths::auto_discover(&profile)
+    }) else {
         return;
     };
+    let root_c = CString::new(bundles.models_root.to_str().unwrap()).unwrap();
 
     let mut asr: *mut VfMultilingualAsrHandle = ptr::null_mut();
     assert_eq!(
-        unsafe { vf_multilingual_asr_create(ptr::null(), &mut asr) },
+        unsafe { vf_multilingual_asr_create(root_c.as_ptr(), &mut asr) },
         VF_OK
     );
     assert!(!asr.is_null());
@@ -963,7 +969,6 @@ fn ffi_multilingual_asr_transcribes_real_mandarin_and_english_wavs() {
     assert_eq!(unsafe { vf_multilingual_asr_reset(asr) }, VF_OK);
 
     let mut partial_buf = vec![0u8; 4096];
-    let mut saw_zh_partial = false;
     for chunk in zh_wav.samples.chunks(1_600) {
         let mut written = 0usize;
         assert_eq!(
@@ -980,11 +985,11 @@ fn ffi_multilingual_asr_transcribes_real_mandarin_and_english_wavs() {
             },
             VF_OK
         );
-        if written > 0 {
-            saw_zh_partial = true;
-        }
+        assert_eq!(
+            written, 0,
+            "pure non-streaming Auto ASR must emit zero live partial preedits"
+        );
     }
-    assert!(saw_zh_partial, "expected live Chinese partial from Zipformer");
 
     let mut tiny_buf = [0u8; 4];
     let mut needed = 0usize;
@@ -1475,14 +1480,22 @@ fn ffi_debug_inspector_qwen_modes_polish_preview_asr_switcher_and_bean_raw_audio
         use voxflow_hw::{auto_profile, ModelBundlePaths};
 
         if let Ok((_, profile)) = auto_profile() {
-            if let Ok(bundles) = ModelBundlePaths::auto_discover(&profile) {
+            let workspace_models =
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+            let discovered = if workspace_models.join("sense-voice-int8").is_dir() {
+                Ok(ModelBundlePaths::resolve(&workspace_models, &profile))
+            } else {
+                ModelBundlePaths::auto_discover(&profile)
+            };
+            if let Ok(bundles) = discovered {
+                let root_c = CString::new(bundles.models_root.to_str().unwrap()).unwrap();
                 if bundles.has_qwen3_slm() {
                     let short_clean = "um ship local voice input";
                     let mut slm_buf = [0 as c_char; 256];
                     assert_eq!(
                         unsafe {
                             vf_ncnn_polish_preview(
-                                ptr::null(),
+                                root_c.as_ptr(),
                                 short_clean.as_ptr().cast::<c_char>(),
                                 short_clean.len(),
                                 VF_CONTEXT_PROSE_DOCUMENT,
@@ -1503,7 +1516,7 @@ fn ffi_debug_inspector_qwen_modes_polish_preview_asr_switcher_and_bean_raw_audio
                     assert_eq!(
                         unsafe {
                             vf_ncnn_polish_preview(
-                                ptr::null(),
+                                root_c.as_ptr(),
                                 short_clean.as_ptr().cast::<c_char>(),
                                 short_clean.len(),
                                 VF_CONTEXT_PROSE_DOCUMENT,
@@ -1525,7 +1538,7 @@ fn ffi_debug_inspector_qwen_modes_polish_preview_asr_switcher_and_bean_raw_audio
 
                 let mut asr: *mut VfMultilingualAsrHandle = ptr::null_mut();
                 assert_eq!(
-                    unsafe { vf_multilingual_asr_create(ptr::null(), &mut asr) },
+                    unsafe { vf_multilingual_asr_create(root_c.as_ptr(), &mut asr) },
                     VF_OK
                 );
                 assert_eq!(
@@ -1536,19 +1549,35 @@ fn ffi_debug_inspector_qwen_modes_polish_preview_asr_switcher_and_bean_raw_audio
                     unsafe { vf_multilingual_asr_set_model_choice(asr, 99) },
                     VF_ERR_INVALID_VALUE
                 );
-                assert_eq!(
-                    unsafe {
-                        vf_multilingual_asr_set_model_choice(
-                            asr,
-                            VF_ASR_MODEL_NCNN_ZIPFORMER_BILINGUAL,
-                        )
-                    },
-                    VF_OK
-                );
-                assert_eq!(
-                    unsafe { vf_multilingual_asr_get_model_choice(asr) },
-                    VF_ASR_MODEL_NCNN_ZIPFORMER_BILINGUAL
-                );
+                if bundles.has_streaming_zipformer() {
+                    assert_eq!(
+                        unsafe {
+                            vf_multilingual_asr_set_model_choice(
+                                asr,
+                                VF_ASR_MODEL_NCNN_ZIPFORMER_BILINGUAL,
+                            )
+                        },
+                        VF_OK
+                    );
+                    assert_eq!(
+                        unsafe { vf_multilingual_asr_get_model_choice(asr) },
+                        VF_ASR_MODEL_NCNN_ZIPFORMER_BILINGUAL
+                    );
+                } else {
+                    assert_eq!(
+                        unsafe {
+                            vf_multilingual_asr_set_model_choice(
+                                asr,
+                                VF_ASR_MODEL_NCNN_SENSE_VOICE_INT8,
+                            )
+                        },
+                        VF_OK
+                    );
+                    assert_eq!(
+                        unsafe { vf_multilingual_asr_get_model_choice(asr) },
+                        VF_ASR_MODEL_NCNN_SENSE_VOICE_INT8
+                    );
+                }
 
                 let en_wav = PcmWav::read_from_path(
                     &bundles.models_root.join("sense-voice-int8/test_wavs/en.wav"),

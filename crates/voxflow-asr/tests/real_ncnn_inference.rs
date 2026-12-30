@@ -15,11 +15,20 @@ fn median_us(samples: &mut [u128]) -> f64 {
     (samples[mid] as f64) / 1_000.0
 }
 
+fn resolve_workspace_or_host_bundles(profile: &RuntimeProfile) -> ModelBundlePaths {
+    let ws_models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+    if ws_models.join("silero-vad/silero.ncnn.param").is_file() {
+        ModelBundlePaths::resolve(&ws_models, profile)
+    } else {
+        ModelBundlePaths::auto_discover(profile).expect("discover models")
+    }
+}
+
 #[test]
 fn silero_vad_distinguishes_silence_from_real_human_speech() {
     let (_, profile) = auto_profile().expect("auto_profile");
-    let bundles = ModelBundlePaths::auto_discover(&profile).expect("discover models");
-    let mut vad = NcnnSileroVad::auto_new().expect("load Silero VAD");
+    let bundles = resolve_workspace_or_host_bundles(&profile);
+    let mut vad = NcnnSileroVad::from_bundle(&profile, &bundles).expect("load Silero VAD");
 
     let silence_frame = [0.0_f32; 512];
     for _ in 0..5 {
@@ -73,13 +82,13 @@ fn silero_vad_distinguishes_silence_from_real_human_speech() {
 }
 
 #[test]
-fn dual_path_zipformer_and_sensevoice_transcribe_real_wavs_under_80ms() {
+fn non_streaming_sensevoice_and_vad_piece_chunker_transcribe_real_wavs_under_80ms() {
     let (caps, mut profile) = auto_profile().expect("auto_profile");
     if profile.backend == ComputeBackend::CoreMlAne {
         profile.tier = HardwareTier::CHighSimdCpu;
         profile.backend = ComputeBackend::NcnnCpuSimd;
     }
-    profile.streaming_model_id = "streaming-zipformer-small".to_owned();
+    profile.streaming_model_id = String::new();
     profile.final_model_id = "sense-voice-int8".to_owned();
     assert!(matches!(
         profile.backend,
@@ -88,9 +97,9 @@ fn dual_path_zipformer_and_sensevoice_transcribe_real_wavs_under_80ms() {
             | ComputeBackend::NcnnVulkan { .. }
     ));
 
-    let bundles = ModelBundlePaths::auto_discover(&profile).expect("discover models");
+    let bundles = resolve_workspace_or_host_bundles(&profile);
     let mut engine =
-        NcnnSpeechEngine::from_bundle(profile.clone(), &bundles).expect("load dual-path engine");
+        NcnnSpeechEngine::from_bundle(profile.clone(), &bundles).expect("load non-streaming engine");
 
     let silence_3s = vec![0.0_f32; 16_000 * 3];
     for frame in silence_3s.chunks(1_280) {
@@ -129,24 +138,21 @@ fn dual_path_zipformer_and_sensevoice_transcribe_real_wavs_under_80ms() {
             .push_audio(chunk, en_wav.sample_rate)
             .expect("push en chunk")
         {
-            assert!(!p.is_final);
             en_partials.push(p.text);
         }
     }
+    assert!(
+        en_partials.is_empty(),
+        "pure non-streaming Auto mode must emit zero partial preedits during capture"
+    );
     let en_final = engine.finish_utterance().expect("finish en.wav");
     println!(
-        "[EN] partials={} last_partial='{}' | final='{}' lang={:?} tokens={} dur={} decode={}",
-        en_partials.len(),
-        en_partials.last().map(String::as_str).unwrap_or(""),
+        "[EN Non-Streaming] final='{}' lang={:?} tokens={} dur={} decode={}",
         en_final.text,
         en_final.detected_language,
         en_final.tokens.len(),
         en_final.audio_duration,
         en_final.decode_latency
-    );
-    assert!(
-        !en_partials.is_empty(),
-        "StreamingZipformer Path A must emit live partial ghost text on en.wav"
     );
     let en_lower = en_final.text.to_lowercase();
     assert!(
@@ -166,7 +172,7 @@ fn dual_path_zipformer_and_sensevoice_transcribe_real_wavs_under_80ms() {
     assert!(!en_final.tokens.is_empty());
 
     let find_speech_5s = |samples: &[f32]| -> (usize, Vec<f32>) {
-        let mut vad = NcnnSileroVad::auto_new().expect("vad for window scan");
+        let mut vad = NcnnSileroVad::from_bundle(&profile, &bundles).expect("vad for window scan");
         let mut run = 0usize;
         for (frame_idx, frame) in samples.chunks_exact(512).enumerate() {
             let dec = vad.process_frame(frame).unwrap();
@@ -224,14 +230,22 @@ fn dual_path_zipformer_and_sensevoice_transcribe_real_wavs_under_80ms() {
         let mut long_sv =
             NcnnSpeechEngine::sense_voice_only(profile.clone(), &bundles).expect("load long sv");
         long_sv.set_language_id(voxflow_ncnn_sys::VF_LANG_EN);
-        long_sv
-            .push_audio(
-                &obama_wav.samples[obama_35s_start..obama_35s_end],
-                obama_wav.sample_rate,
-            )
-            .expect("push 35s Obama speech window");
+        for chunk in obama_wav.samples[obama_35s_start..obama_35s_end].chunks(4_000) {
+            let partial = long_sv
+                .push_audio(chunk, obama_wav.sample_rate)
+                .expect("push 35s Obama speech window");
+            assert!(partial.is_none());
+        }
+        let background_pieces = long_sv.finalized_piece_count();
         let long_tx = long_sv.finish_utterance().expect("decode 35s multi-chunk Obama speech");
-        println!("[Obama 35s multi-chunk] '{}'", long_tx.text);
+        println!(
+            "[Obama 35s VAD-piece-chunked] background_pieces={background_pieces} tail_decode={} text='{}'",
+            long_tx.decode_latency, long_tx.text
+        );
+        assert!(
+            background_pieces >= 1,
+            "expected >= 1 background VAD-chunked piece during 35s speech, got {background_pieces}"
+        );
         assert!(
             long_tx.text.split_whitespace().count() >= 25,
             "expected multi-chunk >30s SenseVoice transcript with >=25 words, got '{}'",
@@ -244,31 +258,22 @@ fn dual_path_zipformer_and_sensevoice_transcribe_real_wavs_under_80ms() {
             LexiconEntry::simple("开放"),
             LexiconEntry::simple("VoxFlow"),
         ])
-        .expect("set hotwords on Zipformer context graph");
+        .expect("set hotwords");
 
-    let mut zh_partials = Vec::new();
     for chunk in zh_wav.samples.chunks(1_280) {
-        if let Some(p) = engine
+        let partial = engine
             .push_audio(chunk, zh_wav.sample_rate)
-            .expect("push zh chunk")
-        {
-            zh_partials.push(p.text);
-        }
+            .expect("push zh chunk");
+        assert!(partial.is_none());
     }
     let zh_final = engine.finish_utterance().expect("finish zh.wav");
     println!(
-        "[ZH] partials={} last_partial='{}' | final='{}' lang={:?} tokens={} dur={} decode={}",
-        zh_partials.len(),
-        zh_partials.last().map(String::as_str).unwrap_or(""),
+        "[ZH Non-Streaming] final='{}' lang={:?} tokens={} dur={} decode={}",
         zh_final.text,
         zh_final.detected_language,
         zh_final.tokens.len(),
         zh_final.audio_duration,
         zh_final.decode_latency
-    );
-    assert!(
-        !zh_partials.is_empty(),
-        "StreamingZipformer Path A with hotword context graph must emit live Chinese ghost text"
     );
     assert!(!zh_final.text.is_empty());
     assert!(
@@ -277,14 +282,16 @@ fn dual_path_zipformer_and_sensevoice_transcribe_real_wavs_under_80ms() {
         zh_final.detected_language
     );
 
-    let mut zf_only =
-        NcnnSpeechEngine::zipformer_only(profile.clone(), &bundles).expect("load zipformer_only");
-    for chunk in zh_wav.samples.chunks(2_560) {
-        let _ = zf_only.push_audio(chunk, zh_wav.sample_rate).unwrap();
+    if bundles.has_streaming_zipformer() {
+        let mut zf_only =
+            NcnnSpeechEngine::zipformer_only(profile.clone(), &bundles).expect("load zipformer_only");
+        for chunk in zh_wav.samples.chunks(2_560) {
+            let _ = zf_only.push_audio(chunk, zh_wav.sample_rate).unwrap();
+        }
+        let zf_final = zf_only.finish_utterance().expect("zipformer final");
+        println!("[Zipformer-Legacy-Bench] zh.wav -> '{}'", zf_final.text);
+        assert!(!zf_final.text.is_empty());
     }
-    let zf_final = zf_only.finish_utterance().expect("zipformer final");
-    println!("[Zipformer-Final] zh.wav -> '{}'", zf_final.text);
-    assert!(!zf_final.text.is_empty());
 
     let mut sv_only =
         NcnnSpeechEngine::sense_voice_only(profile.clone(), &bundles).expect("load sense_voice_only");
