@@ -595,6 +595,10 @@ public final class CoreMLANERunner: @unchecked Sendable {
         #endif
     }
 
+    internal func enqueueLoaderBlockForTesting(_ work: @escaping @Sendable () -> Void) {
+        aneLoaderQueue.async(execute: work)
+    }
+
     /// True when local multilingual SenseVoice ASR is loaded via either CoreML ANE or `ncnn` SIMD.
     public var isMultilingualASRActive: Bool {
         if speechOverride == nil && warmupPhaseBox.withLock({ $0 == .notStarted }) {

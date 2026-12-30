@@ -1089,38 +1089,38 @@ public final class AnkerBeanBluetoothManager: NSObject, CBCentralManagerDelegate
 
     private func beginBackgroundTaskIfNeeded() {
         #if canImport(UIKit) && os(iOS)
-        backgroundTaskLock.lock()
-        let alreadyActive = (activeBackgroundTaskId != .invalid)
-        backgroundTaskLock.unlock()
+        let alreadyActive = backgroundTaskLock.withLock { activeBackgroundTaskId != .invalid }
         guard !alreadyActive else { return }
 
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.backgroundTaskLock.lock()
-            if self.activeBackgroundTaskId != .invalid {
-                self.backgroundTaskLock.unlock()
-                return
-            }
-            self.backgroundTaskLock.unlock()
-
-            let taskId = UIApplication.shared.beginBackgroundTask(
-                withName: "com.voxflow.ios.ankerbean.dictation"
-            ) { [weak self] in
-                self?.endActiveBackgroundTaskIfNeeded()
-            }
-            self.backgroundTaskLock.lock()
-            self.activeBackgroundTaskId = taskId
-            self.backgroundTaskLock.unlock()
+            self?.startUIKitBackgroundTaskOnMainActor()
         }
         #endif
     }
 
+    #if canImport(UIKit) && os(iOS)
+    @MainActor
+    private func startUIKitBackgroundTaskOnMainActor() {
+        let shouldStart = backgroundTaskLock.withLock { activeBackgroundTaskId == .invalid }
+        guard shouldStart else { return }
+        let taskId = UIApplication.shared.beginBackgroundTask(
+            withName: "com.voxflow.ios.ankerbean.dictation"
+        ) { [weak self] in
+            self?.endActiveBackgroundTaskIfNeeded()
+        }
+        backgroundTaskLock.withLock {
+            activeBackgroundTaskId = taskId
+        }
+    }
+    #endif
+
     private func endActiveBackgroundTaskIfNeeded() {
         #if canImport(UIKit) && os(iOS)
-        backgroundTaskLock.lock()
-        let taskId = activeBackgroundTaskId
-        activeBackgroundTaskId = .invalid
-        backgroundTaskLock.unlock()
+        let taskId = backgroundTaskLock.withLock { () -> UIBackgroundTaskIdentifier in
+            let current = activeBackgroundTaskId
+            activeBackgroundTaskId = .invalid
+            return current
+        }
         guard taskId != .invalid else { return }
 
         Task { @MainActor in
