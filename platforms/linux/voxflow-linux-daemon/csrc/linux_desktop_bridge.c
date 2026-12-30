@@ -558,7 +558,6 @@ static void apply_x11_non_activating_attributes(GtkWidget *win) {
         3
     );
 
-    /* XFixes empty ShapeInput region passes 100% of pointer clicks through to the active window. */
     XserverRegion empty_region = XFixesCreateRegion(dpy, NULL, 0);
     XFixesSetWindowShapeRegion(dpy, xid, ShapeInput, 0, 0, empty_region);
     XFixesDestroyRegion(dpy, empty_region);
@@ -2220,14 +2219,12 @@ static bool wl_apply_layer_hud(uint16_t target_w, uint16_t target_h) {
         if (!g_desktop.wl_surf) {
             return false;
         }
-        /* Empty wl_region input mask passes 100% of pointer clicks through on Wayland. */
         struct wl_region *empty_input = wl_compositor_create_region(g_desktop.wl_comp);
         if (empty_input) {
             wl_surface_set_input_region(g_desktop.wl_surf, empty_input);
             wl_region_destroy(empty_input);
         }
 
-        /* zwlr_layer_shell_v1 KEYBOARD_INTERACTIVITY_NONE guarantees non-focusable Wayland overlay capsule. */
         g_desktop.wl_layer_surf = zwlr_layer_shell_v1_get_layer_surface(
             g_desktop.wl_layer_shell,
             g_desktop.wl_surf,

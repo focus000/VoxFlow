@@ -23,6 +23,174 @@
   ],
   "files": [
     {
+      "path": "models/coreml-ane/qwen3-4b-ane/merges.txt",
+      "bundle": "qwen3-4b-ane",
+      "size_bytes": 1671853,
+      "sha256": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
+      "source_url": "https://huggingface.co/anemll/anemll-Qwen3-4B-ctx1024_0.3.0"
+    },
+    {
+      "path": "models/coreml-ane/qwen3-4b-ane/meta.yaml",
+      "bundle": "qwen3-4b-ane",
+      "size_bytes": 595,
+      "sha256": "e9feeba8c13ec395404e6ad1229d945c6e647af802e94863b412f346d60b27a7",
+      "source_url": "https://huggingface.co/anemll/anemll-Qwen3-4B-ctx1024_0.3.0"
+    },
+    {
+      "path": "models/coreml-ane/qwen3-4b-ane/qwen_FFN_PF_lut4_chunk_01of02.mlmodelc/analytics/coremldata.bin",
+      "bundle": "qwen3-4b-ane",
+      "size_bytes": 243,
+      "sha256": "f940f9661b267bb9282e47cd2ba5c999e4a76de57404fcc5a9f4a1b964db4863",
+      "source_url": "https://huggingface.co/anemll/anemll-Qwen3-4B-ctx1024_0.3.0"
+    },
+    {
+      "path": "models/coreml-ane/qwen3-4b-ane/qwen_FFN_PF_lut4_chunk_01of02.mlmodelc/coremldata.bin",
+      "bundle": "qwen3-4b-ane",
+      "size_bytes": 983,
+      "sha256": "a7bea695683f198193ea833dd4dc7559ac47137a672afd457a5234edac4545da",
+      "source_url": "https://huggingface.co/anemll/anemll-Qwen3-4B-ctx1024_0.3.0"
+    },
+    {
+      "path": "models/coreml-ane/qwen3-4b-ane/qwen_FFN_PF_lut4_chunk_01of02.mlmodelc/metadata.json",
+      "bundle": "qwen3-4b-ane",
+      "size_bytes": 10262,
+      "sha256": "e3f6eceb6092ff3c04fbbdc0c687a585d4f8312836f4c35b2857ddd6a2aae2a4",
+      "source_url": "https://huggingface.co/anemll/anemll-Qwen3-4B-ctx1024_0.3.0"
+    },
+    {
+      "path": "models/coreml-ane/qwen3-4b-ane/qwen_FFN_PF_lut4_chunk_01of02.mlmodelc/model.mil",
+      "bundle": "qwen3-4b-ane",
+      "size_bytes": 1289722,
+      "sha256": "2c0de5d4ed561d326247b21df67ebbd344fa644bb689a8d161608436ef8757ae",
+      "source_url": "https://huggingface.co/anemll/anemll-Qwen3-4B-ctx1024_0.3.0"
+    },
+    {
+      "path": "models/coreml-ane/qwen3-4b-ane/qwen_FFN_PF_lut4_chunk_01of02.mlmodelc/weights/weight.bin",
+      "bundle": "qwen3-4b-ane",
+      "size_bytes": 944314880,
+      "sha256": "5f65eef202f5908da7c989174df68f29344a91520d01df382e89930fc8ac8140",
+      "source_url": "https://huggingface.co/anemll/anemll-Qwen3-4B-ctx1024_0.3.0"
+    },
+    {
+      "path": "models/coreml-ane/qwen3-4b-ane/qwen_FFN_PF_lut4_chunk_02of02.mlmodelc/analytics/coremldata.bin",
+      "bundle": "qwen3-4b-ane",
+      "size_bytes": 243,
+      "sha256": "9b3e5221beac8057139104891eb8f4b3a2b53ad0a702aff31dc9b60fc0bd66c3",
+      "source_url": "https://huggingface.co/anemll/anemll-Qwen3-4B-ctx1024_0.3.0"
+    },
+    {
+      "path": "models/coreml-ane/qwen3-4b-ane/qwen_FFN_PF_lut4_chunk_02of02.mlmodelc/coremldata.bin",
+      "bundle": "qwen3-4b-ane",
+      "size_bytes": 983,
+      "sha256": "47a7d13c9ac8bd8b36abf6202b6b0f879030938a7af0b7022eb13f303f3ec5e6",
+      "source_url": "https://huggingface.co/anemll/anemll-Qwen3-4B-ctx1024_0.3.0"
+    },
+    {
+      "path": "models/coreml-ane/qwen3-4b-ane/qwen_FFN_PF_lut4_chunk_02of02.mlmodelc/metadata.json",
+      "bundle": "qwen3-4b-ane",
+      "size_bytes": 10262,
+      "sha256": "318710c5fd34a2399c6f2956b9c2ffe351cdeda6befe402351722b4085aea8a8",
+      "source_url": "https://huggingface.co/anemll/anemll-Qwen3-4B-ctx1024_0.3.0"
+    },
+    {
+      "path": "models/coreml-ane/qwen3-4b-ane/qwen_FFN_PF_lut4_chunk_02of02.mlmodelc/model.mil",
+      "bundle": "qwen3-4b-ane",
+      "size_bytes": 1291707,
+      "sha256": "472c2fe1d7c318de5d0ac9b3cd567c1ca3570ae8b1d317bfa4d9b18658e438ab",
+      "source_url": "https://huggingface.co/anemll/anemll-Qwen3-4B-ctx1024_0.3.0"
+    },
+    {
+      "path": "models/coreml-ane/qwen3-4b-ane/qwen_FFN_PF_lut4_chunk_02of02.mlmodelc/weights/weight.bin",
+      "bundle": "qwen3-4b-ane",
+      "size_bytes": 944314880,
+      "sha256": "f0543f72213b5295cf375c10b60ecb4e04ce02ff7ea2d2edf24def9f47de0ca3",
+      "source_url": "https://huggingface.co/anemll/anemll-Qwen3-4B-ctx1024_0.3.0"
+    },
+    {
+      "path": "models/coreml-ane/qwen3-4b-ane/qwen_embeddings.mlmodelc/analytics/coremldata.bin",
+      "bundle": "qwen3-4b-ane",
+      "size_bytes": 243,
+      "sha256": "a86e14522df57e2d90d8b058c42c1b8a5f1f6b11186dfb9ed74c390527483570",
+      "source_url": "https://huggingface.co/anemll/anemll-Qwen3-4B-ctx1024_0.3.0"
+    },
+    {
+      "path": "models/coreml-ane/qwen3-4b-ane/qwen_embeddings.mlmodelc/coremldata.bin",
+      "bundle": "qwen3-4b-ane",
+      "size_bytes": 501,
+      "sha256": "d04942306ac87412c0358cec9ec357be5b9f781e51e12524e1c763053480e082",
+      "source_url": "https://huggingface.co/anemll/anemll-Qwen3-4B-ctx1024_0.3.0"
+    },
+    {
+      "path": "models/coreml-ane/qwen3-4b-ane/qwen_embeddings.mlmodelc/metadata.json",
+      "bundle": "qwen3-4b-ane",
+      "size_bytes": 1847,
+      "sha256": "75c1f83d910f1e959f17b9002deed11ee3596be82741beab0158ad8aa0452ef5",
+      "source_url": "https://huggingface.co/anemll/anemll-Qwen3-4B-ctx1024_0.3.0"
+    },
+    {
+      "path": "models/coreml-ane/qwen3-4b-ane/qwen_embeddings.mlmodelc/model.mil",
+      "bundle": "qwen3-4b-ane",
+      "size_bytes": 1509,
+      "sha256": "a9e3a430a3d056c4333927aa32475b62868737e1b4b168b175b9d4b64fb432a5",
+      "source_url": "https://huggingface.co/anemll/anemll-Qwen3-4B-ctx1024_0.3.0"
+    },
+    {
+      "path": "models/coreml-ane/qwen3-4b-ane/qwen_embeddings.mlmodelc/weights/weight.bin",
+      "bundle": "qwen3-4b-ane",
+      "size_bytes": 777912448,
+      "sha256": "42bfb54b57d5ca84fcaa5a9d0c243febdf0668863d33996cbd93631caf1abfe0",
+      "source_url": "https://huggingface.co/anemll/anemll-Qwen3-4B-ctx1024_0.3.0"
+    },
+    {
+      "path": "models/coreml-ane/qwen3-4b-ane/qwen_lm_head_lut8.mlmodelc/analytics/coremldata.bin",
+      "bundle": "qwen3-4b-ane",
+      "size_bytes": 243,
+      "sha256": "9ba4088211e9882eeb9250e64cd8dc34128ab2498383a316398e9c988e58f0a2",
+      "source_url": "https://huggingface.co/anemll/anemll-Qwen3-4B-ctx1024_0.3.0"
+    },
+    {
+      "path": "models/coreml-ane/qwen3-4b-ane/qwen_lm_head_lut8.mlmodelc/coremldata.bin",
+      "bundle": "qwen3-4b-ane",
+      "size_bytes": 898,
+      "sha256": "5b36cd6b96e663ed87d7c65cfe75f2aab53e1ba16e9cab13f3d0081747bbc80b",
+      "source_url": "https://huggingface.co/anemll/anemll-Qwen3-4B-ctx1024_0.3.0"
+    },
+    {
+      "path": "models/coreml-ane/qwen3-4b-ane/qwen_lm_head_lut8.mlmodelc/metadata.json",
+      "bundle": "qwen3-4b-ane",
+      "size_bytes": 6554,
+      "sha256": "2ae569284ba26687d0d2da1b4362288b28fb69b882487bde3650dec5312a2148",
+      "source_url": "https://huggingface.co/anemll/anemll-Qwen3-4B-ctx1024_0.3.0"
+    },
+    {
+      "path": "models/coreml-ane/qwen3-4b-ane/qwen_lm_head_lut8.mlmodelc/model.mil",
+      "bundle": "qwen3-4b-ane",
+      "size_bytes": 30478,
+      "sha256": "2bf8b877d99f1eec416dd9130c3b6500752d55a86bfe722589c7c65345524ad9",
+      "source_url": "https://huggingface.co/anemll/anemll-Qwen3-4B-ctx1024_0.3.0"
+    },
+    {
+      "path": "models/coreml-ane/qwen3-4b-ane/qwen_lm_head_lut8.mlmodelc/weights/weight.bin",
+      "bundle": "qwen3-4b-ane",
+      "size_bytes": 398682176,
+      "sha256": "84dced6345d9f025b22105d74af6176fafae44ba69644668d07c364dc81a22c8",
+      "source_url": "https://huggingface.co/anemll/anemll-Qwen3-4B-ctx1024_0.3.0"
+    },
+    {
+      "path": "models/coreml-ane/qwen3-4b-ane/tokenizer_config.json",
+      "bundle": "qwen3-4b-ane",
+      "size_bytes": 8311,
+      "sha256": "5fdfe1416aaa323832d52c5bd8624a6e9bba3e9acc6ca8104f017abc775e2368",
+      "source_url": "https://huggingface.co/anemll/anemll-Qwen3-4B-ctx1024_0.3.0"
+    },
+    {
+      "path": "models/coreml-ane/qwen3-4b-ane/vocab.json",
+      "bundle": "qwen3-4b-ane",
+      "size_bytes": 2776833,
+      "sha256": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
+      "source_url": "https://huggingface.co/anemll/anemll-Qwen3-4B-ctx1024_0.3.0"
+    },
+    {
       "path": "models/qwen3-0.6b-int8/merges.txt",
       "bundle": "qwen3-0.6b-int8",
       "size_bytes": 1671839,
@@ -79,6 +247,160 @@
       "source_url": "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3_0.6b_int8"
     },
     {
+      "path": "models/qwen3-asr-0.6b-int8/merges.txt",
+      "bundle": "qwen3-asr-0.6b-int8",
+      "size_bytes": 1671839,
+      "sha256": "599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3",
+      "source_url": "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3_asr_0.6b_int8"
+    },
+    {
+      "path": "models/qwen3-asr-0.6b-int8/model.json",
+      "bundle": "qwen3-asr-0.6b-int8",
+      "size_bytes": 3246,
+      "sha256": "80324f6f9dbf2aa860e0447ce96cfbf6da4dbd1bf55b00473c02ea01afc05a18",
+      "source_url": "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3_asr_0.6b_int8"
+    },
+    {
+      "path": "models/qwen3-asr-0.6b-int8/qwen3_asr_audio_conv.ncnn.bin",
+      "bundle": "qwen3-asr-0.6b-int8",
+      "size_bytes": 22117968,
+      "sha256": "77a0ab5ea5851a52b66bcd766828050cef649ee02f26e812fb9e09287233b983",
+      "source_url": "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3_asr_0.6b_int8"
+    },
+    {
+      "path": "models/qwen3-asr-0.6b-int8/qwen3_asr_audio_conv.ncnn.param",
+      "bundle": "qwen3-asr-0.6b-int8",
+      "size_bytes": 873,
+      "sha256": "cf3d35f24138933df7087cab10721de848396ab2d4bc58e6b92c6e4a3825b569",
+      "source_url": "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3_asr_0.6b_int8"
+    },
+    {
+      "path": "models/qwen3-asr-0.6b-int8/qwen3_asr_audio_encoder.ncnn.bin",
+      "bundle": "qwen3-asr-0.6b-int8",
+      "size_bytes": 350946128,
+      "sha256": "7f1af3059095b944039c9c48018017bc3fe4d81648b539a858a385a739847a70",
+      "source_url": "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3_asr_0.6b_int8"
+    },
+    {
+      "path": "models/qwen3-asr-0.6b-int8/qwen3_asr_audio_encoder.ncnn.param",
+      "bundle": "qwen3-asr-0.6b-int8",
+      "size_bytes": 14317,
+      "sha256": "8a1794c36595d75e02e18199d3510ebdc8b0d560e964381ffea5d76b3286c7a6",
+      "source_url": "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3_asr_0.6b_int8"
+    },
+    {
+      "path": "models/qwen3-asr-0.6b-int8/qwen3_asr_decoder.ncnn.bin",
+      "bundle": "qwen3-asr-0.6b-int8",
+      "size_bytes": 468189184,
+      "sha256": "2f0d480acac978de5b6da1e360a7a48f482427eb7d4fea5cf4d5729ed33eeea3",
+      "source_url": "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3_asr_0.6b_int8"
+    },
+    {
+      "path": "models/qwen3-asr-0.6b-int8/qwen3_asr_decoder.ncnn.param",
+      "bundle": "qwen3-asr-0.6b-int8",
+      "size_bytes": 70009,
+      "sha256": "b7f93c27f033ff818311ef414608427cd8f9a0c666cf2556e4f4b0ffe0165fa8",
+      "source_url": "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3_asr_0.6b_int8"
+    },
+    {
+      "path": "models/qwen3-asr-0.6b-int8/qwen3_asr_lm_head.ncnn.param",
+      "bundle": "qwen3-asr-0.6b-int8",
+      "size_bytes": 179,
+      "sha256": "3e68be91a36ebc155b78decaf7ef828faa2cd2776a65621ed0428e34fc5d7b1a",
+      "source_url": "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3_asr_0.6b_int8"
+    },
+    {
+      "path": "models/qwen3-asr-0.6b-int8/qwen3_asr_mel.ncnn.bin",
+      "bundle": "qwen3-asr-0.6b-int8",
+      "size_bytes": 51460,
+      "sha256": "89e2f89bf9afacebd81760d1e3624683d72835ea058958049ff080a01c7020c0",
+      "source_url": "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3_asr_0.6b_int8"
+    },
+    {
+      "path": "models/qwen3-asr-0.6b-int8/qwen3_asr_mel.ncnn.param",
+      "bundle": "qwen3-asr-0.6b-int8",
+      "size_bytes": 276,
+      "sha256": "089dd47530b7fc2ba21320aeef0a27cf43197c772528a3cfad11e9963cce359b",
+      "source_url": "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3_asr_0.6b_int8"
+    },
+    {
+      "path": "models/qwen3-asr-0.6b-int8/qwen3_asr_text_embed.ncnn.bin",
+      "bundle": "qwen3-asr-0.6b-int8",
+      "size_bytes": 311164932,
+      "sha256": "ff017585f32c8b26b8c8847d7d9d965eca16d57676278bf4565a84a43a17bd16",
+      "source_url": "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3_asr_0.6b_int8"
+    },
+    {
+      "path": "models/qwen3-asr-0.6b-int8/qwen3_asr_text_embed.ncnn.param",
+      "bundle": "qwen3-asr-0.6b-int8",
+      "size_bytes": 161,
+      "sha256": "f8d8741ea4dec2e2e0a43dcbd0d9993cfa59d2a729bbabeb75bba9101f8a91ab",
+      "source_url": "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3_asr_0.6b_int8"
+    },
+    {
+      "path": "models/qwen3-asr-0.6b-int8/vocab.txt",
+      "bundle": "qwen3-asr-0.6b-int8",
+      "size_bytes": 1521125,
+      "sha256": "36c3749fd3c87e2402f612459b45ae4e6ce5488a3ecde47a8a3ea3ed3d5dda5a",
+      "source_url": "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3_asr_0.6b_int8"
+    },
+    {
+      "path": "models/qwen3.5-2b-int8/merges.txt",
+      "bundle": "qwen3.5-2b-int8",
+      "size_bytes": 3353259,
+      "sha256": "a9d356d7bdf1ef4949e3e748e95b8e10ad9d4e2e838eddc38a0a7b6b94d1db8d",
+      "source_url": "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3.5_2b_int8"
+    },
+    {
+      "path": "models/qwen3.5-2b-int8/model.json",
+      "bundle": "qwen3.5-2b-int8",
+      "size_bytes": 2488,
+      "sha256": "3a5ad84b2e455d90e7f2caa4ea5e1728bb4a92d0273f5d8049e7d561feef7e46",
+      "source_url": "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3.5_2b_int8"
+    },
+    {
+      "path": "models/qwen3.5-2b-int8/qwen3.5_2b_decoder.ncnn.bin",
+      "bundle": "qwen3.5-2b-int8",
+      "size_bytes": 1460706560,
+      "sha256": "897303c44afa813635ec84eda9555153b7560135ae838b22a60dea84008c87f9",
+      "source_url": "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3.5_2b_int8"
+    },
+    {
+      "path": "models/qwen3.5-2b-int8/qwen3.5_2b_decoder.ncnn.param",
+      "bundle": "qwen3.5-2b-int8",
+      "size_bytes": 52768,
+      "sha256": "a2e0204e18ac00b0a87ca4d89df49fadb8fac4ab57d5e4eab361f42e4d9104dd",
+      "source_url": "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3.5_2b_int8"
+    },
+    {
+      "path": "models/qwen3.5-2b-int8/qwen3.5_2b_embed_token.ncnn.bin",
+      "bundle": "qwen3.5-2b-int8",
+      "size_bytes": 1017118724,
+      "sha256": "be270e91bbcd74846010fbefe258357f7674114d4b85ae8d76eac1bbae4f2166",
+      "source_url": "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3.5_2b_int8"
+    },
+    {
+      "path": "models/qwen3.5-2b-int8/qwen3.5_2b_embed_token.ncnn.param",
+      "bundle": "qwen3.5-2b-int8",
+      "size_bytes": 161,
+      "sha256": "9c4819f711615b0bda15c83fb86957d31d7ce5313bffd1b89157ac4b256bb32d",
+      "source_url": "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3.5_2b_int8"
+    },
+    {
+      "path": "models/qwen3.5-2b-int8/qwen3.5_2b_proj_out.ncnn.param",
+      "bundle": "qwen3.5-2b-int8",
+      "size_bytes": 171,
+      "sha256": "8a6e31a307ad8976a8d5412c9483adb784223f62b41eadc6fee8c0607a4743bc",
+      "source_url": "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3.5_2b_int8"
+    },
+    {
+      "path": "models/qwen3.5-2b-int8/vocab.txt",
+      "bundle": "qwen3.5-2b-int8",
+      "size_bytes": 3112096,
+      "sha256": "8cb61ff1b417833e6f80e4a801f19777b299fc2b42f47b0fa9938c4cb1c9e32d",
+      "source_url": "https://mirrors.sdu.edu.cn/ncnn_modelzoo/qwen3.5_2b_int8"
+    },
+    {
       "path": "models/sense-voice-int8/LICENSE",
       "bundle": "sense-voice-int8",
       "size_bytes": 71,
@@ -104,13 +426,6 @@
       "bundle": "sense-voice-int8",
       "size_bytes": 161334,
       "sha256": "5360612cabac83b51426b036bf93aa5806e0d5ec15de20b57ae024e7b6a25bb7",
-      "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2"
-    },
-    {
-      "path": "models/sense-voice-int8/tokens.txt",
-      "bundle": "sense-voice-int8",
-      "size_bytes": 315894,
-      "sha256": "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc",
       "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2"
     },
     {
@@ -146,6 +461,13 @@
       "bundle": "sense-voice-int8",
       "size_bytes": 178988,
       "sha256": "b77f1794fe374a0ba1ee1dc458bfaf9349496cbbfc32780c50ba3c5a7ad8e373",
+      "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2"
+    },
+    {
+      "path": "models/sense-voice-int8/tokens.txt",
+      "bundle": "sense-voice-int8",
+      "size_bytes": 315894,
+      "sha256": "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc",
       "source_url": "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2"
     },
     {

@@ -845,7 +845,22 @@ struct DebugInspectorMacTests {
                 maxNewTokens: 64,
                 budgetMillis: 4_500
             )
-            print("[QWEN3-4B-ANE-HOMOPHONE | load=\(String(format: "%.1f", loadMs))ms] prompt_tok=\(homophoneFirst.promptTokens) gen_tok=\(homophoneFirst.generatedTokens) prefill=\(String(format: "%.1f", Double(homophoneFirst.prefillMicros)/1000.0))ms decode=\(String(format: "%.1f", Double(homophoneFirst.decodeMicros)/1000.0))ms out='\(homophoneFirst.text)' | unseen='\(unseenQuestion.text)' | cmd='\(interleavingCommand.text)'")
+            var warmTrialsMs: [Double] = []
+            for _ in 0..<5 {
+                let t0 = DispatchTime.now().uptimeNanoseconds
+                let trial = try engine4B.rewrite(
+                    rawText: homophoneInput,
+                    profile: .chatMessaging,
+                    selectedText: "",
+                    maxNewTokens: 80,
+                    budgetMillis: 4_500
+                )
+                let dtMs = Double(DispatchTime.now().uptimeNanoseconds &- t0) / 1_000_000.0
+                #expect(trial.text == homophoneFirst.text)
+                warmTrialsMs.append(dtMs)
+            }
+            let sortedTrials = warmTrialsMs.sorted()
+            print("[QWEN3-4B-ANE-HOMOPHONE | load=\(String(format: "%.1f", loadMs))ms N=5 median=\(String(format: "%.1f", sortedTrials[2]))ms range=\(String(format: "%.1f", sortedTrials[0]))..\(String(format: "%.1f", sortedTrials[4]))ms] prompt_tok=\(homophoneFirst.promptTokens) gen_tok=\(homophoneFirst.generatedTokens) prefill=\(String(format: "%.1f", Double(homophoneFirst.prefillMicros)/1000.0))ms decode=\(String(format: "%.1f", Double(homophoneFirst.decodeMicros)/1000.0))ms out='\(homophoneFirst.text)' | unseen='\(unseenQuestion.text)' | cmd='\(interleavingCommand.text)'")
 
             #expect(!homophoneFirst.text.isEmpty)
             #expect(!interleavingCommand.text.isEmpty)

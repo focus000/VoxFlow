@@ -97,8 +97,9 @@ fetch_file() {
 fetch_qwen3_asr_bundle() {
   local upstream_name="$1"
   local dest_subdir="$2"
-  local embed_min="$3"
-  local decoder_min="$4"
+  local encoder_min="$3"
+  local embed_min="$4"
+  local decoder_min="$5"
   local base_url="${VOXFLOW_NCNN_MODELZOO_BASE:-https://mirrors.sdu.edu.cn/ncnn_modelzoo}/${upstream_name}"
   local target_dir="${MODELS_DIR}/${dest_subdir}"
 
@@ -108,10 +109,10 @@ fetch_qwen3_asr_bundle() {
   fetch_file "${base_url}/merges.txt"                            "${target_dir}/merges.txt"                            1500000
   fetch_file "${base_url}/qwen3_asr_mel.ncnn.param"              "${target_dir}/qwen3_asr_mel.ncnn.param"              100
   fetch_file "${base_url}/qwen3_asr_mel.ncnn.bin"                "${target_dir}/qwen3_asr_mel.ncnn.bin"                40000
-  fetch_file "${base_url}/qwen3_asr_audio_conv.ncnn.param"       "${target_dir}/qwen3_asr_audio_conv.ncnn.param"       200
+  fetch_file "${base_url}/qwen3_asr_audio_conv.ncnn.param"       "${target_dir}/qwen3_asr_audio_conv.ncnn.param"       500
   fetch_file "${base_url}/qwen3_asr_audio_conv.ncnn.bin"         "${target_dir}/qwen3_asr_audio_conv.ncnn.bin"         20000000
-  fetch_file "${base_url}/qwen3_asr_audio_encoder.ncnn.param"    "${target_dir}/qwen3_asr_audio_encoder.ncnn.param"    5000
-  fetch_file "${base_url}/qwen3_asr_audio_encoder.ncnn.bin"      "${target_dir}/qwen3_asr_audio_encoder.ncnn.bin"      300000000
+  fetch_file "${base_url}/qwen3_asr_audio_encoder.ncnn.param"    "${target_dir}/qwen3_asr_audio_encoder.ncnn.param"    10000
+  fetch_file "${base_url}/qwen3_asr_audio_encoder.ncnn.bin"      "${target_dir}/qwen3_asr_audio_encoder.ncnn.bin"      "${encoder_min}"
   fetch_file "${base_url}/qwen3_asr_text_embed.ncnn.param"       "${target_dir}/qwen3_asr_text_embed.ncnn.param"       100
   fetch_file "${base_url}/qwen3_asr_text_embed.ncnn.bin"         "${target_dir}/qwen3_asr_text_embed.ncnn.bin"         "${embed_min}"
   fetch_file "${base_url}/qwen3_asr_lm_head.ncnn.param"          "${target_dir}/qwen3_asr_lm_head.ncnn.param"          100
@@ -170,16 +171,16 @@ fetch_qwen3_4b_ane_bundle() {
 fetch_extra_bundle() {
   case "$1" in
     qwen3-asr-0.6b-int8)
-      fetch_qwen3_asr_bundle "qwen3_asr_0.6b_int8" "qwen3-asr-0.6b-int8" 300000000 450000000
+      fetch_qwen3_asr_bundle "qwen3_asr_0.6b_int8" "qwen3-asr-0.6b-int8" 300000000 300000000 450000000
       ;;
     qwen3-asr-1.7b-int8)
-      fetch_qwen3_asr_bundle "qwen3_asr_1.7b_int8" "qwen3-asr-1.7b-int8" 600000000 1200000000
+      fetch_qwen3_asr_bundle "qwen3_asr_1.7b_int8" "qwen3-asr-1.7b-int8" 550000000 580000000 1400000000
       ;;
     qwen3.5-2b-int8)
-      fetch_qwen35_slm_bundle "qwen3.5_2b_int8" "qwen3.5-2b-int8" "qwen3.5_2b" 900000000 1300000000
+      fetch_qwen35_slm_bundle "qwen3.5_2b_int8" "qwen3.5-2b-int8" "qwen3.5_2b" 950000000 1350000000
       ;;
     qwen3.5-4b-int8)
-      fetch_qwen35_slm_bundle "qwen3.5_4b_int8" "qwen3.5-4b-int8" "qwen3.5_4b" 1100000000 2800000000
+      fetch_qwen35_slm_bundle "qwen3.5_4b_int8" "qwen3.5-4b-int8" "qwen3.5_4b" 1150000000 3500000000
       ;;
     qwen3-4b-ane)
       fetch_qwen3_4b_ane_bundle

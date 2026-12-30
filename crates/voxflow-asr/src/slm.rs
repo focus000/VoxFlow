@@ -27,11 +27,11 @@ impl NcnnSlmRewriter {
             .unwrap_or(4);
         if dir_name.contains("4b") || model_dir.join("qwen3.5_4b_decoder.ncnn.bin").is_file() {
             opt.num_threads = opt.num_threads.max(max_cores);
-            (opt, true, 25_000)
+            (opt, true, 10_000)
         } else if dir_name.contains("2b") || model_dir.join("qwen3.5_2b_decoder.ncnn.bin").is_file()
         {
             opt.num_threads = opt.num_threads.max(max_cores);
-            (opt, true, 15_000)
+            (opt, true, 6_000)
         } else {
             (opt, false, 3_000)
         }

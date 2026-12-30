@@ -446,18 +446,10 @@ public final class CoreMLANERunner: @unchecked Sendable {
         label: "com.voxflow.ane.slm-loader",
         qos: .utility
     )
-    private struct QwenSLMState: @unchecked Sendable {
-        var engine: AnyObject?
+    private struct QwenSLMState: Sendable {
+        var engine: CoreMLQwenANEEngine?
         var loading: Bool = false
         var failedRootPath: String?
-    }
-
-    private struct QwenSLMHolder: @unchecked Sendable {
-        let engine: AnyObject?
-    }
-
-    private struct QwenSLMMapHolder: @unchecked Sendable {
-        let engines: [AnyObject]
     }
 
     private let aneSerialQueue = DispatchQueue(
@@ -2080,7 +2072,7 @@ public final class CoreMLANERunner: @unchecked Sendable {
         blockingForSelectionCommand: Bool
     ) -> CoreMLQwenANEEngine? {
         let current = qwenStateBox.withLock { $0[spec] ?? QwenSLMState() }
-        if let ready = current.engine as? CoreMLQwenANEEngine {
+        if let ready = current.engine {
             return ready
         }
         guard let rootDir = resolveCoreMLQwenRootDirectory(for: spec) else {
@@ -2096,11 +2088,11 @@ public final class CoreMLANERunner: @unchecked Sendable {
         }
         if current.loading {
             slmLoaderQueue.sync {}
-            return qwenStateBox.withLock { QwenSLMHolder(engine: $0[spec]?.engine) }.engine as? CoreMLQwenANEEngine
+            return qwenStateBox.withLock { $0[spec]?.engine }
         }
         scheduleQwenANELoadIfAvailable(spec: spec)
         slmLoaderQueue.sync {}
-        return qwenStateBox.withLock { QwenSLMHolder(engine: $0[spec]?.engine) }.engine as? CoreMLQwenANEEngine
+        return qwenStateBox.withLock { $0[spec]?.engine }
     }
 
     /// Builds a Kaldi-scaled (`x 32768.0`) `[1, N]` FP32 `MLMultiArray` padded to `SenseVoicePreprocessor` `RangeDims [3200, 480000]`.
@@ -3330,10 +3322,10 @@ public final class CoreMLANERunner: @unchecked Sendable {
         editTaggerModels.removeAll()
         polishSLMModels.removeAll()
         if #available(macOS 15.0, *) {
-            _ = qwenStateBox.withLock { stateMap -> QwenSLMMapHolder in
+            _ = qwenStateBox.withLock { stateMap -> [CoreMLQwenANEEngine] in
                 let oldEngines = stateMap.values.compactMap(\.engine)
                 stateMap.removeAll()
-                return QwenSLMMapHolder(engines: oldEngines)
+                return oldEngines
             }
         }
         pingPongPools.removeAll()

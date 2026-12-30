@@ -578,13 +578,25 @@ public:
             b_data_ = m;
         } else if (type == 1 && !scales_checked_ && w == block_count_ * constant_n_) {
             scales_checked_ = true;
+            bool cloned_for_write = false;
             auto* scales = static_cast<float*>(m.data);
-            auto* weights = b_data_.empty() ? nullptr : static_cast<signed char*>(b_data_.data);
             for (int r = 0; r < constant_n_; ++r) {
-                float* row_scales = scales + static_cast<size_t>(r) * static_cast<size_t>(block_count_);
+                const float* check_row = scales + static_cast<size_t>(r) * static_cast<size_t>(block_count_);
                 for (int g = 0; g < block_count_; ++g) {
-                    if (!std::isfinite(row_scales[g]) || row_scales[g] == 0.0f) {
+                    if (!std::isfinite(check_row[g]) || check_row[g] == 0.0f) {
+                        if (!cloned_for_write) {
+                            if (m.refcount == nullptr) {
+                                m = m.clone();
+                            }
+                            if (!b_data_.empty() && b_data_.refcount == nullptr) {
+                                b_data_ = b_data_.clone();
+                            }
+                            scales = static_cast<float*>(m.data);
+                            cloned_for_write = true;
+                        }
+                        float* row_scales = scales + static_cast<size_t>(r) * static_cast<size_t>(block_count_);
                         row_scales[g] = 1.0f;
+                        auto* weights = b_data_.empty() ? nullptr : static_cast<signed char*>(b_data_.data);
                         if (weights != nullptr) {
                             const int k0 = g * block_size_;
                             const int max_kk = std::min(block_size_, constant_k_ - k0);

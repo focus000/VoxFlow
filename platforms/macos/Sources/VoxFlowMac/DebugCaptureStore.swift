@@ -264,15 +264,19 @@ public struct DebugUtteranceRecord: Identifiable, Sendable, Codable, Equatable {
     }
 }
 
-private final class AudioPlayerFinishRelay: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
-    var onFinished: (@Sendable () -> Void)?
+private final class AudioPlayerFinishRelay: NSObject, AVAudioPlayerDelegate, Sendable {
+    let onFinished: @Sendable () -> Void
+
+    init(onFinished: @escaping @Sendable () -> Void) {
+        self.onFinished = onFinished
+    }
 
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        onFinished?()
+        onFinished()
     }
 
     func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: (any Error)?) {
-        onFinished?()
+        onFinished()
     }
 }
 
@@ -305,7 +309,7 @@ public final class DebugCaptureStore {
     @ObservationIgnored
     private var audioPlayer: AVAudioPlayer?
     @ObservationIgnored
-    private let playerRelay = AudioPlayerFinishRelay()
+    private var playerRelay: AudioPlayerFinishRelay?
     @ObservationIgnored
     private var lastIssuedTimestampMs: UInt64 = 0
 
@@ -383,7 +387,7 @@ public final class DebugCaptureStore {
 
     public init(storageDirectory: URL? = nil) {
         self.storageDirectory = storageDirectory ?? Self.defaultStorageDirectory()
-        playerRelay.onFinished = { [weak self] in
+        self.playerRelay = AudioPlayerFinishRelay { [weak self] in
             Task { @MainActor [weak self] in
                 self?.playingURL = nil
                 self?.audioPlayer = nil
@@ -941,37 +945,37 @@ public final class DebugCaptureStore {
             return []
         case .qwen3Asr0_6BInt8:
             return [
-                BundleRemoteFileSpec(relativePath: "model.json", minBytes: 500),
-                BundleRemoteFileSpec(relativePath: "vocab.txt", minBytes: 1_000_000),
-                BundleRemoteFileSpec(relativePath: "merges.txt", minBytes: 1_000_000),
+                BundleRemoteFileSpec(relativePath: "model.json", minBytes: 1_000),
+                BundleRemoteFileSpec(relativePath: "vocab.txt", minBytes: 1_400_000),
+                BundleRemoteFileSpec(relativePath: "merges.txt", minBytes: 1_500_000),
                 BundleRemoteFileSpec(relativePath: "qwen3_asr_mel.ncnn.param", minBytes: 100),
-                BundleRemoteFileSpec(relativePath: "qwen3_asr_mel.ncnn.bin", minBytes: 10_000),
-                BundleRemoteFileSpec(relativePath: "qwen3_asr_audio_conv.ncnn.param", minBytes: 200),
-                BundleRemoteFileSpec(relativePath: "qwen3_asr_audio_conv.ncnn.bin", minBytes: 1_000_000),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_mel.ncnn.bin", minBytes: 40_000),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_audio_conv.ncnn.param", minBytes: 500),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_audio_conv.ncnn.bin", minBytes: 20_000_000),
                 BundleRemoteFileSpec(relativePath: "qwen3_asr_audio_encoder.ncnn.param", minBytes: 10_000),
-                BundleRemoteFileSpec(relativePath: "qwen3_asr_audio_encoder.ncnn.bin", minBytes: 100_000_000),
-                BundleRemoteFileSpec(relativePath: "qwen3_asr_text_embed.ncnn.param", minBytes: 50),
-                BundleRemoteFileSpec(relativePath: "qwen3_asr_text_embed.ncnn.bin", minBytes: 200_000_000),
-                BundleRemoteFileSpec(relativePath: "qwen3_asr_decoder.ncnn.param", minBytes: 20_000),
-                BundleRemoteFileSpec(relativePath: "qwen3_asr_decoder.ncnn.bin", minBytes: 350_000_000),
-                BundleRemoteFileSpec(relativePath: "qwen3_asr_lm_head.ncnn.param", minBytes: 50)
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_audio_encoder.ncnn.bin", minBytes: 300_000_000),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_text_embed.ncnn.param", minBytes: 100),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_text_embed.ncnn.bin", minBytes: 300_000_000),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_decoder.ncnn.param", minBytes: 50_000),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_decoder.ncnn.bin", minBytes: 450_000_000),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_lm_head.ncnn.param", minBytes: 100)
             ]
         case .qwen3Asr1_7BInt8:
             return [
-                BundleRemoteFileSpec(relativePath: "model.json", minBytes: 500),
-                BundleRemoteFileSpec(relativePath: "vocab.txt", minBytes: 1_000_000),
-                BundleRemoteFileSpec(relativePath: "merges.txt", minBytes: 1_000_000),
+                BundleRemoteFileSpec(relativePath: "model.json", minBytes: 1_000),
+                BundleRemoteFileSpec(relativePath: "vocab.txt", minBytes: 1_400_000),
+                BundleRemoteFileSpec(relativePath: "merges.txt", minBytes: 1_500_000),
                 BundleRemoteFileSpec(relativePath: "qwen3_asr_mel.ncnn.param", minBytes: 100),
-                BundleRemoteFileSpec(relativePath: "qwen3_asr_mel.ncnn.bin", minBytes: 10_000),
-                BundleRemoteFileSpec(relativePath: "qwen3_asr_audio_conv.ncnn.param", minBytes: 200),
-                BundleRemoteFileSpec(relativePath: "qwen3_asr_audio_conv.ncnn.bin", minBytes: 1_000_000),
-                BundleRemoteFileSpec(relativePath: "qwen3_asr_audio_encoder.ncnn.param", minBytes: 10_000),
-                BundleRemoteFileSpec(relativePath: "qwen3_asr_audio_encoder.ncnn.bin", minBytes: 200_000_000),
-                BundleRemoteFileSpec(relativePath: "qwen3_asr_text_embed.ncnn.param", minBytes: 50),
-                BundleRemoteFileSpec(relativePath: "qwen3_asr_text_embed.ncnn.bin", minBytes: 400_000_000),
-                BundleRemoteFileSpec(relativePath: "qwen3_asr_decoder.ncnn.param", minBytes: 20_000),
-                BundleRemoteFileSpec(relativePath: "qwen3_asr_decoder.ncnn.bin", minBytes: 1_000_000_000),
-                BundleRemoteFileSpec(relativePath: "qwen3_asr_lm_head.ncnn.param", minBytes: 50)
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_mel.ncnn.bin", minBytes: 40_000),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_audio_conv.ncnn.param", minBytes: 500),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_audio_conv.ncnn.bin", minBytes: 22_000_000),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_audio_encoder.ncnn.param", minBytes: 15_000),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_audio_encoder.ncnn.bin", minBytes: 550_000_000),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_text_embed.ncnn.param", minBytes: 100),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_text_embed.ncnn.bin", minBytes: 580_000_000),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_decoder.ncnn.param", minBytes: 50_000),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_decoder.ncnn.bin", minBytes: 1_400_000_000),
+                BundleRemoteFileSpec(relativePath: "qwen3_asr_lm_head.ncnn.param", minBytes: 100)
             ]
         case .coremlQwen3_4BAne:
             var specs: [BundleRemoteFileSpec] = [
@@ -981,40 +985,40 @@ public final class DebugCaptureStore {
                 BundleRemoteFileSpec(relativePath: "merges.txt", minBytes: 1_500_000)
             ]
             let chunks: [(String, Int64, Int64)] = [
-                ("qwen_embeddings.mlmodelc", 500_000_000, 500),
-                ("qwen_FFN_PF_lut4_chunk_01of02.mlmodelc", 700_000_000, 500_000),
-                ("qwen_FFN_PF_lut4_chunk_02of02.mlmodelc", 700_000_000, 500_000),
-                ("qwen_lm_head_lut8.mlmodelc", 250_000_000, 5_000)
+                ("qwen_embeddings.mlmodelc", 700_000_000, 500),
+                ("qwen_FFN_PF_lut4_chunk_01of02.mlmodelc", 900_000_000, 500_000),
+                ("qwen_FFN_PF_lut4_chunk_02of02.mlmodelc", 900_000_000, 500_000),
+                ("qwen_lm_head_lut8.mlmodelc", 350_000_000, 5_000)
             ]
             for (bundleName, minWeightBytes, minMilBytes) in chunks {
                 specs.append(BundleRemoteFileSpec(relativePath: "\(bundleName)/coremldata.bin", minBytes: 100))
                 specs.append(BundleRemoteFileSpec(relativePath: "\(bundleName)/metadata.json", minBytes: 300))
                 specs.append(BundleRemoteFileSpec(relativePath: "\(bundleName)/model.mil", minBytes: minMilBytes))
-                specs.append(BundleRemoteFileSpec(relativePath: "\(bundleName)/analytics/coremldata.bin", minBytes: 50))
+                specs.append(BundleRemoteFileSpec(relativePath: "\(bundleName)/analytics/coremldata.bin", minBytes: 16))
                 specs.append(BundleRemoteFileSpec(relativePath: "\(bundleName)/weights/weight.bin", minBytes: minWeightBytes))
             }
             return specs
         case .ncnnQwen35_2BInt8:
             return [
-                BundleRemoteFileSpec(relativePath: "model.json", minBytes: 500),
-                BundleRemoteFileSpec(relativePath: "vocab.txt", minBytes: 1_000_000),
-                BundleRemoteFileSpec(relativePath: "merges.txt", minBytes: 1_000_000),
-                BundleRemoteFileSpec(relativePath: "qwen3.5_2b_embed_token.ncnn.param", minBytes: 50),
-                BundleRemoteFileSpec(relativePath: "qwen3.5_2b_embed_token.ncnn.bin", minBytes: 500_000_000),
-                BundleRemoteFileSpec(relativePath: "qwen3.5_2b_decoder.ncnn.param", minBytes: 20_000),
-                BundleRemoteFileSpec(relativePath: "qwen3.5_2b_decoder.ncnn.bin", minBytes: 1_000_000_000),
-                BundleRemoteFileSpec(relativePath: "qwen3.5_2b_proj_out.ncnn.param", minBytes: 50)
+                BundleRemoteFileSpec(relativePath: "model.json", minBytes: 1_000),
+                BundleRemoteFileSpec(relativePath: "vocab.txt", minBytes: 2_800_000),
+                BundleRemoteFileSpec(relativePath: "merges.txt", minBytes: 3_000_000),
+                BundleRemoteFileSpec(relativePath: "qwen3.5_2b_embed_token.ncnn.param", minBytes: 100),
+                BundleRemoteFileSpec(relativePath: "qwen3.5_2b_embed_token.ncnn.bin", minBytes: 950_000_000),
+                BundleRemoteFileSpec(relativePath: "qwen3.5_2b_decoder.ncnn.param", minBytes: 40_000),
+                BundleRemoteFileSpec(relativePath: "qwen3.5_2b_decoder.ncnn.bin", minBytes: 1_350_000_000),
+                BundleRemoteFileSpec(relativePath: "qwen3.5_2b_proj_out.ncnn.param", minBytes: 100)
             ]
         case .ncnnQwen35_4BInt8:
             return [
-                BundleRemoteFileSpec(relativePath: "model.json", minBytes: 500),
-                BundleRemoteFileSpec(relativePath: "vocab.txt", minBytes: 1_000_000),
-                BundleRemoteFileSpec(relativePath: "merges.txt", minBytes: 1_000_000),
-                BundleRemoteFileSpec(relativePath: "qwen3.5_4b_embed_token.ncnn.param", minBytes: 50),
-                BundleRemoteFileSpec(relativePath: "qwen3.5_4b_embed_token.ncnn.bin", minBytes: 800_000_000),
-                BundleRemoteFileSpec(relativePath: "qwen3.5_4b_decoder.ncnn.param", minBytes: 20_000),
-                BundleRemoteFileSpec(relativePath: "qwen3.5_4b_decoder.ncnn.bin", minBytes: 2_000_000_000),
-                BundleRemoteFileSpec(relativePath: "qwen3.5_4b_proj_out.ncnn.param", minBytes: 50)
+                BundleRemoteFileSpec(relativePath: "model.json", minBytes: 1_000),
+                BundleRemoteFileSpec(relativePath: "vocab.txt", minBytes: 2_800_000),
+                BundleRemoteFileSpec(relativePath: "merges.txt", minBytes: 3_000_000),
+                BundleRemoteFileSpec(relativePath: "qwen3.5_4b_embed_token.ncnn.param", minBytes: 100),
+                BundleRemoteFileSpec(relativePath: "qwen3.5_4b_embed_token.ncnn.bin", minBytes: 1_150_000_000),
+                BundleRemoteFileSpec(relativePath: "qwen3.5_4b_decoder.ncnn.param", minBytes: 50_000),
+                BundleRemoteFileSpec(relativePath: "qwen3.5_4b_decoder.ncnn.bin", minBytes: 3_500_000_000),
+                BundleRemoteFileSpec(relativePath: "qwen3.5_4b_proj_out.ncnn.param", minBytes: 100)
             ]
         }
     }

@@ -49,6 +49,7 @@ RUSTFLAGS="-D warnings" cargo test \
 
 RUSTFLAGS="-D warnings" cargo test --locked --offline --release \
     -p voxflow-types \
+    -p voxflow-ncnn-sys \
     -p voxflow-dict \
     -p voxflow-ctx \
     -p voxflow-polish \
@@ -161,7 +162,7 @@ for shared_dir in models third_party; do
 done
 cd \"${LINUX_DIR}\"
 RUSTFLAGS=\"-D warnings\" cargo test --locked --offline --release \
-    -p voxflow-types -p voxflow-hw -p voxflow-ctx -p voxflow-dict -p voxflow-polish \
+    -p voxflow-types -p voxflow-ncnn-sys -p voxflow-hw -p voxflow-ctx -p voxflow-dict -p voxflow-polish \
     -p voxflow-bean -p voxflow-core -p voxflow-audio -p voxflow-asr -p voxflow-ffi -p voxflow-linux-daemon
 SMOKE_HOME=\"/tmp/vf-prepush-home.\$\$\"
 trap 'rm -rf \"\${SMOKE_HOME}\"' EXIT

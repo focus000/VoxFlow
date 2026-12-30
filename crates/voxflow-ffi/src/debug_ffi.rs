@@ -1,8 +1,11 @@
 use core::ffi::c_char;
+#[cfg(not(target_os = "ios"))]
 use std::collections::HashMap;
+#[cfg(not(target_os = "ios"))]
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::Ordering;
+#[cfg(not(target_os = "ios"))]
 use std::sync::{Mutex, OnceLock};
 
 use voxflow_core::{
@@ -48,6 +51,7 @@ pub const VF_POLISH_TIER_1_DETERMINISTIC: u32 = 1;
 pub const VF_POLISH_TIER_2_EDIT_TAGGER: u32 = 2;
 pub const VF_POLISH_TIER_3_SLM: u32 = 3;
 
+#[cfg(not(target_os = "ios"))]
 static PREVIEW_POLISH_ENGINES: OnceLock<
     Mutex<HashMap<(PathBuf, QwenBackendSelection), FastPolishEngine>>,
 > = OnceLock::new();
