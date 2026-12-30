@@ -16,9 +16,31 @@ pub struct NcnnSlmRewriter {
 }
 
 impl NcnnSlmRewriter {
-    /// Creates a lazy [`NcnnSlmRewriter`] pointing to `model_dir` (`0.6B` conservative default).
+    fn infer_defaults_for_dir(model_dir: &Path, mut opt: ExecOptions) -> (ExecOptions, bool, u64) {
+        let dir_name = model_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let max_cores = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8) as u32)
+            .unwrap_or(4);
+        if dir_name.contains("4b") || model_dir.join("qwen3.5_4b_decoder.ncnn.bin").is_file() {
+            opt.num_threads = opt.num_threads.max(max_cores);
+            (opt, true, 25_000)
+        } else if dir_name.contains("2b") || model_dir.join("qwen3.5_2b_decoder.ncnn.bin").is_file()
+        {
+            opt.num_threads = opt.num_threads.max(max_cores);
+            (opt, true, 15_000)
+        } else {
+            (opt, false, 3_000)
+        }
+    }
+
+    /// Creates a lazy [`NcnnSlmRewriter`] pointing to `model_dir`, auto-configuring homophone correction and budget for `2B` / `4B` bundles.
     pub fn new(model_dir: PathBuf, opt: ExecOptions) -> Self {
-        Self::new_with_options(model_dir, opt, false, 3_000)
+        let (tuned_opt, homophone, budget_ms) = Self::infer_defaults_for_dir(&model_dir, opt);
+        Self::new_with_options(model_dir, tuned_opt, homophone, budget_ms)
     }
 
     /// Creates a lazy [`NcnnSlmRewriter`] with explicit homophone-correction prompt and minimum dictation budget.
@@ -68,61 +90,27 @@ impl NcnnSlmRewriter {
                 if !bundles.has_qwen3_slm() {
                     return None;
                 }
-                Some(Arc::new(Self::new_with_options(
-                    bundles.qwen3_slm_dir,
-                    opt,
-                    false,
-                    3_000,
-                )))
+                Some(Arc::new(Self::new(bundles.qwen3_slm_dir, opt)))
             }
             QwenBackendSelection::NcnnQwen35_2bInt8 => {
                 if !bundles.has_qwen35_2b_slm() {
                     return None;
                 }
-                opt.num_threads = opt.num_threads.max(4);
-                Some(Arc::new(Self::new_with_options(
-                    bundles.qwen35_2b_slm_dir(),
-                    opt,
-                    true,
-                    6_000,
-                )))
+                Some(Arc::new(Self::new(bundles.qwen35_2b_slm_dir(), opt)))
             }
             QwenBackendSelection::NcnnQwen35_4bInt8 => {
                 if !bundles.has_qwen35_4b_slm() {
                     return None;
                 }
-                opt.num_threads = opt.num_threads.max(4);
-                Some(Arc::new(Self::new_with_options(
-                    bundles.qwen35_4b_slm_dir(),
-                    opt,
-                    true,
-                    6_000,
-                )))
+                Some(Arc::new(Self::new(bundles.qwen35_4b_slm_dir(), opt)))
             }
             QwenBackendSelection::Auto => {
                 if bundles.has_qwen3_slm() {
-                    Some(Arc::new(Self::new_with_options(
-                        bundles.qwen3_slm_dir,
-                        opt,
-                        false,
-                        3_000,
-                    )))
+                    Some(Arc::new(Self::new(bundles.qwen3_slm_dir, opt)))
                 } else if bundles.has_qwen35_2b_slm() {
-                    opt.num_threads = opt.num_threads.max(4);
-                    Some(Arc::new(Self::new_with_options(
-                        bundles.qwen35_2b_slm_dir(),
-                        opt,
-                        true,
-                        6_000,
-                    )))
+                    Some(Arc::new(Self::new(bundles.qwen35_2b_slm_dir(), opt)))
                 } else if bundles.has_qwen35_4b_slm() {
-                    opt.num_threads = opt.num_threads.max(4);
-                    Some(Arc::new(Self::new_with_options(
-                        bundles.qwen35_4b_slm_dir(),
-                        opt,
-                        true,
-                        6_000,
-                    )))
+                    Some(Arc::new(Self::new(bundles.qwen35_4b_slm_dir(), opt)))
                 } else {
                     None
                 }
@@ -187,7 +175,7 @@ impl Tier3SlmRewriter for NcnnSlmRewriter {
                 spoken_instruction,
                 selected_text,
                 128,
-                budget_ms.max(6_000),
+                budget_ms.max(self.min_dictation_budget_ms).max(6_000),
             )
             .ok()?;
         (!out.text.trim().is_empty()).then_some(out.text)
