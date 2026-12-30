@@ -8,6 +8,7 @@
 //! floating capsule HUD, `org.kde.StatusNotifierItem` tray, and BlueZ `org.bluez` `GDBus` adapter.
 
 pub mod bluez_bean;
+pub mod debug_inspector;
 pub mod fallback;
 pub mod ipc;
 pub mod platform_bridge;
@@ -992,6 +993,517 @@ mod tests {
         payload.push(b'\n');
         shutdown_stream.write_all(&payload).unwrap();
         handle.join().expect("join daemon thread");
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn tray_and_debug_inspector_action_tags_map_exhaustively() {
+        use crate::platform_bridge::{
+            VF_LINUX_TRAY_ACTION_CLEAR_DEBUG_HISTORY, VF_LINUX_TRAY_ACTION_CYCLE_QWEN,
+            VF_LINUX_TRAY_ACTION_OPEN_DEBUG, VF_LINUX_TRAY_ACTION_SET_ASR_AUTO,
+            VF_LINUX_TRAY_ACTION_SET_ASR_SENSE_VOICE, VF_LINUX_TRAY_ACTION_SET_ASR_ZIPFORMER,
+            VF_LINUX_TRAY_ACTION_SET_QWEN_AUTO, VF_LINUX_TRAY_ACTION_SET_QWEN_BYPASS,
+            VF_LINUX_TRAY_ACTION_SET_QWEN_FORCE_ON, VF_LINUX_TRAY_ACTION_SET_QWEN_OFF,
+        };
+        use voxflow_types::{AsrModelSelection, QwenPolishMode};
+
+        assert_eq!(
+            LinuxTrayAction::from_tag(VF_LINUX_TRAY_ACTION_OPEN_DEBUG),
+            Some(LinuxTrayAction::OpenDebugInspector)
+        );
+        assert_eq!(
+            LinuxTrayAction::from_tag(VF_LINUX_TRAY_ACTION_CYCLE_QWEN),
+            Some(LinuxTrayAction::CycleQwenMode)
+        );
+        assert_eq!(
+            LinuxTrayAction::from_tag(VF_LINUX_TRAY_ACTION_SET_ASR_AUTO),
+            Some(LinuxTrayAction::SetAsrModel(AsrModelSelection::Auto))
+        );
+        assert_eq!(
+            LinuxTrayAction::from_tag(VF_LINUX_TRAY_ACTION_SET_ASR_SENSE_VOICE),
+            Some(LinuxTrayAction::SetAsrModel(
+                AsrModelSelection::NcnnSenseVoiceInt8
+            ))
+        );
+        assert_eq!(
+            LinuxTrayAction::from_tag(VF_LINUX_TRAY_ACTION_SET_ASR_ZIPFORMER),
+            Some(LinuxTrayAction::SetAsrModel(
+                AsrModelSelection::NcnnZipformerBilingual
+            ))
+        );
+        assert_eq!(
+            LinuxTrayAction::from_tag(VF_LINUX_TRAY_ACTION_SET_QWEN_AUTO),
+            Some(LinuxTrayAction::SetQwenMode(QwenPolishMode::Auto))
+        );
+        assert_eq!(
+            LinuxTrayAction::from_tag(VF_LINUX_TRAY_ACTION_SET_QWEN_FORCE_ON),
+            Some(LinuxTrayAction::SetQwenMode(QwenPolishMode::ForceOn))
+        );
+        assert_eq!(
+            LinuxTrayAction::from_tag(VF_LINUX_TRAY_ACTION_SET_QWEN_OFF),
+            Some(LinuxTrayAction::SetQwenMode(
+                QwenPolishMode::OffDeterministicOnly
+            ))
+        );
+        assert_eq!(
+            LinuxTrayAction::from_tag(VF_LINUX_TRAY_ACTION_SET_QWEN_BYPASS),
+            Some(LinuxTrayAction::SetQwenMode(QwenPolishMode::BypassRaw))
+        );
+        assert_eq!(
+            LinuxTrayAction::from_tag(VF_LINUX_TRAY_ACTION_CLEAR_DEBUG_HISTORY),
+            Some(LinuxTrayAction::ClearDebugHistory)
+        );
+        assert_eq!(LinuxTrayAction::from_tag(999), None);
+    }
+
+    #[test]
+    fn configurable_polish_backend_switches_all_four_qwen_modes_and_enforces_password_shield() {
+        use std::sync::atomic::AtomicUsize;
+        use voxflow_core::{PolishBackend, PolishRequest, PolishTierUsed, SessionId};
+        use voxflow_polish::Tier3SlmRewriter;
+        use voxflow_types::QwenPolishMode;
+
+        use crate::debug_inspector::ConfigurableLinuxPolishBackend;
+
+        struct CountingMockSlm {
+            calls: AtomicUsize,
+        }
+
+        impl Tier3SlmRewriter for CountingMockSlm {
+            fn rewrite_selection(
+                &self,
+                selected_text: &str,
+                _spoken_instruction: &str,
+                _locale: &str,
+                _budget_ms: u64,
+            ) -> Option<String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Some(selected_text.to_uppercase())
+            }
+
+            fn polish_dictation(
+                &self,
+                _profile_tag: u32,
+                raw_transcript: &str,
+                _locale: &str,
+                _budget_ms: u64,
+            ) -> Option<String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Some(format!("<think>reasoning</think>Sure, here it is: {raw_transcript}"))
+            }
+        }
+
+        let slm = Arc::new(CountingMockSlm {
+            calls: AtomicUsize::new(0),
+        });
+        let mode_arc = Arc::new(Mutex::new(QwenPolishMode::BypassRaw));
+        let backend = ConfigurableLinuxPolishBackend::with_slm_rewriter(
+            Arc::clone(&mode_arc),
+            Some(Arc::clone(&slm) as Arc<dyn Tier3SlmRewriter>),
+            None,
+        );
+
+        let base_req = PolishRequest {
+            session_id: SessionId::INITIAL,
+            raw: RawTranscript::from_plain_text("  um hello world  ", true),
+            profile: AppContextProfile::ProseDocument,
+            surrounding: SurroundingContext {
+                locale: "en-US".to_owned(),
+                is_secure_field: false,
+                ..SurroundingContext::default()
+            },
+            lexicon: Vec::new(),
+            budget: Millis::FAST_POLISH_BUDGET,
+        };
+
+        let bypass_res = backend.polish(&base_req).unwrap();
+        assert_eq!(bypass_res.tier_used, PolishTierUsed::BypassPassthrough);
+        assert_eq!(bypass_res.polished_text, "um hello world");
+        assert_eq!(slm.calls.load(Ordering::SeqCst), 0);
+
+        backend.set_mode(QwenPolishMode::OffDeterministicOnly);
+        let repair_req = PolishRequest {
+            raw: RawTranscript::from_plain_text("we ship tomorrow i mean next Monday", true),
+            ..base_req.clone()
+        };
+        let off_res = backend.polish(&repair_req).unwrap();
+        assert_ne!(off_res.tier_used, PolishTierUsed::Tier3SpeculativeSlm);
+        assert_eq!(slm.calls.load(Ordering::SeqCst), 0);
+
+        backend.set_mode(QwenPolishMode::Auto);
+        let auto_short = backend.polish(&base_req).unwrap();
+        assert_eq!(auto_short.polished_text, "Hello world.");
+        assert_eq!(slm.calls.load(Ordering::SeqCst), 0);
+
+        backend.set_mode(QwenPolishMode::ForceOn);
+        let force_res = backend.polish(&base_req).unwrap();
+        assert_eq!(force_res.tier_used, PolishTierUsed::Tier3SpeculativeSlm);
+        assert_eq!(force_res.polished_text, "Hello world.");
+        assert_eq!(slm.calls.load(Ordering::SeqCst), 1);
+
+        let secure_req = PolishRequest {
+            surrounding: SurroundingContext {
+                locale: "en-US".to_owned(),
+                is_secure_field: true,
+                ..SurroundingContext::default()
+            },
+            ..base_req
+        };
+        let secure_res = backend.polish(&secure_req).unwrap();
+        assert_ne!(secure_res.tier_used, PolishTierUsed::Tier3SpeculativeSlm);
+        assert_eq!(
+            slm.calls.load(Ordering::SeqCst),
+            1,
+            "Password Shield must block Qwen3-0.6B calls even in ForceOn mode"
+        );
+    }
+
+    #[test]
+    fn debug_capture_ring_bounds_20_wavs_distinguishes_bean_vs_mic_and_enforces_password_shield() {
+        use voxflow_audio::read_wav_file;
+        use voxflow_core::{PolishResult, PolishTierUsed};
+        use voxflow_types::{AsrModelSelection, AudioCaptureSourceKind, QwenPolishMode};
+
+        use crate::debug_inspector::{DebugCaptureStore, UtteranceCaptureTap, MAX_DEBUG_CAPTURES};
+
+        let cap_dir = unique_temp_dir("debug-captures");
+        let mut store = DebugCaptureStore::open(cap_dir.clone());
+        let mut tap = UtteranceCaptureTap::new();
+
+        let pcm_100ms: Vec<f32> = (0..1_600)
+            .map(|i| 0.25 * ((i as f32) * 0.1).sin())
+            .collect();
+
+        tap.arm_session(
+            AudioCaptureSourceKind::AnkerBeanBle,
+            "com.1password.1Password".to_owned(),
+            AppContextProfile::ProseDocument,
+            true,
+        );
+        assert!(tap.is_shielded());
+        tap.push_pcm(&pcm_100ms, SampleRateHz::PCM_16KHZ);
+        tap.seal_asr(
+            AsrModelSelection::NcnnSenseVoiceInt8,
+            "my-secret-passphrase".to_owned(),
+            12,
+        );
+        tap.seal_polish(
+            true,
+            QwenPolishMode::Auto,
+            &PolishResult {
+                polished_text: "my-secret-passphrase".to_owned(),
+                tier_used: PolishTierUsed::Tier1DeterministicAst,
+                latency: Millis::new(1),
+                applied_lexicon_terms: Vec::new(),
+                stripped_filler_count: 0,
+                resolved_backtrack: false,
+            },
+        );
+        assert!(
+            tap.take_completed(QwenPolishMode::Auto).is_none(),
+            "Password Shield must yield zero CompletedDebugUtterance records"
+        );
+        assert!(store.records().is_empty());
+        assert_eq!(std::fs::read_dir(&cap_dir).unwrap().count(), 0);
+
+        for idx in 1..=25_u64 {
+            let src = if idx % 2 == 0 {
+                AudioCaptureSourceKind::AnkerBeanBle
+            } else {
+                AudioCaptureSourceKind::LocalMicrophone
+            };
+            tap.arm_session(
+                src,
+                "org.telegram.desktop".to_owned(),
+                AppContextProfile::ChatMessaging,
+                false,
+            );
+            tap.push_pcm(&pcm_100ms, SampleRateHz::PCM_16KHZ);
+            tap.seal_asr(
+                AsrModelSelection::NcnnSenseVoiceInt8,
+                format!("raw utterance {idx}"),
+                22,
+            );
+            tap.seal_polish(
+                false,
+                QwenPolishMode::OffDeterministicOnly,
+                &PolishResult {
+                    polished_text: format!("Polished utterance {idx}."),
+                    tier_used: PolishTierUsed::Tier1DeterministicAst,
+                    latency: Millis::new(1),
+                    applied_lexicon_terms: Vec::new(),
+                    stripped_filler_count: 0,
+                    resolved_backtrack: false,
+                },
+            );
+            let done = tap
+                .take_completed(QwenPolishMode::OffDeterministicOnly)
+                .expect("non-secure utterance sealed");
+            let rec = store.record_completed(done).expect("persist debug capture");
+            if src == AudioCaptureSourceKind::AnkerBeanBle {
+                assert_eq!(rec.wav_filename, format!("utt-{idx}-bean.wav"));
+            } else {
+                assert_eq!(rec.wav_filename, format!("utt-{idx}-mic.wav"));
+            }
+        }
+
+        assert_eq!(store.records().len(), MAX_DEBUG_CAPTURES);
+        assert_eq!(store.records()[0].utterance_id, 25);
+        assert_eq!(store.records()[MAX_DEBUG_CAPTURES - 1].utterance_id, 6);
+        assert!(!cap_dir.join("utt-1-mic.wav").exists());
+        assert!(!cap_dir.join("utt-5-mic.wav").exists());
+        assert!(cap_dir.join("utt-6-bean.wav").is_file());
+        assert!(cap_dir.join("utt-25-mic.wav").is_file());
+
+        let wav_audio = read_wav_file(&cap_dir.join("utt-25-mic.wav")).expect("valid PCM16 WAV");
+        assert_eq!(wav_audio.sample_rate, SampleRateHz::PCM_16KHZ);
+        assert_eq!(wav_audio.channels, 1);
+        assert_eq!(wav_audio.samples.len(), 1_600);
+
+        let reopened = DebugCaptureStore::open(cap_dir.clone());
+        assert_eq!(reopened.records().len(), MAX_DEBUG_CAPTURES);
+        assert_eq!(reopened.records()[0].utterance_id, 25);
+
+        store.clear_all().expect("clear history");
+        assert!(store.records().is_empty());
+        let wav_files_left = std::fs::read_dir(&cap_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".wav"))
+            .count();
+        assert_eq!(wav_files_left, 0);
+
+        let _ = std::fs::remove_dir_all(&cap_dir);
+    }
+
+    #[test]
+    fn live_daemon_ipc_model_and_qwen_switching_debug_captures_password_shield_and_ab_wav() {
+        use voxflow_types::{AsrModelSelection, QwenPolishMode};
+
+        use crate::debug_inspector::{evaluate_ab_wav, format_ab_wav_table};
+        use crate::ipc::ENV_DEBUG_CAPTURE_DIR;
+        use crate::runtime::{query_debug_status, send_cli_set_asr_model, send_cli_set_qwen_mode};
+
+        let _env_guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let models_dir = ensure_test_models_dir();
+        let data_dir = unique_temp_dir("debug-ipc-data");
+        let cap_dir = unique_temp_dir("debug-ipc-captures");
+        std::env::set_var(ENV_DATA_DIR, &data_dir);
+        std::env::set_var(ENV_DEBUG_CAPTURE_DIR, &cap_dir);
+
+        let sock_path = unique_temp_path("debug-ipc", "sock");
+        let lex_path = unique_temp_path("debug-lex", "json");
+        std::env::set_var("VOXFLOW_LEXICON_PATH", &lex_path);
+
+        let offline_asr = send_cli_set_asr_model(
+            AsrModelSelection::NcnnSenseVoiceInt8,
+            Some(&sock_path),
+        )
+        .expect("offline set-asr-model");
+        assert!(!offline_asr.daemon_running);
+        assert_eq!(
+            offline_asr.overrides.asr_model,
+            AsrModelSelection::NcnnSenseVoiceInt8
+        );
+
+        let offline_qwen =
+            send_cli_set_qwen_mode(QwenPolishMode::OffDeterministicOnly, Some(&sock_path))
+                .expect("offline set-qwen");
+        assert_eq!(
+            offline_qwen.overrides.qwen_mode,
+            QwenPolishMode::OffDeterministicOnly
+        );
+
+        let daemon_sock = sock_path.clone();
+        let handle = thread::spawn(move || {
+            run_daemon(Some(&daemon_sock), true).expect("daemon exited cleanly");
+        });
+
+        let mut stream_opt = None;
+        for _ in 0..80 {
+            if let Ok(s) = UnixStream::connect(&sock_path) {
+                stream_opt = Some(s);
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let mut writer = stream_opt.expect("connected to daemon socket");
+        writer
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .expect("set read timeout");
+        let mut reader = BufReader::new(writer.try_clone().expect("clone socket"));
+
+        fn send_req(w: &mut UnixStream, req: &IpcRequest) {
+            use std::io::Write;
+            let mut bytes = serde_json::to_vec(req).unwrap();
+            bytes.push(b'\n');
+            w.write_all(&bytes).unwrap();
+            w.flush().unwrap();
+        }
+
+        fn next_event(r: &mut BufReader<UnixStream>) -> IpcEvent {
+            use std::io::BufRead;
+            let mut line = String::new();
+            let n = r.read_line(&mut line).expect("read daemon event");
+            assert!(n > 0);
+            serde_json::from_str(line.trim()).expect("parse IpcEvent")
+        }
+
+        let boot_dbg = query_debug_status(Some(&sock_path)).expect("boot debug-status");
+        assert!(boot_dbg.daemon_running);
+        assert_eq!(
+            boot_dbg.overrides.asr_model,
+            AsrModelSelection::NcnnSenseVoiceInt8
+        );
+        assert_eq!(
+            boot_dbg.overrides.qwen_mode,
+            QwenPolishMode::OffDeterministicOnly
+        );
+
+        let switched_zip = send_cli_set_asr_model(
+            AsrModelSelection::NcnnZipformerBilingual,
+            Some(&sock_path),
+        )
+        .expect("live switch to zipformer");
+        assert_eq!(
+            switched_zip.overrides.asr_model,
+            AsrModelSelection::NcnnZipformerBilingual
+        );
+
+        let switched_bypass =
+            send_cli_set_qwen_mode(QwenPolishMode::BypassRaw, Some(&sock_path))
+                .expect("live switch to bypass");
+        assert_eq!(switched_bypass.overrides.qwen_mode, QwenPolishMode::BypassRaw);
+
+        let zh_wav = models_dir.join("sense-voice-int8/test_wavs/zh.wav");
+        assert!(zh_wav.is_file());
+
+        send_req(
+            &mut writer,
+            &IpcRequest::Hello {
+                client_kind: "fcitx5".to_owned(),
+                client_id: "dbg-ic".to_owned(),
+                pid: Some(std::process::id()),
+            },
+        );
+        let _ = next_event(&mut reader);
+
+        send_req(
+            &mut writer,
+            &IpcRequest::TriggerDown {
+                timestamp_ms: Some(100),
+                context: IpcContextPayload {
+                    app_name: "Telegram".to_owned(),
+                    app_id: "org.telegram.desktop".to_owned(),
+                    supports_preedit: true,
+                    ..IpcContextPayload::default()
+                },
+            },
+        );
+        send_req(
+            &mut writer,
+            &IpcRequest::FeedWav {
+                wav_path: zh_wav.display().to_string(),
+            },
+        );
+        send_req(
+            &mut writer,
+            &IpcRequest::TriggerUp {
+                timestamp_ms: Some(3_500),
+            },
+        );
+        for _ in 0..512 {
+            if matches!(next_event(&mut reader), IpcEvent::CommitText { .. }) {
+                break;
+            }
+        }
+
+        let after_non_secure = query_debug_status(Some(&sock_path)).unwrap();
+        assert_eq!(after_non_secure.recent_captures.len(), 1);
+        let first_cap = &after_non_secure.recent_captures[0];
+        assert_eq!(
+            first_cap.asr_model,
+            AsrModelSelection::NcnnZipformerBilingual
+        );
+        assert_eq!(first_cap.qwen_mode, QwenPolishMode::BypassRaw);
+        assert!(Path::new(&first_cap.wav_path).is_file());
+        assert!(!first_cap.raw_transcript.trim().is_empty());
+
+        send_req(
+            &mut writer,
+            &IpcRequest::TriggerDown {
+                timestamp_ms: Some(4_000),
+                context: IpcContextPayload {
+                    app_name: "1Password".to_owned(),
+                    app_id: "com.1password.1Password".to_owned(),
+                    is_password: true,
+                    fcitx_capability_flags: FCITX5_CAPABILITY_PASSWORD,
+                    supports_preedit: true,
+                    ..IpcContextPayload::default()
+                },
+            },
+        );
+        send_req(
+            &mut writer,
+            &IpcRequest::FeedWav {
+                wav_path: zh_wav.display().to_string(),
+            },
+        );
+        send_req(
+            &mut writer,
+            &IpcRequest::TriggerUp {
+                timestamp_ms: Some(7_500),
+            },
+        );
+        for _ in 0..512 {
+            if matches!(next_event(&mut reader), IpcEvent::CommitText { .. }) {
+                break;
+            }
+        }
+
+        let after_secure = query_debug_status(Some(&sock_path)).unwrap();
+        assert_eq!(
+            after_secure.recent_captures.len(),
+            1,
+            "Password Shield utterance must write zero WAVs and zero debug_index records"
+        );
+        let wav_count = std::fs::read_dir(&cap_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".wav"))
+            .count();
+        assert_eq!(wav_count, 1);
+
+        send_req(&mut writer, &IpcRequest::Shutdown);
+        handle.join().expect("join daemon thread");
+
+        let ab_report =
+            evaluate_ab_wav(&zh_wav, Some("org.telegram.desktop")).expect("ab-wav matrix");
+        assert_eq!(ab_report.entries.len(), 4);
+        for entry in &ab_report.entries {
+            assert!(!entry.raw_transcript.trim().is_empty());
+            assert!(!entry.polished_text.trim().is_empty());
+        }
+        if ab_report.qwen_model_installed {
+            for entry in ab_report
+                .entries
+                .iter()
+                .filter(|e| e.qwen_mode == QwenPolishMode::ForceOn)
+            {
+                assert_eq!(
+                    entry.polish_tier,
+                    voxflow_core::PolishTierUsed::Tier3SpeculativeSlm
+                );
+            }
+        }
+        let table = format_ab_wav_table(&ab_report);
+        assert!(table.contains("SenseVoiceSmall-INT8"));
+        assert!(table.contains("StreamingZipformer-Bi"));
+        assert!(table.contains("Qwen Force On"));
+
+        std::env::remove_var(ENV_DEBUG_CAPTURE_DIR);
+        let _ = std::fs::remove_file(&lex_path);
+        let _ = std::fs::remove_dir_all(&cap_dir);
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

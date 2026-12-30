@@ -12,10 +12,14 @@ use voxflow_ctx::{
     classify_context, detect_secure_field, infer_chinese_script, sanitize_surrounding_context,
     WindowSignals, FCITX5_CAPABILITY_PASSWORD, IBUS_PURPOSE_PASSWORD, IBUS_PURPOSE_PIN,
 };
-use voxflow_types::BeanPhaseTag;
+use voxflow_types::{AsrModelSelection, BeanPhaseTag, QwenPolishMode};
+
+use crate::debug_inspector::DebugStatusSummary;
 
 pub const ENV_SOCKET_PATH: &str = "VOXFLOW_SOCKET";
 pub const ENV_DATA_DIR: &str = "VOXFLOW_DATA_DIR";
+pub const ENV_STATE_DIR: &str = "VOXFLOW_STATE_DIR";
+pub const ENV_DEBUG_CAPTURE_DIR: &str = "VOXFLOW_DEBUG_CAPTURE_DIR";
 pub const BINARY_FRAME_MAGIC: [u8; 2] = [b'V', b'F'];
 pub const MAX_IPC_FRAME_BYTES: usize = 512 * 1024;
 
@@ -89,6 +93,49 @@ pub fn resolve_lexicon_path() -> PathBuf {
 /// Resolves the persistent Anker Soundcore Work (`D3200`) [`BeanPairingStore`] in VoxFlow's data directory.
 pub fn resolve_bean_pairing_store() -> BeanPairingStore {
     BeanPairingStore::in_dir(resolve_voxflow_data_dir())
+}
+
+/// Resolves VoxFlow's per-user state directory under `$VOXFLOW_STATE_DIR`, `$VOXFLOW_DATA_DIR/state`,
+/// `$XDG_STATE_HOME/voxflow`, or `~/.local/state/voxflow`.
+pub fn resolve_voxflow_state_dir() -> PathBuf {
+    if let Some(override_dir) = env::var_os(ENV_STATE_DIR) {
+        if !override_dir.is_empty() {
+            return PathBuf::from(override_dir);
+        }
+    }
+    if let Some(data_override) = env::var_os(ENV_DATA_DIR) {
+        if !data_override.is_empty() {
+            return PathBuf::from(data_override).join("state");
+        }
+    }
+    if let Some(xdg_state) = env::var_os("XDG_STATE_HOME") {
+        if !xdg_state.is_empty() {
+            return PathBuf::from(xdg_state).join("voxflow");
+        }
+    }
+    if let Some(home) = env::var_os("HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home).join(".local/state/voxflow");
+        }
+    }
+    let uid = current_euid();
+    PathBuf::from(format!("/tmp/voxflow-{uid}-state"))
+}
+
+/// Resolves the bounded 20-utterance WAV debug capture directory under `$VOXFLOW_DEBUG_CAPTURE_DIR`,
+/// `$XDG_STATE_HOME/voxflow/debug-captures`, or `~/.local/state/voxflow/debug-captures`.
+pub fn resolve_debug_capture_dir() -> PathBuf {
+    if let Some(override_dir) = env::var_os(ENV_DEBUG_CAPTURE_DIR) {
+        if !override_dir.is_empty() {
+            return PathBuf::from(override_dir);
+        }
+    }
+    resolve_voxflow_state_dir().join("debug-captures")
+}
+
+/// Resolves the persisted `debug_overrides.json` path storing [`voxflow_types::PipelineOverrideConfig`].
+pub fn resolve_debug_overrides_path() -> PathBuf {
+    resolve_voxflow_state_dir().join("debug_overrides.json")
 }
 
 fn current_euid() -> u32 {
@@ -332,6 +379,15 @@ pub enum IpcRequest {
         timestamp_ms: Option<u64>,
     },
     BeanStatus,
+    DebugStatus,
+    DebugSetAsrModel {
+        asr_model: AsrModelSelection,
+    },
+    DebugSetQwenMode {
+        qwen_mode: QwenPolishMode,
+    },
+    DebugClearCaptures,
+    DebugOpenInspector,
     Status,
     Ping,
     Shutdown,
@@ -457,6 +513,9 @@ pub enum IpcEvent {
     },
     BeanStatusReport {
         bean: BeanStatusSummary,
+    },
+    DebugStatusReport {
+        status: DebugStatusSummary,
     },
     Pong,
     Ack {

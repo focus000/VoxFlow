@@ -2,11 +2,16 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use voxflow_linux_daemon::debug_inspector::{
+    evaluate_ab_wav, format_ab_wav_table, validate_linux_asr_model, DebugStatusSummary,
+};
 use voxflow_linux_daemon::platform_bridge::run_hud_self_test;
 use voxflow_linux_daemon::runtime::{
-    query_local_status, run_daemon, send_cli_bean_action, send_cli_session_action,
-    transcribe_wav_file, CliBeanAction, CliSessionAction,
+    query_debug_status, query_local_status, run_daemon, send_cli_bean_action,
+    send_cli_session_action, send_cli_set_asr_model, send_cli_set_qwen_mode, transcribe_wav_file,
+    CliBeanAction, CliSessionAction,
 };
+use voxflow_types::{AsrModelSelection, QwenPolishMode};
 
 #[derive(Debug, PartialEq, Eq)]
 enum CliCommand {
@@ -26,6 +31,25 @@ enum CliCommand {
     },
     Status {
         socket: Option<PathBuf>,
+        json: bool,
+    },
+    DebugStatus {
+        socket: Option<PathBuf>,
+        json: bool,
+    },
+    SetAsrModel {
+        asr_model: AsrModelSelection,
+        socket: Option<PathBuf>,
+        json: bool,
+    },
+    SetQwenMode {
+        qwen_mode: QwenPolishMode,
+        socket: Option<PathBuf>,
+        json: bool,
+    },
+    AbWav {
+        wav_path: PathBuf,
+        app_id: Option<String>,
         json: bool,
     },
     TranscribeWav {
@@ -50,6 +74,15 @@ fn parse_hot_mic_toggle(raw: &str) -> Result<bool, String> {
     }
 }
 
+fn parse_linux_asr_slug(raw: &str) -> Result<AsrModelSelection, String> {
+    let parsed = AsrModelSelection::from_slug(raw).map_err(|e| e.to_string())?;
+    validate_linux_asr_model(parsed).map_err(|e| e.to_string())
+}
+
+fn parse_qwen_slug(raw: &str) -> Result<QwenPolishMode, String> {
+    QwenPolishMode::from_slug(raw).map_err(|e| e.to_string())
+}
+
 fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
     if args.is_empty() {
         return Ok(CliCommand::Daemon {
@@ -61,6 +94,8 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
     let mut mode: Option<&str> = None;
     let mut control_action: Option<CliSessionAction> = None;
     let mut bean_action: Option<CliBeanAction> = None;
+    let mut asr_model: Option<AsrModelSelection> = None;
+    let mut qwen_mode: Option<QwenPolishMode> = None;
     let mut socket: Option<PathBuf> = None;
     let mut wav_path: Option<PathBuf> = None;
     let mut app_id: Option<String> = None;
@@ -77,12 +112,61 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
             idx += 1;
             continue;
         }
+        if let Some(inline_val) = arg.strip_prefix("--set-asr-model=") {
+            asr_model = Some(parse_linux_asr_slug(inline_val)?);
+            mode = Some("set-asr-model");
+            idx += 1;
+            continue;
+        }
+        if let Some(inline_val) = arg.strip_prefix("--set-qwen=") {
+            qwen_mode = Some(parse_qwen_slug(inline_val)?);
+            mode = Some("set-qwen");
+            idx += 1;
+            continue;
+        }
+        if let Some(inline_val) = arg.strip_prefix("--ab-wav=") {
+            if inline_val.trim().is_empty() {
+                return Err("--ab-wav requires a <wav_path> argument".to_owned());
+            }
+            wav_path = Some(PathBuf::from(inline_val));
+            mode = Some("ab-wav");
+            idx += 1;
+            continue;
+        }
 
         match arg {
             "--help" | "-h" | "help" => return Ok(CliCommand::Help),
             "--version" | "-V" | "version" => return Ok(CliCommand::Version),
             "--daemon" | "daemon" => mode = Some("daemon"),
             "--status" | "status" => mode = Some("status"),
+            "--debug-status" | "debug-status" => mode = Some("debug-status"),
+            "--set-asr-model" | "set-asr-model" => {
+                idx += 1;
+                let Some(val) = args.get(idx) else {
+                    return Err(
+                        "--set-asr-model requires <auto|ncnn-sense-voice-int8|ncnn-zipformer-bilingual>"
+                            .to_owned(),
+                    );
+                };
+                asr_model = Some(parse_linux_asr_slug(val)?);
+                mode = Some("set-asr-model");
+            }
+            "--set-qwen" | "set-qwen" => {
+                idx += 1;
+                let Some(val) = args.get(idx) else {
+                    return Err("--set-qwen requires <auto|on|off|bypass>".to_owned());
+                };
+                qwen_mode = Some(parse_qwen_slug(val)?);
+                mode = Some("set-qwen");
+            }
+            "--ab-wav" | "ab-wav" => {
+                idx += 1;
+                let Some(val) = args.get(idx) else {
+                    return Err("--ab-wav requires a <wav_path> argument".to_owned());
+                };
+                wav_path = Some(PathBuf::from(val));
+                mode = Some("ab-wav");
+            }
             "--start" | "--trigger-down" | "start" => {
                 mode = Some("control");
                 control_action = Some(CliSessionAction::Start);
@@ -165,6 +249,27 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
             json,
         }),
         "status" => Ok(CliCommand::Status { socket, json }),
+        "debug-status" => Ok(CliCommand::DebugStatus { socket, json }),
+        "set-asr-model" => Ok(CliCommand::SetAsrModel {
+            asr_model: asr_model.unwrap_or(AsrModelSelection::Auto),
+            socket,
+            json,
+        }),
+        "set-qwen" => Ok(CliCommand::SetQwenMode {
+            qwen_mode: qwen_mode.unwrap_or(QwenPolishMode::Auto),
+            socket,
+            json,
+        }),
+        "ab-wav" => {
+            let Some(path) = wav_path else {
+                return Err("missing <wav_path> for --ab-wav".to_owned());
+            };
+            Ok(CliCommand::AbWav {
+                wav_path: path,
+                app_id,
+                json,
+            })
+        }
         "transcribe-wav" => {
             let Some(path) = wav_path else {
                 return Err("missing <wav_path> for --transcribe-wav".to_owned());
@@ -196,6 +301,11 @@ fn print_usage() {
          \x20 bean-hot-mic | --bean-hot-mic <on|off> Enable or disable Clamshell Hot-Mic Standby on paired Bean\n\
          \x20 bean-status | --bean-status           Print Anker Soundcore Work pairing and battery status\n\
          \x20 status | --status                     Print HardwareCapabilities, RuntimeProfile, and Bean status\n\
+         \x20 debug-status | --debug-status         Print live overrides, Bean status, and recent WAV captures\n\
+         \x20 --set-asr-model <auto|ncnn-sense-voice-int8|ncnn-zipformer-bilingual>\n\
+         \x20                                       Live-switch Linux ASR recognizer and persist override\n\
+         \x20 --set-qwen <auto|on|off|bypass>       Live-switch Qwen3-0.6B polish policy and persist override\n\
+         \x20 --ab-wav <path.wav> [--app-id ID]     Compare SenseVoice vs Zipformer x Qwen Off vs Force On\n\
          \x20 --transcribe-wav <path> [--app-id ID] Run full DSP + ncnn VAD/ASR + FastPolish pipeline on WAV\n\
          \x20 --self-test-hud                       Verify GTK/X11 non-activating capsule HUD & Mutter guard\n\
          \x20 --help                                Show usage\n\
@@ -205,6 +315,89 @@ fn print_usage() {
          \x20 --no-hud                              Run daemon without mapping GTK floating HUD\n\
          \x20 --json                                Emit pure JSON output",
         env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn print_debug_status_human(status: &DebugStatusSummary) {
+    println!("VoxFlow Linux Debug Inspector v{}", status.version);
+    println!(
+        "Daemon:          {} ({})",
+        if status.daemon_running {
+            "running"
+        } else {
+            "offline"
+        },
+        status.socket_path
+    );
+    println!("Session State:   {}", status.session_state);
+    println!(
+        "Live RMS:        {:+.1} dBFS (input={}, secure_shield={})",
+        status.live_rms_dbfs, status.audio_backend, status.secure_field_active
+    );
+    println!(
+        "Hardware Tier:   {:?} ({:?})",
+        status.profile.tier, status.profile.backend
+    );
+    println!(
+        "ASR Override:    {} ({})",
+        status.overrides.asr_model.as_slug(),
+        status.overrides.asr_model.display_label()
+    );
+    println!(
+        "Qwen Override:   {} ({}, installed={})",
+        status.overrides.qwen_mode.as_slug(),
+        status.overrides.qwen_mode.display_label(),
+        status.qwen_model_installed
+    );
+    println!("Overrides File:  {}", status.overrides_path);
+    println!(
+        "Capture Ring:    {} ({}/20 utterances)",
+        status.capture_dir,
+        status.recent_captures.len()
+    );
+    println!(
+        "Anker Bean:      phase={:?} mac={} fw={} bean_batt={} case_batt={} hot_mic={} ({})",
+        status.bean.phase,
+        status.bean.paired_mac.as_deref().unwrap_or("none"),
+        if status.bean.firmware.is_empty() {
+            "none"
+        } else {
+            &status.bean.firmware
+        },
+        status
+            .bean
+            .bean_battery_pct
+            .map_or_else(|| "n/a".to_owned(), |p| format!("{p}%")),
+        status
+            .bean
+            .case_battery_pct
+            .map_or_else(|| "n/a".to_owned(), |p| format!("{p}%")),
+        if status.bean.hot_mic_standby {
+            "on"
+        } else {
+            "off"
+        },
+        status.bean.status_text
+    );
+    for rec in &status.recent_captures {
+        println!(
+            "  [#{:>2}] {:?} | {} ms | {:+.1} dBFS | {} ms | {} / {} ({:?})",
+            rec.utterance_id,
+            rec.source,
+            rec.duration_ms,
+            rec.rms_dbfs,
+            rec.latency_ms,
+            rec.asr_model.as_slug(),
+            rec.qwen_mode.as_slug(),
+            rec.polish_tier
+        );
+        println!("        Raw:      {}", rec.raw_transcript);
+        println!("        Polished: {}", rec.polished_transcript);
+        println!("        WAV:      {}", rec.wav_path);
+    }
+    println!(
+        "JSON:\n{}",
+        serde_json::to_string_pretty(status).expect("serialize debug status JSON")
     );
 }
 
@@ -413,6 +606,111 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        CliCommand::DebugStatus { socket, json } => match query_debug_status(socket.as_deref()) {
+            Ok(status) => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&status)
+                            .expect("serialize debug status JSON")
+                    );
+                } else {
+                    print_debug_status_human(&status);
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("voxflow-linux-daemon debug-status error: {err}");
+                ExitCode::from(1)
+            }
+        },
+        CliCommand::SetAsrModel {
+            asr_model,
+            socket,
+            json,
+        } => match send_cli_set_asr_model(asr_model, socket.as_deref()) {
+            Ok(status) => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&status)
+                            .expect("serialize debug status JSON")
+                    );
+                } else {
+                    println!(
+                        "Active ASR Model: {} ({})",
+                        status.overrides.asr_model.as_slug(),
+                        status.overrides.asr_model.display_label()
+                    );
+                    println!(
+                        "JSON:\n{}",
+                        serde_json::to_string_pretty(&status)
+                            .expect("serialize debug status JSON")
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("voxflow-linux-daemon set-asr-model error: {err}");
+                ExitCode::from(1)
+            }
+        },
+        CliCommand::SetQwenMode {
+            qwen_mode,
+            socket,
+            json,
+        } => match send_cli_set_qwen_mode(qwen_mode, socket.as_deref()) {
+            Ok(status) => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&status)
+                            .expect("serialize debug status JSON")
+                    );
+                } else {
+                    println!(
+                        "Active Qwen3-0.6B Mode: {} ({})",
+                        status.overrides.qwen_mode.as_slug(),
+                        status.overrides.qwen_mode.display_label()
+                    );
+                    println!(
+                        "JSON:\n{}",
+                        serde_json::to_string_pretty(&status)
+                            .expect("serialize debug status JSON")
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("voxflow-linux-daemon set-qwen error: {err}");
+                ExitCode::from(1)
+            }
+        },
+        CliCommand::AbWav {
+            wav_path,
+            app_id,
+            json,
+        } => match evaluate_ab_wav(Path::new(&wav_path), app_id.as_deref()) {
+            Ok(report) => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).expect("serialize ab-wav JSON")
+                    );
+                } else {
+                    print!("{}", format_ab_wav_table(&report));
+                    println!(
+                        "\nJSON:\n{}",
+                        serde_json::to_string_pretty(&report).expect("serialize ab-wav JSON")
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("voxflow-linux-daemon ab-wav error: {err}");
+                ExitCode::from(1)
+            }
+        },
         CliCommand::SelfTestHud { json } => match run_hud_self_test() {
             Ok(report) => {
                 if json {
@@ -523,5 +821,80 @@ mod tests {
 
         assert!(parse_cli_args(&to_args(&["--bean-hot-mic"])).is_err());
         assert!(parse_cli_args(&to_args(&["--bean-hot-mic", "maybe"])).is_err());
+    }
+
+    #[test]
+    fn cli_parser_handles_debug_status_set_asr_set_qwen_and_ab_wav_flags() {
+        assert_eq!(
+            parse_cli_args(&to_args(&["--debug-status", "--json"])).unwrap(),
+            CliCommand::DebugStatus {
+                socket: None,
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&to_args(&[
+                "--set-asr-model",
+                "ncnn-sense-voice-int8",
+                "--socket",
+                "/tmp/vf-dbg.sock"
+            ]))
+            .unwrap(),
+            CliCommand::SetAsrModel {
+                asr_model: AsrModelSelection::NcnnSenseVoiceInt8,
+                socket: Some(PathBuf::from("/tmp/vf-dbg.sock")),
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&to_args(&["--set-asr-model=ncnn-zipformer-bilingual"])).unwrap(),
+            CliCommand::SetAsrModel {
+                asr_model: AsrModelSelection::NcnnZipformerBilingual,
+                socket: None,
+                json: false,
+            }
+        );
+        assert!(parse_cli_args(&to_args(&["--set-asr-model", "coreml-sense-voice-ane"])).is_err());
+        assert!(parse_cli_args(&to_args(&["--set-asr-model", "apple-on-device-speech"])).is_err());
+
+        assert_eq!(
+            parse_cli_args(&to_args(&["--set-qwen", "on", "--json"])).unwrap(),
+            CliCommand::SetQwenMode {
+                qwen_mode: QwenPolishMode::ForceOn,
+                socket: None,
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&to_args(&["--set-qwen=off"])).unwrap(),
+            CliCommand::SetQwenMode {
+                qwen_mode: QwenPolishMode::OffDeterministicOnly,
+                socket: None,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&to_args(&["set-qwen", "bypass"])).unwrap(),
+            CliCommand::SetQwenMode {
+                qwen_mode: QwenPolishMode::BypassRaw,
+                socket: None,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&to_args(&[
+                "--ab-wav",
+                "/tmp/sample.wav",
+                "--app-id",
+                "org.telegram.desktop",
+                "--json"
+            ]))
+            .unwrap(),
+            CliCommand::AbWav {
+                wav_path: PathBuf::from("/tmp/sample.wav"),
+                app_id: Some("org.telegram.desktop".to_owned()),
+                json: true,
+            }
+        );
     }
 }

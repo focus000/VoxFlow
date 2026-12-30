@@ -126,9 +126,31 @@ typedef struct VfDesktopState {
     bool bean_hot_mic_standby;
     int32_t bean_battery_pct;
     char bean_status_utf8[VF_BEAN_STATUS_UTF8_CAP];
-    uint32_t tray_actions[16];
+    uint32_t tray_actions[32];
     size_t tray_action_head;
     size_t tray_action_count;
+    VfLinuxDebugInspectorState debug_state;
+    VfLinuxDebugUtteranceRow debug_rows[VF_LINUX_DEBUG_MAX_ROWS];
+    size_t debug_row_count;
+    GtkWidget *debug_window;
+    GtkWidget *debug_version_label;
+    GtkWidget *debug_hw_label;
+    GtkWidget *debug_session_label;
+    GtkWidget *debug_rms_label;
+    GtkWidget *debug_bean_label;
+    GtkWidget *debug_asr_combo;
+    GtkWidget *debug_qwen_combo;
+    GtkWidget *debug_qwen_badge_label;
+    GtkListStore *debug_list_store;
+    GtkWidget *debug_tree_view;
+    GtkWidget *debug_detail_meta_label;
+    GtkWidget *debug_detail_raw_label;
+    GtkWidget *debug_detail_polished_label;
+    GtkWidget *debug_play_btn;
+    GtkWidget *debug_clear_btn;
+    bool debug_suppress_cb;
+    uint64_t debug_selected_id;
+    char debug_selected_wav_path[VF_LINUX_DEBUG_PATH_CAP];
 } VfDesktopState;
 
 static VfDesktopState g_desktop = {0};
@@ -591,11 +613,11 @@ static void push_tray_action(uint32_t action_tag) {
     if (action_tag == VF_LINUX_TRAY_ACTION_NONE) {
         return;
     }
-    if (g_desktop.tray_action_count >= 16u) {
-        g_desktop.tray_action_head = (g_desktop.tray_action_head + 1u) % 16u;
+    if (g_desktop.tray_action_count >= 32u) {
+        g_desktop.tray_action_head = (g_desktop.tray_action_head + 1u) % 32u;
         g_desktop.tray_action_count -= 1u;
     }
-    size_t slot = (g_desktop.tray_action_head + g_desktop.tray_action_count) % 16u;
+    size_t slot = (g_desktop.tray_action_head + g_desktop.tray_action_count) % 32u;
     g_desktop.tray_actions[slot] = action_tag;
     g_desktop.tray_action_count += 1u;
 }
@@ -617,6 +639,783 @@ static bool ensure_tray_gtk_ready(void) {
     return gdk_display_get_default() != NULL;
 }
 
+static const char *qwen_mode_short_label(uint32_t tag) {
+    switch (tag) {
+        case VF_QWEN_MODE_FORCE_ON:
+            return "Force On";
+        case VF_QWEN_MODE_OFF_DETERMINISTIC:
+            return "Off Rule-Only";
+        case VF_QWEN_MODE_BYPASS_RAW:
+            return "Bypass Raw";
+        default:
+            return "Auto";
+    }
+}
+
+static const char *asr_model_short_label(uint32_t tag) {
+    switch (tag) {
+        case VF_ASR_MODEL_NCNN_SENSE_VOICE_INT8:
+            return "SenseVoice-INT8";
+        case VF_ASR_MODEL_NCNN_ZIPFORMER_BILINGUAL:
+            return "Zipformer-Bi";
+        default:
+            return "Auto";
+    }
+}
+
+static const char *polish_tier_short_label(uint32_t tag) {
+    switch (tag) {
+        case VF_POLISH_TIER_3_SLM:
+            return "T3-Qwen";
+        case VF_POLISH_TIER_2_EDIT_TAGGER:
+            return "T2-Edit";
+        case VF_POLISH_TIER_1_DETERMINISTIC:
+            return "T1-Fast";
+        default:
+            return "Raw";
+    }
+}
+
+static const char *bean_phase_short_label(uint32_t tag) {
+    switch (tag) {
+        case VF_BEAN_PHASE_SCANNING:
+            return "Scanning";
+        case VF_BEAN_PHASE_CONNECTING:
+            return "Connecting";
+        case VF_BEAN_PHASE_HANDSHAKING:
+            return "Handshaking";
+        case VF_BEAN_PHASE_AWAITING_CASE_BUTTON:
+            return "AwaitingCaseButton";
+        case VF_BEAN_PHASE_AUTH_LOCKED:
+            return "AuthLocked";
+        case VF_BEAN_PHASE_READY_IDLE:
+            return "ReadyIdle";
+        case VF_BEAN_PHASE_STARTING_STREAM:
+            return "StartingStream";
+        case VF_BEAN_PHASE_STREAMING_LIVE:
+            return "StreamingLive";
+        case VF_BEAN_PHASE_DRAINING_TAIL:
+            return "DrainingTail";
+        default:
+            return "Unpaired";
+    }
+}
+
+static const char *capture_source_short_label(uint32_t tag) {
+    switch (tag) {
+        case 1u:
+            return "Anker Bean";
+        case 2u:
+            return "Replay WAV";
+        default:
+            return "Local Mic";
+    }
+}
+
+enum {
+    VF_DBG_COL_ID_U64 = 0,
+    VF_DBG_COL_ID_STR,
+    VF_DBG_COL_SOURCE,
+    VF_DBG_COL_PIPELINE,
+    VF_DBG_COL_DURATION,
+    VF_DBG_COL_RMS,
+    VF_DBG_COL_LATENCY,
+    VF_DBG_COL_RAW_PREVIEW,
+    VF_DBG_COL_POLISHED_PREVIEW,
+    VF_DBG_COL_RAW_FULL,
+    VF_DBG_COL_POLISHED_FULL,
+    VF_DBG_COL_WAV_PATH,
+    VF_DBG_COL_APP_PROFILE,
+    VF_DBG_NUM_COLS
+};
+
+static PangoAttrList *create_tabular_monospace_attrs(void) {
+    PangoAttrList *attrs = pango_attr_list_new();
+    pango_attr_list_insert(attrs, pango_attr_family_new("Monospace"));
+    pango_attr_list_insert(attrs, pango_attr_font_features_new("tnum=1"));
+    return attrs;
+}
+
+static void apply_label_tabular_monospace(GtkWidget *label) {
+    PangoAttrList *attrs = create_tabular_monospace_attrs();
+    gtk_label_set_attributes(GTK_LABEL(label), attrs);
+    pango_attr_list_unref(attrs);
+}
+
+static void apply_label_bold(GtkWidget *label) {
+    PangoAttrList *attrs = pango_attr_list_new();
+    pango_attr_list_insert(attrs, pango_attr_weight_new(PANGO_WEIGHT_SEMIBOLD));
+    gtk_label_set_attributes(GTK_LABEL(label), attrs);
+    pango_attr_list_unref(attrs);
+}
+
+static void sanitize_single_line_preview(char *dst, size_t cap, const char *src) {
+    if (cap == 0) {
+        return;
+    }
+    if (!src || src[0] == '\0') {
+        snprintf(dst, cap, "%s", "(empty)");
+        return;
+    }
+    size_t j = 0;
+    for (size_t i = 0; src[i] != '\0' && j + 1u < cap; ++i) {
+        char c = src[i];
+        if (c == '\n' || c == '\r' || c == '\t') {
+            if (j > 0 && dst[j - 1u] != ' ') {
+                dst[j++] = ' ';
+            }
+        } else {
+            dst[j++] = c;
+        }
+    }
+    dst[j] = '\0';
+}
+
+static int asr_tag_to_combo_idx(uint32_t tag) {
+    switch (tag) {
+        case VF_ASR_MODEL_NCNN_SENSE_VOICE_INT8:
+            return 1;
+        case VF_ASR_MODEL_NCNN_ZIPFORMER_BILINGUAL:
+            return 2;
+        default:
+            return 0;
+    }
+}
+
+static int qwen_tag_to_combo_idx(uint32_t tag) {
+    switch (tag) {
+        case VF_QWEN_MODE_FORCE_ON:
+            return 1;
+        case VF_QWEN_MODE_OFF_DETERMINISTIC:
+            return 2;
+        case VF_QWEN_MODE_BYPASS_RAW:
+            return 3;
+        default:
+            return 0;
+    }
+}
+
+static void on_debug_asr_combo_changed(GtkComboBox *combo, gpointer user_data) {
+    (void)user_data;
+    if (g_desktop.debug_suppress_cb) {
+        return;
+    }
+    gint idx = gtk_combo_box_get_active(combo);
+    if (idx == 1) {
+        push_tray_action(VF_LINUX_TRAY_ACTION_SET_ASR_SENSE_VOICE);
+    } else if (idx == 2) {
+        push_tray_action(VF_LINUX_TRAY_ACTION_SET_ASR_ZIPFORMER);
+    } else if (idx == 0) {
+        push_tray_action(VF_LINUX_TRAY_ACTION_SET_ASR_AUTO);
+    }
+}
+
+static void on_debug_qwen_combo_changed(GtkComboBox *combo, gpointer user_data) {
+    (void)user_data;
+    if (g_desktop.debug_suppress_cb) {
+        return;
+    }
+    gint idx = gtk_combo_box_get_active(combo);
+    if (idx == 1) {
+        push_tray_action(VF_LINUX_TRAY_ACTION_SET_QWEN_FORCE_ON);
+    } else if (idx == 2) {
+        push_tray_action(VF_LINUX_TRAY_ACTION_SET_QWEN_OFF);
+    } else if (idx == 3) {
+        push_tray_action(VF_LINUX_TRAY_ACTION_SET_QWEN_BYPASS);
+    } else if (idx == 0) {
+        push_tray_action(VF_LINUX_TRAY_ACTION_SET_QWEN_AUTO);
+    }
+}
+
+static void on_debug_tree_selection_changed(GtkTreeSelection *selection, gpointer user_data) {
+    (void)user_data;
+    GtkTreeModel *model = NULL;
+    GtkTreeIter iter;
+    if (gtk_tree_selection_get_selected(selection, &model, &iter)) {
+        guint64 id_val = 0;
+        gchar *raw_full = NULL;
+        gchar *polished_full = NULL;
+        gchar *wav_path = NULL;
+        gchar *app_prof = NULL;
+        gtk_tree_model_get(
+            model,
+            &iter,
+            VF_DBG_COL_ID_U64, &id_val,
+            VF_DBG_COL_RAW_FULL, &raw_full,
+            VF_DBG_COL_POLISHED_FULL, &polished_full,
+            VF_DBG_COL_WAV_PATH, &wav_path,
+            VF_DBG_COL_APP_PROFILE, &app_prof,
+            -1
+        );
+        g_desktop.debug_selected_id = (uint64_t)id_val;
+        snprintf(
+            g_desktop.debug_selected_wav_path,
+            sizeof(g_desktop.debug_selected_wav_path),
+            "%s",
+            wav_path ? wav_path : ""
+        );
+        char meta_buf[768];
+        snprintf(
+            meta_buf,
+            sizeof(meta_buf),
+            "Context: %.120s   |   WAV: %.520s",
+            (app_prof && app_prof[0] != '\0') ? app_prof : "unknown",
+            (wav_path && wav_path[0] != '\0') ? wav_path : "none"
+        );
+        if (g_desktop.debug_detail_meta_label) {
+            gtk_label_set_text(GTK_LABEL(g_desktop.debug_detail_meta_label), meta_buf);
+        }
+        if (g_desktop.debug_detail_raw_label) {
+            gtk_label_set_text(
+                GTK_LABEL(g_desktop.debug_detail_raw_label),
+                (raw_full && raw_full[0] != '\0') ? raw_full : "(empty)"
+            );
+        }
+        if (g_desktop.debug_detail_polished_label) {
+            gtk_label_set_text(
+                GTK_LABEL(g_desktop.debug_detail_polished_label),
+                (polished_full && polished_full[0] != '\0') ? polished_full : "(empty)"
+            );
+        }
+        if (g_desktop.debug_play_btn) {
+            bool can_play = (wav_path && wav_path[0] != '\0' && access(wav_path, R_OK) == 0);
+            gtk_widget_set_sensitive(g_desktop.debug_play_btn, can_play ? TRUE : FALSE);
+        }
+        g_free(raw_full);
+        g_free(polished_full);
+        g_free(wav_path);
+        g_free(app_prof);
+    } else {
+        g_desktop.debug_selected_wav_path[0] = '\0';
+        if (g_desktop.debug_detail_meta_label) {
+            gtk_label_set_text(
+                GTK_LABEL(g_desktop.debug_detail_meta_label),
+                "Select a non-secure utterance above to inspect transcripts and WAV audio."
+            );
+        }
+        if (g_desktop.debug_detail_raw_label) {
+            gtk_label_set_text(GTK_LABEL(g_desktop.debug_detail_raw_label), "-");
+        }
+        if (g_desktop.debug_detail_polished_label) {
+            gtk_label_set_text(GTK_LABEL(g_desktop.debug_detail_polished_label), "-");
+        }
+        if (g_desktop.debug_play_btn) {
+            gtk_widget_set_sensitive(g_desktop.debug_play_btn, FALSE);
+        }
+    }
+}
+
+static void on_debug_play_wav_clicked(GtkButton *btn, gpointer user_data) {
+    (void)btn;
+    (void)user_data;
+    if (g_desktop.debug_selected_wav_path[0] == '\0' ||
+        access(g_desktop.debug_selected_wav_path, R_OK) != 0) {
+        return;
+    }
+    const char *candidates[3] = { "pw-play", "aplay", "paplay" };
+    gchar *player = NULL;
+    for (size_t i = 0; i < 3u; ++i) {
+        player = g_find_program_in_path(candidates[i]);
+        if (player != NULL) {
+            break;
+        }
+    }
+    if (!player) {
+        return;
+    }
+    gchar *argv[3];
+    argv[0] = player;
+    argv[1] = g_desktop.debug_selected_wav_path;
+    argv[2] = NULL;
+    (void)g_spawn_async(
+        NULL,
+        argv,
+        NULL,
+        (GSpawnFlags)(G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL),
+        NULL,
+        NULL,
+        NULL,
+        NULL
+    );
+    g_free(player);
+}
+
+static void on_debug_clear_history_clicked(GtkButton *btn, gpointer user_data) {
+    (void)btn;
+    (void)user_data;
+    push_tray_action(VF_LINUX_TRAY_ACTION_CLEAR_DEBUG_HISTORY);
+}
+
+static void append_debug_tree_column(
+    GtkTreeView *tree,
+    const char *title,
+    int model_col,
+    bool tabular_mono,
+    bool expand,
+    int min_width
+) {
+    GtkCellRenderer *renderer = gtk_cell_renderer_text_new();
+    if (tabular_mono) {
+        PangoAttrList *attrs = create_tabular_monospace_attrs();
+        g_object_set(renderer, "attributes", attrs, "xalign", 1.0f, NULL);
+        pango_attr_list_unref(attrs);
+    }
+    if (expand) {
+        g_object_set(renderer, "ellipsize", PANGO_ELLIPSIZE_END, NULL);
+    }
+    GtkTreeViewColumn *col = gtk_tree_view_column_new_with_attributes(
+        title,
+        renderer,
+        "text", model_col,
+        NULL
+    );
+    gtk_tree_view_column_set_resizable(col, TRUE);
+    gtk_tree_view_column_set_expand(col, expand ? TRUE : FALSE);
+    if (min_width > 0) {
+        gtk_tree_view_column_set_min_width(col, min_width);
+    }
+    gtk_tree_view_append_column(tree, col);
+}
+
+static void refresh_debug_inspector_widgets(bool repopulate_rows) {
+    if (!g_desktop.debug_window) {
+        return;
+    }
+
+    const VfLinuxDebugInspectorState *st = &g_desktop.debug_state;
+    char ver_buf[96];
+    snprintf(
+        ver_buf,
+        sizeof(ver_buf),
+        "%s · Debug Inspector",
+        st->version_utf8[0] != '\0' ? st->version_utf8 : "VoxFlow v0.1.11"
+    );
+    gtk_label_set_text(GTK_LABEL(g_desktop.debug_version_label), ver_buf);
+
+    gtk_label_set_text(
+        GTK_LABEL(g_desktop.debug_hw_label),
+        st->hardware_utf8[0] != '\0' ? st->hardware_utf8 : "Auto Hardware Profile"
+    );
+
+    char sess_buf[160];
+    if (st->secure_field_active) {
+        snprintf(
+            sess_buf,
+            sizeof(sess_buf),
+            "%.60s  [Password Shield: 0 WAV / 0 Log]",
+            st->session_state_utf8[0] != '\0' ? st->session_state_utf8 : "Idle"
+        );
+    } else {
+        snprintf(
+            sess_buf,
+            sizeof(sess_buf),
+            "%.60s",
+            st->session_state_utf8[0] != '\0' ? st->session_state_utf8 : "Idle"
+        );
+    }
+    gtk_label_set_text(GTK_LABEL(g_desktop.debug_session_label), sess_buf);
+
+    char rms_buf[192];
+    float rms_val = isfinite(st->rms_dbfs) ? st->rms_dbfs : -96.0f;
+    snprintf(
+        rms_buf,
+        sizeof(rms_buf),
+        "%+6.1f dBFS   |   Input: %.90s",
+        (double)rms_val,
+        st->audio_backend_utf8[0] != '\0' ? st->audio_backend_utf8 : "closed_idle"
+    );
+    gtk_label_set_text(GTK_LABEL(g_desktop.debug_rms_label), rms_buf);
+
+    char bean_batt[32];
+    if (st->bean_battery_pct >= 0 && st->bean_battery_pct <= 100) {
+        if (st->case_battery_pct >= 0 && st->case_battery_pct <= 100) {
+            snprintf(
+                bean_batt,
+                sizeof(bean_batt),
+                "%d%% (Case %d%%)",
+                (int)st->bean_battery_pct,
+                (int)st->case_battery_pct
+            );
+        } else {
+            snprintf(bean_batt, sizeof(bean_batt), "%d%%", (int)st->bean_battery_pct);
+        }
+    } else {
+        snprintf(bean_batt, sizeof(bean_batt), "%s", "n/a");
+    }
+
+    char bean_buf[320];
+    snprintf(
+        bean_buf,
+        sizeof(bean_buf),
+        "Phase: %-14s | Batt: %-15s | MAC: %-17s | FW: %-6s | Hot-Mic: %-3s | %.80s",
+        bean_phase_short_label(st->bean_phase_tag),
+        bean_batt,
+        st->bean_mac_utf8[0] != '\0' ? st->bean_mac_utf8 : "none",
+        st->bean_firmware_utf8[0] != '\0' ? st->bean_firmware_utf8 : "none",
+        st->bean_hot_mic_standby ? "on" : "off",
+        st->bean_status_utf8[0] != '\0' ? st->bean_status_utf8 : "Not paired"
+    );
+    gtk_label_set_text(GTK_LABEL(g_desktop.debug_bean_label), bean_buf);
+
+    gtk_label_set_text(
+        GTK_LABEL(g_desktop.debug_qwen_badge_label),
+        st->qwen_available ? "Qwen3-0.6B-INT8 Ready" : "Qwen3-0.6B-INT8 Absent (Fallback Rule-Only)"
+    );
+
+    int want_asr = asr_tag_to_combo_idx(st->asr_model_tag);
+    int want_qwen = qwen_tag_to_combo_idx(st->qwen_mode_tag);
+    g_desktop.debug_suppress_cb = true;
+    if (gtk_combo_box_get_active(GTK_COMBO_BOX(g_desktop.debug_asr_combo)) != want_asr) {
+        gtk_combo_box_set_active(GTK_COMBO_BOX(g_desktop.debug_asr_combo), want_asr);
+    }
+    if (gtk_combo_box_get_active(GTK_COMBO_BOX(g_desktop.debug_qwen_combo)) != want_qwen) {
+        gtk_combo_box_set_active(GTK_COMBO_BOX(g_desktop.debug_qwen_combo), want_qwen);
+    }
+    g_desktop.debug_suppress_cb = false;
+
+    if (!repopulate_rows || !g_desktop.debug_list_store) {
+        return;
+    }
+
+    uint64_t keep_id = g_desktop.debug_selected_id;
+    gtk_list_store_clear(g_desktop.debug_list_store);
+
+    GtkTreeIter select_iter;
+    bool have_select_iter = false;
+    GtkTreeIter first_iter;
+    bool have_first_iter = false;
+
+    for (size_t i = 0; i < g_desktop.debug_row_count; ++i) {
+        const VfLinuxDebugUtteranceRow *row = &g_desktop.debug_rows[i];
+        char id_str[32];
+        char pipe_str[96];
+        char dur_str[32];
+        char rms_str[32];
+        char lat_str[32];
+        char raw_prev[256];
+        char pol_prev[256];
+
+        snprintf(id_str, sizeof(id_str), "#%llu", (unsigned long long)row->utterance_id);
+        snprintf(
+            pipe_str,
+            sizeof(pipe_str),
+            "%s · %s (%s)",
+            asr_model_short_label(row->asr_model_tag),
+            qwen_mode_short_label(row->qwen_mode_tag),
+            polish_tier_short_label(row->polish_tier_tag)
+        );
+        snprintf(dur_str, sizeof(dur_str), "%llu ms", (unsigned long long)row->duration_ms);
+        float row_rms = isfinite(row->rms_dbfs) ? row->rms_dbfs : -96.0f;
+        snprintf(rms_str, sizeof(rms_str), "%+5.1f dB", (double)row_rms);
+        snprintf(lat_str, sizeof(lat_str), "%llu ms", (unsigned long long)row->latency_ms);
+        sanitize_single_line_preview(raw_prev, sizeof(raw_prev), row->raw_utf8);
+        sanitize_single_line_preview(pol_prev, sizeof(pol_prev), row->polished_utf8);
+
+        GtkTreeIter iter;
+        gtk_list_store_append(g_desktop.debug_list_store, &iter);
+        gtk_list_store_set(
+            g_desktop.debug_list_store,
+            &iter,
+            VF_DBG_COL_ID_U64, (guint64)row->utterance_id,
+            VF_DBG_COL_ID_STR, id_str,
+            VF_DBG_COL_SOURCE, capture_source_short_label(row->source_tag),
+            VF_DBG_COL_PIPELINE, pipe_str,
+            VF_DBG_COL_DURATION, dur_str,
+            VF_DBG_COL_RMS, rms_str,
+            VF_DBG_COL_LATENCY, lat_str,
+            VF_DBG_COL_RAW_PREVIEW, raw_prev,
+            VF_DBG_COL_POLISHED_PREVIEW, pol_prev,
+            VF_DBG_COL_RAW_FULL, row->raw_utf8,
+            VF_DBG_COL_POLISHED_FULL, row->polished_utf8,
+            VF_DBG_COL_WAV_PATH, row->wav_path_utf8,
+            VF_DBG_COL_APP_PROFILE, row->app_profile_utf8,
+            -1
+        );
+        if (i == 0) {
+            first_iter = iter;
+            have_first_iter = true;
+        }
+        if (keep_id != 0 && row->utterance_id == keep_id) {
+            select_iter = iter;
+            have_select_iter = true;
+        }
+    }
+
+    GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(g_desktop.debug_tree_view));
+    if (have_select_iter) {
+        gtk_tree_selection_select_iter(sel, &select_iter);
+    } else if (have_first_iter) {
+        gtk_tree_selection_select_iter(sel, &first_iter);
+    } else {
+        on_debug_tree_selection_changed(sel, NULL);
+    }
+}
+
+static void ensure_debug_inspector_window_created(void) {
+    if (g_desktop.debug_window || !ensure_tray_gtk_ready()) {
+        return;
+    }
+
+    GtkWidget *win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_window_set_title(GTK_WINDOW(win), "VoxFlow Debug Inspector");
+    gtk_window_set_default_size(GTK_WINDOW(win), 920, 620);
+    g_signal_connect(win, "delete-event", G_CALLBACK(gtk_widget_hide_on_delete), NULL);
+
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_container_set_border_width(GTK_CONTAINER(root), 12);
+    gtk_container_add(GTK_CONTAINER(win), root);
+
+    GtkWidget *header_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    GtkWidget *ver_lbl = gtk_label_new("VoxFlow v0.1.11 · Debug Inspector");
+    gtk_widget_set_halign(ver_lbl, GTK_ALIGN_START);
+    apply_label_bold(ver_lbl);
+    GtkWidget *hw_lbl = gtk_label_new("");
+    gtk_widget_set_halign(hw_lbl, GTK_ALIGN_END);
+    gtk_widget_set_hexpand(hw_lbl, TRUE);
+    apply_label_tabular_monospace(hw_lbl);
+    gtk_box_pack_start(GTK_BOX(header_box), ver_lbl, FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(header_box), hw_lbl, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(root), header_box, FALSE, FALSE, 0);
+
+    gtk_box_pack_start(GTK_BOX(root), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL), FALSE, FALSE, 0);
+
+    GtkWidget *telemetry_grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(telemetry_grid), 6);
+    gtk_grid_set_column_spacing(GTK_GRID(telemetry_grid), 12);
+
+    GtkWidget *sess_key = gtk_label_new("Session State");
+    gtk_widget_set_halign(sess_key, GTK_ALIGN_START);
+    apply_label_bold(sess_key);
+    GtkWidget *sess_val = gtk_label_new("Idle");
+    gtk_widget_set_halign(sess_val, GTK_ALIGN_START);
+    apply_label_tabular_monospace(sess_val);
+
+    GtkWidget *rms_key = gtk_label_new("Live Level");
+    gtk_widget_set_halign(rms_key, GTK_ALIGN_START);
+    apply_label_bold(rms_key);
+    GtkWidget *rms_val = gtk_label_new("-96.0 dBFS");
+    gtk_widget_set_halign(rms_val, GTK_ALIGN_START);
+    apply_label_tabular_monospace(rms_val);
+
+    GtkWidget *bean_key = gtk_label_new("Anker Bean BLE");
+    gtk_widget_set_halign(bean_key, GTK_ALIGN_START);
+    apply_label_bold(bean_key);
+    GtkWidget *bean_val = gtk_label_new("Phase: Unpaired");
+    gtk_widget_set_halign(bean_val, GTK_ALIGN_START);
+    gtk_label_set_selectable(GTK_LABEL(bean_val), TRUE);
+    apply_label_tabular_monospace(bean_val);
+
+    gtk_grid_attach(GTK_GRID(telemetry_grid), sess_key, 0, 0, 1, 1);
+    gtk_grid_attach(GTK_GRID(telemetry_grid), sess_val, 1, 0, 1, 1);
+    gtk_grid_attach(GTK_GRID(telemetry_grid), rms_key, 0, 1, 1, 1);
+    gtk_grid_attach(GTK_GRID(telemetry_grid), rms_val, 1, 1, 1, 1);
+    gtk_grid_attach(GTK_GRID(telemetry_grid), bean_key, 0, 2, 1, 1);
+    gtk_grid_attach(GTK_GRID(telemetry_grid), bean_val, 1, 2, 1, 1);
+    gtk_box_pack_start(GTK_BOX(root), telemetry_grid, FALSE, FALSE, 0);
+
+    gtk_box_pack_start(GTK_BOX(root), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL), FALSE, FALSE, 0);
+
+    GtkWidget *controls_grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(controls_grid), 6);
+    gtk_grid_set_column_spacing(GTK_GRID(controls_grid), 12);
+
+    GtkWidget *asr_key = gtk_label_new("ASR Model");
+    gtk_widget_set_halign(asr_key, GTK_ALIGN_START);
+    apply_label_bold(asr_key);
+    GtkWidget *asr_combo = gtk_combo_box_text_new();
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(asr_combo), "auto", "Auto (Dual Zipformer + SenseVoiceSmall-INT8)");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(asr_combo), "ncnn-sense-voice-int8", "ncnn SenseVoiceSmall-INT8");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(asr_combo), "ncnn-zipformer-bilingual", "ncnn Streaming Zipformer Bilingual");
+    gtk_combo_box_set_active(GTK_COMBO_BOX(asr_combo), 0);
+    g_signal_connect(asr_combo, "changed", G_CALLBACK(on_debug_asr_combo_changed), NULL);
+
+    GtkWidget *qwen_key = gtk_label_new("Qwen3-0.6B Polish");
+    gtk_widget_set_halign(qwen_key, GTK_ALIGN_START);
+    apply_label_bold(qwen_key);
+    GtkWidget *qwen_combo = gtk_combo_box_text_new();
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(qwen_combo), "auto", "Auto (Smart Router + Qwen3-0.6B)");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(qwen_combo), "on", "Force On (Always Run Qwen3-0.6B)");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(qwen_combo), "off", "Off Rule-Only (Deterministic FastPolish)");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(qwen_combo), "bypass", "Bypass Raw (Trimmed ASR Output)");
+    gtk_combo_box_set_active(GTK_COMBO_BOX(qwen_combo), 0);
+    g_signal_connect(qwen_combo, "changed", G_CALLBACK(on_debug_qwen_combo_changed), NULL);
+
+    GtkWidget *qwen_badge = gtk_label_new("");
+    gtk_widget_set_halign(qwen_badge, GTK_ALIGN_START);
+    apply_label_tabular_monospace(qwen_badge);
+
+    gtk_grid_attach(GTK_GRID(controls_grid), asr_key, 0, 0, 1, 1);
+    gtk_grid_attach(GTK_GRID(controls_grid), asr_combo, 1, 0, 1, 1);
+    gtk_grid_attach(GTK_GRID(controls_grid), qwen_key, 0, 1, 1, 1);
+    gtk_grid_attach(GTK_GRID(controls_grid), qwen_combo, 1, 1, 1, 1);
+    gtk_grid_attach(GTK_GRID(controls_grid), qwen_badge, 2, 1, 1, 1);
+    gtk_box_pack_start(GTK_BOX(root), controls_grid, FALSE, FALSE, 0);
+
+    GtkListStore *store = gtk_list_store_new(
+        VF_DBG_NUM_COLS,
+        G_TYPE_UINT64,
+        G_TYPE_STRING,
+        G_TYPE_STRING,
+        G_TYPE_STRING,
+        G_TYPE_STRING,
+        G_TYPE_STRING,
+        G_TYPE_STRING,
+        G_TYPE_STRING,
+        G_TYPE_STRING,
+        G_TYPE_STRING,
+        G_TYPE_STRING,
+        G_TYPE_STRING,
+        G_TYPE_STRING
+    );
+    GtkWidget *tree = gtk_tree_view_new_with_model(GTK_TREE_MODEL(store));
+    g_object_unref(store);
+    gtk_tree_view_set_headers_visible(GTK_TREE_VIEW(tree), TRUE);
+
+    append_debug_tree_column(GTK_TREE_VIEW(tree), "#", VF_DBG_COL_ID_STR, true, false, 52);
+    append_debug_tree_column(GTK_TREE_VIEW(tree), "Source", VF_DBG_COL_SOURCE, false, false, 92);
+    append_debug_tree_column(GTK_TREE_VIEW(tree), "Pipeline", VF_DBG_COL_PIPELINE, false, false, 200);
+    append_debug_tree_column(GTK_TREE_VIEW(tree), "Duration", VF_DBG_COL_DURATION, true, false, 84);
+    append_debug_tree_column(GTK_TREE_VIEW(tree), "RMS", VF_DBG_COL_RMS, true, false, 82);
+    append_debug_tree_column(GTK_TREE_VIEW(tree), "Latency", VF_DBG_COL_LATENCY, true, false, 80);
+    append_debug_tree_column(GTK_TREE_VIEW(tree), "Raw ASR", VF_DBG_COL_RAW_PREVIEW, false, true, 140);
+    append_debug_tree_column(GTK_TREE_VIEW(tree), "Polished", VF_DBG_COL_POLISHED_PREVIEW, false, true, 140);
+
+    GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(tree));
+    gtk_tree_selection_set_mode(sel, GTK_SELECTION_SINGLE);
+    g_signal_connect(sel, "changed", G_CALLBACK(on_debug_tree_selection_changed), NULL);
+
+    GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(
+        GTK_SCROLLED_WINDOW(scroll),
+        GTK_POLICY_AUTOMATIC,
+        GTK_POLICY_AUTOMATIC
+    );
+    gtk_scrolled_window_set_shadow_type(GTK_SCROLLED_WINDOW(scroll), GTK_SHADOW_IN);
+    gtk_widget_set_vexpand(scroll, TRUE);
+    gtk_container_add(GTK_CONTAINER(scroll), tree);
+    gtk_box_pack_start(GTK_BOX(root), scroll, TRUE, TRUE, 0);
+
+    GtkWidget *detail_grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(detail_grid), 4);
+    gtk_grid_set_column_spacing(GTK_GRID(detail_grid), 10);
+
+    GtkWidget *meta_lbl = gtk_label_new("Select a non-secure utterance above to inspect transcripts and WAV audio.");
+    gtk_widget_set_halign(meta_lbl, GTK_ALIGN_START);
+    gtk_label_set_selectable(GTK_LABEL(meta_lbl), TRUE);
+    gtk_label_set_ellipsize(GTK_LABEL(meta_lbl), PANGO_ELLIPSIZE_MIDDLE);
+    apply_label_tabular_monospace(meta_lbl);
+
+    GtkWidget *raw_key = gtk_label_new("Raw ASR");
+    gtk_widget_set_halign(raw_key, GTK_ALIGN_START);
+    apply_label_bold(raw_key);
+    GtkWidget *raw_val = gtk_label_new("-");
+    gtk_widget_set_halign(raw_val, GTK_ALIGN_START);
+    gtk_widget_set_hexpand(raw_val, TRUE);
+    gtk_label_set_line_wrap(GTK_LABEL(raw_val), TRUE);
+    gtk_label_set_selectable(GTK_LABEL(raw_val), TRUE);
+
+    GtkWidget *pol_key = gtk_label_new("Polished");
+    gtk_widget_set_halign(pol_key, GTK_ALIGN_START);
+    apply_label_bold(pol_key);
+    GtkWidget *pol_val = gtk_label_new("-");
+    gtk_widget_set_halign(pol_val, GTK_ALIGN_START);
+    gtk_widget_set_hexpand(pol_val, TRUE);
+    gtk_label_set_line_wrap(GTK_LABEL(pol_val), TRUE);
+    gtk_label_set_selectable(GTK_LABEL(pol_val), TRUE);
+
+    gtk_grid_attach(GTK_GRID(detail_grid), meta_lbl, 0, 0, 2, 1);
+    gtk_grid_attach(GTK_GRID(detail_grid), raw_key, 0, 1, 1, 1);
+    gtk_grid_attach(GTK_GRID(detail_grid), raw_val, 1, 1, 1, 1);
+    gtk_grid_attach(GTK_GRID(detail_grid), pol_key, 0, 2, 1, 1);
+    gtk_grid_attach(GTK_GRID(detail_grid), pol_val, 1, 2, 1, 1);
+    gtk_box_pack_start(GTK_BOX(root), detail_grid, FALSE, FALSE, 0);
+
+    GtkWidget *btn_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *play_btn = gtk_button_new_with_label("Play Selected WAV");
+    gtk_widget_set_sensitive(play_btn, FALSE);
+    g_signal_connect(play_btn, "clicked", G_CALLBACK(on_debug_play_wav_clicked), NULL);
+
+    GtkWidget *clear_btn = gtk_button_new_with_label("Clear History");
+    g_signal_connect(clear_btn, "clicked", G_CALLBACK(on_debug_clear_history_clicked), NULL);
+
+    GtkWidget *shield_note = gtk_label_new("Password Shield fields record 0 WAVs and 0 transcripts (ring cap 20).");
+    gtk_widget_set_halign(shield_note, GTK_ALIGN_END);
+    gtk_widget_set_hexpand(shield_note, TRUE);
+
+    gtk_box_pack_start(GTK_BOX(btn_bar), play_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(btn_bar), clear_btn, FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(btn_bar), shield_note, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(root), btn_bar, FALSE, FALSE, 0);
+
+    g_desktop.debug_window = win;
+    g_desktop.debug_version_label = ver_lbl;
+    g_desktop.debug_hw_label = hw_lbl;
+    g_desktop.debug_session_label = sess_val;
+    g_desktop.debug_rms_label = rms_val;
+    g_desktop.debug_bean_label = bean_val;
+    g_desktop.debug_asr_combo = asr_combo;
+    g_desktop.debug_qwen_combo = qwen_combo;
+    g_desktop.debug_qwen_badge_label = qwen_badge;
+    g_desktop.debug_list_store = store;
+    g_desktop.debug_tree_view = tree;
+    g_desktop.debug_detail_meta_label = meta_lbl;
+    g_desktop.debug_detail_raw_label = raw_val;
+    g_desktop.debug_detail_polished_label = pol_val;
+    g_desktop.debug_play_btn = play_btn;
+    g_desktop.debug_clear_btn = clear_btn;
+
+    refresh_debug_inspector_widgets(true);
+}
+
+void vf_linux_desktop_open_debug_inspector(void) {
+    ensure_debug_inspector_window_created();
+    if (!g_desktop.debug_window) {
+        return;
+    }
+    refresh_debug_inspector_widgets(true);
+    gtk_widget_show_all(g_desktop.debug_window);
+    gtk_window_present(GTK_WINDOW(g_desktop.debug_window));
+    vf_linux_desktop_pump_events();
+}
+
+void vf_linux_desktop_sync_debug_inspector(
+    const VfLinuxDebugInspectorState *state,
+    const VfLinuxDebugUtteranceRow *rows,
+    size_t row_count,
+    bool rows_changed
+) {
+    if (!state) {
+        return;
+    }
+    g_desktop.debug_state = *state;
+    g_desktop.debug_state.version_utf8[VF_LINUX_DEBUG_VERSION_CAP - 1u] = '\0';
+    g_desktop.debug_state.hardware_utf8[VF_LINUX_DEBUG_HARDWARE_CAP - 1u] = '\0';
+    g_desktop.debug_state.session_state_utf8[VF_LINUX_DEBUG_SESSION_CAP - 1u] = '\0';
+    g_desktop.debug_state.audio_backend_utf8[VF_LINUX_DEBUG_AUDIO_CAP - 1u] = '\0';
+    g_desktop.debug_state.bean_mac_utf8[VF_BEAN_MAC_UTF8_CAP - 1u] = '\0';
+    g_desktop.debug_state.bean_firmware_utf8[VF_BEAN_FIRMWARE_UTF8_CAP - 1u] = '\0';
+    g_desktop.debug_state.bean_status_utf8[VF_BEAN_STATUS_UTF8_CAP - 1u] = '\0';
+
+    if (rows_changed) {
+        size_t copy_n = row_count;
+        if (copy_n > VF_LINUX_DEBUG_MAX_ROWS) {
+            copy_n = VF_LINUX_DEBUG_MAX_ROWS;
+        }
+        if (rows && copy_n > 0) {
+            memcpy(g_desktop.debug_rows, rows, copy_n * sizeof(VfLinuxDebugUtteranceRow));
+            for (size_t i = 0; i < copy_n; ++i) {
+                g_desktop.debug_rows[i].app_profile_utf8[VF_LINUX_DEBUG_APP_CAP - 1u] = '\0';
+                g_desktop.debug_rows[i].raw_utf8[VF_LINUX_DEBUG_TEXT_CAP - 1u] = '\0';
+                g_desktop.debug_rows[i].polished_utf8[VF_LINUX_DEBUG_TEXT_CAP - 1u] = '\0';
+                g_desktop.debug_rows[i].wav_path_utf8[VF_LINUX_DEBUG_PATH_CAP - 1u] = '\0';
+            }
+        }
+        g_desktop.debug_row_count = rows ? copy_n : 0u;
+    }
+
+    refresh_debug_inspector_widgets(rows_changed);
+}
+
 static void on_tray_menu_item_activate(GtkMenuItem *item, gpointer user_data) {
     (void)item;
     if (g_desktop.tray_suppress_cb) {
@@ -624,6 +1423,9 @@ static void on_tray_menu_item_activate(GtkMenuItem *item, gpointer user_data) {
     }
     uint32_t tag = (uint32_t)GPOINTER_TO_UINT(user_data);
     push_tray_action(tag);
+    if (tag == VF_LINUX_TRAY_ACTION_OPEN_DEBUG) {
+        vf_linux_desktop_open_debug_inspector();
+    }
 }
 
 static void position_sni_tray_menu(
@@ -726,6 +1528,33 @@ static void popup_sni_tray_menu(gint popup_x, gint popup_y) {
         GUINT_TO_POINTER(VF_LINUX_TRAY_ACTION_TOGGLE_DICTATION)
     );
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), dict_item);
+
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
+
+    char qwen_menu_buf[96];
+    snprintf(
+        qwen_menu_buf,
+        sizeof(qwen_menu_buf),
+        "Cycle Qwen3-0.6B Polish (%s)",
+        qwen_mode_short_label(g_desktop.debug_state.qwen_mode_tag)
+    );
+    GtkWidget *qwen_item = gtk_menu_item_new_with_label(qwen_menu_buf);
+    g_signal_connect(
+        qwen_item,
+        "activate",
+        G_CALLBACK(on_tray_menu_item_activate),
+        GUINT_TO_POINTER(VF_LINUX_TRAY_ACTION_CYCLE_QWEN)
+    );
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), qwen_item);
+
+    GtkWidget *debug_item = gtk_menu_item_new_with_label("Open Debug Inspector…");
+    g_signal_connect(
+        debug_item,
+        "activate",
+        G_CALLBACK(on_tray_menu_item_activate),
+        GUINT_TO_POINTER(VF_LINUX_TRAY_ACTION_OPEN_DEBUG)
+    );
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), debug_item);
 
     g_desktop.tray_menu = menu;
     g_desktop.tray_popup_x = popup_x;
@@ -1557,7 +2386,7 @@ uint32_t vf_linux_desktop_poll_tray_action(void) {
         return VF_LINUX_TRAY_ACTION_NONE;
     }
     uint32_t action = g_desktop.tray_actions[g_desktop.tray_action_head];
-    g_desktop.tray_action_head = (g_desktop.tray_action_head + 1u) % 16u;
+    g_desktop.tray_action_head = (g_desktop.tray_action_head + 1u) % 32u;
     g_desktop.tray_action_count -= 1u;
     return action;
 }
@@ -1570,6 +2399,11 @@ void vf_linux_desktop_shutdown(void) {
     if (g_desktop.tray_menu) {
         gtk_widget_destroy(g_desktop.tray_menu);
         g_desktop.tray_menu = NULL;
+    }
+    if (g_desktop.debug_window) {
+        gtk_widget_destroy(g_desktop.debug_window);
+        g_desktop.debug_window = NULL;
+        g_desktop.debug_list_store = NULL;
     }
     if (g_desktop.window) {
         gtk_widget_destroy(g_desktop.window);
@@ -1844,7 +2678,59 @@ int32_t vf_linux_hud_self_test(VfLinuxHudSelfTestReport *out_report) {
     out_report->unmapped_on_idle = (xwa.map_state == IsUnmapped);
     XGetInputFocus(dpy, &focused, &revert_to);
     focus_ok = focus_ok && (focused == editor_xid);
+
+    VfLinuxDebugInspectorState dbg_st;
+    memset(&dbg_st, 0, sizeof(dbg_st));
+    dbg_st.asr_model_tag = VF_ASR_MODEL_NCNN_SENSE_VOICE_INT8;
+    dbg_st.qwen_mode_tag = VF_QWEN_MODE_FORCE_ON;
+    dbg_st.bean_phase_tag = VF_BEAN_PHASE_READY_IDLE;
+    dbg_st.bean_battery_pct = 95;
+    dbg_st.case_battery_pct = 80;
+    dbg_st.rms_dbfs = -22.5f;
+    dbg_st.qwen_available = true;
+    snprintf(dbg_st.version_utf8, sizeof(dbg_st.version_utf8), "%s", "VoxFlow v0.1.11");
+    snprintf(dbg_st.hardware_utf8, sizeof(dbg_st.hardware_utf8), "%s", "SelfTest x86_64");
+    snprintf(dbg_st.session_state_utf8, sizeof(dbg_st.session_state_utf8), "%s", "Idle");
+    snprintf(dbg_st.audio_backend_utf8, sizeof(dbg_st.audio_backend_utf8), "%s", "closed_idle");
+    snprintf(dbg_st.bean_mac_utf8, sizeof(dbg_st.bean_mac_utf8), "%s", "00:7F:1D:3E:9F:4F");
+    snprintf(dbg_st.bean_firmware_utf8, sizeof(dbg_st.bean_firmware_utf8), "%s", "04.88");
+    snprintf(dbg_st.bean_status_utf8, sizeof(dbg_st.bean_status_utf8), "%s", "Soundcore Work ready");
+
+    VfLinuxDebugUtteranceRow dbg_row;
+    memset(&dbg_row, 0, sizeof(dbg_row));
+    dbg_row.utterance_id = 1;
+    dbg_row.duration_ms = 1420;
+    dbg_row.latency_ms = 64;
+    dbg_row.source_tag = 1;
+    dbg_row.asr_model_tag = VF_ASR_MODEL_NCNN_SENSE_VOICE_INT8;
+    dbg_row.qwen_mode_tag = VF_QWEN_MODE_FORCE_ON;
+    dbg_row.polish_tier_tag = VF_POLISH_TIER_3_SLM;
+    dbg_row.rms_dbfs = -21.4f;
+    snprintf(dbg_row.app_profile_utf8, sizeof(dbg_row.app_profile_utf8), "%s", "org.telegram.desktop");
+    snprintf(dbg_row.raw_utf8, sizeof(dbg_row.raw_utf8), "%s", "raw utterance");
+    snprintf(dbg_row.polished_utf8, sizeof(dbg_row.polished_utf8), "%s", "Polished utterance.");
+    snprintf(dbg_row.wav_path_utf8, sizeof(dbg_row.wav_path_utf8), "%s", "/tmp/utt-1-bean.wav");
+
+    vf_linux_desktop_sync_debug_inspector(&dbg_st, &dbg_row, 1u, true);
+    XSync(dpy, False);
+    XGetInputFocus(dpy, &focused, &revert_to);
+    focus_ok = focus_ok && (focused == editor_xid) && (g_desktop.debug_window == NULL);
     out_report->focus_preserved_across_all_states = focus_ok;
+
+    vf_linux_desktop_open_debug_inspector();
+    XSync(dpy, False);
+    sleep_short_ms(15);
+    vf_linux_desktop_pump_events();
+    bool debug_window_ok = (g_desktop.debug_window != NULL) &&
+                           gtk_widget_get_visible(g_desktop.debug_window) &&
+                           (gtk_combo_box_get_active(GTK_COMBO_BOX(g_desktop.debug_asr_combo)) == 1) &&
+                           (gtk_combo_box_get_active(GTK_COMBO_BOX(g_desktop.debug_qwen_combo)) == 1);
+    if (g_desktop.debug_window) {
+        gboolean hid = gtk_widget_hide_on_delete(g_desktop.debug_window);
+        vf_linux_desktop_pump_events();
+        debug_window_ok = debug_window_ok && (hid == TRUE) &&
+                          !gtk_widget_get_visible(g_desktop.debug_window);
+    }
 
     XDestroyWindow(dpy, editor_xid);
     XSync(dpy, False);
@@ -1861,7 +2747,8 @@ int32_t vf_linux_hud_self_test(VfLinuxHudSelfTestReport *out_report) {
                       out_report->saw_380x88 &&
                       out_report->unmapped_on_idle &&
                       out_report->mutter_guard_verified &&
-                      out_report->wayland_layer_shell_guard_verified;
+                      out_report->wayland_layer_shell_guard_verified &&
+                      debug_window_ok;
 
     return all_passed ? VF_OK : VF_ERR_INVALID_VALUE;
 }

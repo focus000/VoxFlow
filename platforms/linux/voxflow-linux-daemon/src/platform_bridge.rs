@@ -2,19 +2,26 @@ use core::ffi::c_char;
 
 use serde::{Deserialize, Serialize};
 use voxflow_core::{
-    truncate_utf8_grapheme_safe, HudContextBadge, HudViewModel, TriggerMode, VoxError, VoxResult,
-    VoxSessionState,
+    truncate_utf8_grapheme_safe, HudContextBadge, HudViewModel, PolishTierUsed, TriggerMode,
+    VoxError, VoxResult, VoxSessionState,
 };
-use voxflow_types::BeanPhaseTag;
+use voxflow_types::{
+    AsrModelSelection, AudioCaptureSourceKind, BeanPhaseTag, PipelineOverrideConfig,
+    QwenPolishMode,
+};
 use voxflow_ffi::{
-    VfHudSnapshot, VF_CONTEXT_CHAT_MESSAGING, VF_CONTEXT_CODE_IDE, VF_CONTEXT_EMAIL,
-    VF_CONTEXT_PROSE_DOCUMENT, VF_CONTEXT_SELECTED_TEXT_COMMAND, VF_CONTEXT_TERMINAL_CLI,
-    VF_HUD_GHOST_BUF_CAP, VF_HUD_LABEL_BUF_CAP, VF_STATE_CAPTURING, VF_STATE_COMMITTED_WATCH,
-    VF_STATE_IDLE, VF_STATE_INJECTING, VF_STATE_NOTICE, VF_STATE_POLISHING,
-    VF_TRIGGER_HANDS_FREE_LOCKED, VF_TRIGGER_PUSH_TO_TALK, VF_TRIGGER_TOGGLE_TO_TALK,
+    VfHudSnapshot, VF_BEAN_FIRMWARE_UTF8_CAP, VF_BEAN_MAC_UTF8_CAP, VF_BEAN_STATUS_UTF8_CAP,
+    VF_CONTEXT_CHAT_MESSAGING, VF_CONTEXT_CODE_IDE, VF_CONTEXT_EMAIL, VF_CONTEXT_PROSE_DOCUMENT,
+    VF_CONTEXT_SELECTED_TEXT_COMMAND, VF_CONTEXT_TERMINAL_CLI, VF_HUD_GHOST_BUF_CAP,
+    VF_HUD_LABEL_BUF_CAP, VF_STATE_CAPTURING, VF_STATE_COMMITTED_WATCH, VF_STATE_IDLE,
+    VF_STATE_INJECTING, VF_STATE_NOTICE, VF_STATE_POLISHING, VF_TRIGGER_HANDS_FREE_LOCKED,
+    VF_TRIGGER_PUSH_TO_TALK, VF_TRIGGER_TOGGLE_TO_TALK,
 };
 #[cfg(target_os = "linux")]
 use voxflow_ffi::VF_OK;
+
+use crate::debug_inspector::DebugCaptureRecord;
+use crate::ipc::BeanStatusSummary;
 
 pub const VF_LINUX_HUD_NONE: u32 = 0;
 pub const VF_LINUX_HUD_WAYLAND_LAYER_SHELL: u32 = 1;
@@ -26,8 +33,27 @@ pub const VF_LINUX_TRAY_ACTION_PAIR_BEAN: u32 = 1;
 pub const VF_LINUX_TRAY_ACTION_TOGGLE_BEAN_HOT_MIC: u32 = 2;
 pub const VF_LINUX_TRAY_ACTION_UNPAIR_BEAN: u32 = 3;
 pub const VF_LINUX_TRAY_ACTION_TOGGLE_DICTATION: u32 = 4;
+pub const VF_LINUX_TRAY_ACTION_OPEN_DEBUG: u32 = 5;
+pub const VF_LINUX_TRAY_ACTION_CYCLE_QWEN: u32 = 6;
+pub const VF_LINUX_TRAY_ACTION_SET_ASR_AUTO: u32 = 7;
+pub const VF_LINUX_TRAY_ACTION_SET_ASR_SENSE_VOICE: u32 = 8;
+pub const VF_LINUX_TRAY_ACTION_SET_ASR_ZIPFORMER: u32 = 9;
+pub const VF_LINUX_TRAY_ACTION_SET_QWEN_AUTO: u32 = 10;
+pub const VF_LINUX_TRAY_ACTION_SET_QWEN_FORCE_ON: u32 = 11;
+pub const VF_LINUX_TRAY_ACTION_SET_QWEN_OFF: u32 = 12;
+pub const VF_LINUX_TRAY_ACTION_SET_QWEN_BYPASS: u32 = 13;
+pub const VF_LINUX_TRAY_ACTION_CLEAR_DEBUG_HISTORY: u32 = 14;
 
-/// User action clicked inside the `StatusNotifierItem` GTK system-tray popup menu.
+pub const VF_LINUX_DEBUG_VERSION_CAP: usize = 32;
+pub const VF_LINUX_DEBUG_HARDWARE_CAP: usize = 160;
+pub const VF_LINUX_DEBUG_SESSION_CAP: usize = 64;
+pub const VF_LINUX_DEBUG_AUDIO_CAP: usize = 96;
+pub const VF_LINUX_DEBUG_APP_CAP: usize = 96;
+pub const VF_LINUX_DEBUG_TEXT_CAP: usize = 512;
+pub const VF_LINUX_DEBUG_PATH_CAP: usize = 512;
+pub const VF_LINUX_DEBUG_MAX_ROWS: usize = 20;
+
+/// User action clicked inside the `StatusNotifierItem` GTK system-tray popup menu or GTK3 Debug Inspector window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LinuxTrayAction {
@@ -35,6 +61,11 @@ pub enum LinuxTrayAction {
     ToggleBeanHotMic,
     UnpairBean,
     ToggleDictation,
+    OpenDebugInspector,
+    CycleQwenMode,
+    SetAsrModel(AsrModelSelection),
+    SetQwenMode(QwenPolishMode),
+    ClearDebugHistory,
 }
 
 impl LinuxTrayAction {
@@ -44,7 +75,109 @@ impl LinuxTrayAction {
             VF_LINUX_TRAY_ACTION_TOGGLE_BEAN_HOT_MIC => Some(Self::ToggleBeanHotMic),
             VF_LINUX_TRAY_ACTION_UNPAIR_BEAN => Some(Self::UnpairBean),
             VF_LINUX_TRAY_ACTION_TOGGLE_DICTATION => Some(Self::ToggleDictation),
+            VF_LINUX_TRAY_ACTION_OPEN_DEBUG => Some(Self::OpenDebugInspector),
+            VF_LINUX_TRAY_ACTION_CYCLE_QWEN => Some(Self::CycleQwenMode),
+            VF_LINUX_TRAY_ACTION_SET_ASR_AUTO => Some(Self::SetAsrModel(AsrModelSelection::Auto)),
+            VF_LINUX_TRAY_ACTION_SET_ASR_SENSE_VOICE => {
+                Some(Self::SetAsrModel(AsrModelSelection::NcnnSenseVoiceInt8))
+            }
+            VF_LINUX_TRAY_ACTION_SET_ASR_ZIPFORMER => {
+                Some(Self::SetAsrModel(AsrModelSelection::NcnnZipformerBilingual))
+            }
+            VF_LINUX_TRAY_ACTION_SET_QWEN_AUTO => Some(Self::SetQwenMode(QwenPolishMode::Auto)),
+            VF_LINUX_TRAY_ACTION_SET_QWEN_FORCE_ON => {
+                Some(Self::SetQwenMode(QwenPolishMode::ForceOn))
+            }
+            VF_LINUX_TRAY_ACTION_SET_QWEN_OFF => {
+                Some(Self::SetQwenMode(QwenPolishMode::OffDeterministicOnly))
+            }
+            VF_LINUX_TRAY_ACTION_SET_QWEN_BYPASS => {
+                Some(Self::SetQwenMode(QwenPolishMode::BypassRaw))
+            }
+            VF_LINUX_TRAY_ACTION_CLEAR_DEBUG_HISTORY => Some(Self::ClearDebugHistory),
             _ => None,
+        }
+    }
+}
+
+/// C99-compatible live state snapshot pushed into the GTK3 Debug Inspector window.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VfLinuxDebugInspectorState {
+    pub asr_model_tag: u32,
+    pub qwen_mode_tag: u32,
+    pub bean_phase_tag: u32,
+    pub bean_battery_pct: i32,
+    pub case_battery_pct: i32,
+    pub rms_dbfs: f32,
+    pub qwen_available: bool,
+    pub secure_field_active: bool,
+    pub bean_hot_mic_standby: bool,
+    pub version_utf8: [c_char; VF_LINUX_DEBUG_VERSION_CAP],
+    pub hardware_utf8: [c_char; VF_LINUX_DEBUG_HARDWARE_CAP],
+    pub session_state_utf8: [c_char; VF_LINUX_DEBUG_SESSION_CAP],
+    pub audio_backend_utf8: [c_char; VF_LINUX_DEBUG_AUDIO_CAP],
+    pub bean_mac_utf8: [c_char; VF_BEAN_MAC_UTF8_CAP],
+    pub bean_firmware_utf8: [c_char; VF_BEAN_FIRMWARE_UTF8_CAP],
+    pub bean_status_utf8: [c_char; VF_BEAN_STATUS_UTF8_CAP],
+}
+
+impl Default for VfLinuxDebugInspectorState {
+    fn default() -> Self {
+        Self {
+            asr_model_tag: 0,
+            qwen_mode_tag: 0,
+            bean_phase_tag: 0,
+            bean_battery_pct: -1,
+            case_battery_pct: -1,
+            rms_dbfs: -96.0,
+            qwen_available: false,
+            secure_field_active: false,
+            bean_hot_mic_standby: false,
+            version_utf8: [0; VF_LINUX_DEBUG_VERSION_CAP],
+            hardware_utf8: [0; VF_LINUX_DEBUG_HARDWARE_CAP],
+            session_state_utf8: [0; VF_LINUX_DEBUG_SESSION_CAP],
+            audio_backend_utf8: [0; VF_LINUX_DEBUG_AUDIO_CAP],
+            bean_mac_utf8: [0; VF_BEAN_MAC_UTF8_CAP],
+            bean_firmware_utf8: [0; VF_BEAN_FIRMWARE_UTF8_CAP],
+            bean_status_utf8: [0; VF_BEAN_STATUS_UTF8_CAP],
+        }
+    }
+}
+
+/// C99-compatible recent utterance row rendered inside the GTK3 Debug Inspector `GtkTreeView`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VfLinuxDebugUtteranceRow {
+    pub utterance_id: u64,
+    pub duration_ms: u64,
+    pub latency_ms: u64,
+    pub source_tag: u32,
+    pub asr_model_tag: u32,
+    pub qwen_mode_tag: u32,
+    pub polish_tier_tag: u32,
+    pub rms_dbfs: f32,
+    pub app_profile_utf8: [c_char; VF_LINUX_DEBUG_APP_CAP],
+    pub raw_utf8: [c_char; VF_LINUX_DEBUG_TEXT_CAP],
+    pub polished_utf8: [c_char; VF_LINUX_DEBUG_TEXT_CAP],
+    pub wav_path_utf8: [c_char; VF_LINUX_DEBUG_PATH_CAP],
+}
+
+impl Default for VfLinuxDebugUtteranceRow {
+    fn default() -> Self {
+        Self {
+            utterance_id: 0,
+            duration_ms: 0,
+            latency_ms: 0,
+            source_tag: 0,
+            asr_model_tag: 0,
+            qwen_mode_tag: 0,
+            polish_tier_tag: 0,
+            rms_dbfs: -96.0,
+            app_profile_utf8: [0; VF_LINUX_DEBUG_APP_CAP],
+            raw_utf8: [0; VF_LINUX_DEBUG_TEXT_CAP],
+            polished_utf8: [0; VF_LINUX_DEBUG_TEXT_CAP],
+            wav_path_utf8: [0; VF_LINUX_DEBUG_PATH_CAP],
         }
     }
 }
@@ -116,6 +249,13 @@ extern "C" {
         bean_status_utf8: *const c_char,
     );
     fn vf_linux_desktop_poll_tray_action() -> u32;
+    fn vf_linux_desktop_sync_debug_inspector(
+        state: *const VfLinuxDebugInspectorState,
+        rows: *const VfLinuxDebugUtteranceRow,
+        row_count: usize,
+        rows_changed: bool,
+    );
+    fn vf_linux_desktop_open_debug_inspector();
     fn vf_linux_desktop_shutdown();
     fn vf_linux_x11_send_paste_shortcut(terminal_shift: bool) -> i32;
     fn vf_linux_hud_self_test(out_report: *mut VfLinuxHudSelfTestReport) -> i32;
@@ -327,6 +467,96 @@ impl DesktopHudHandle {
         #[cfg(not(target_os = "linux"))]
         {
             None
+        }
+    }
+
+    pub fn open_debug_inspector(&self) {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            vf_linux_desktop_open_debug_inspector();
+        }
+    }
+
+    pub fn sync_debug_inspector(
+        &self,
+        version: &str,
+        hardware_label: &str,
+        session_label: &str,
+        audio_backend: &str,
+        rms_dbfs: f32,
+        secure_field_active: bool,
+        overrides: &PipelineOverrideConfig,
+        qwen_available: bool,
+        bean: &BeanStatusSummary,
+        captures: &[DebugCaptureRecord],
+        rows_changed: bool,
+    ) {
+        let mut ffi_state = VfLinuxDebugInspectorState {
+            asr_model_tag: overrides.asr_model.discriminant_u32(),
+            qwen_mode_tag: overrides.qwen_mode.discriminant_u32(),
+            bean_phase_tag: bean_phase_to_ffi_tag(bean.phase),
+            bean_battery_pct: bean.bean_battery_pct.map_or(-1_i32, i32::from),
+            case_battery_pct: bean.case_battery_pct.map_or(-1_i32, i32::from),
+            rms_dbfs,
+            qwen_available,
+            secure_field_active,
+            bean_hot_mic_standby: bean.hot_mic_standby,
+            ..VfLinuxDebugInspectorState::default()
+        };
+        let _ = write_fixed_c_buf::<VF_LINUX_DEBUG_VERSION_CAP>(&mut ffi_state.version_utf8, version);
+        let _ = write_fixed_c_buf::<VF_LINUX_DEBUG_HARDWARE_CAP>(&mut ffi_state.hardware_utf8, hardware_label);
+        let _ = write_fixed_c_buf::<VF_LINUX_DEBUG_SESSION_CAP>(&mut ffi_state.session_state_utf8, session_label);
+        let _ = write_fixed_c_buf::<VF_LINUX_DEBUG_AUDIO_CAP>(&mut ffi_state.audio_backend_utf8, audio_backend);
+        if let Some(ref mac) = bean.paired_mac {
+            let _ = write_fixed_c_buf::<VF_BEAN_MAC_UTF8_CAP>(&mut ffi_state.bean_mac_utf8, mac);
+        }
+        let _ = write_fixed_c_buf::<VF_BEAN_FIRMWARE_UTF8_CAP>(&mut ffi_state.bean_firmware_utf8, &bean.firmware);
+        let _ = write_fixed_c_buf::<VF_BEAN_STATUS_UTF8_CAP>(&mut ffi_state.bean_status_utf8, &bean.status_text);
+
+        let mut ffi_rows = [VfLinuxDebugUtteranceRow::default(); VF_LINUX_DEBUG_MAX_ROWS];
+        let count = if rows_changed {
+            captures.len().min(VF_LINUX_DEBUG_MAX_ROWS)
+        } else {
+            0
+        };
+        for (idx, rec) in captures.iter().take(count).enumerate() {
+            let row = &mut ffi_rows[idx];
+            row.utterance_id = rec.utterance_id;
+            row.duration_ms = rec.duration_ms;
+            row.latency_ms = rec.latency_ms;
+            row.source_tag = match rec.source {
+                AudioCaptureSourceKind::LocalMicrophone => 0,
+                AudioCaptureSourceKind::AnkerBeanBle => 1,
+                AudioCaptureSourceKind::ReplayWav => 2,
+            };
+            row.asr_model_tag = rec.asr_model.discriminant_u32();
+            row.qwen_mode_tag = rec.qwen_mode.discriminant_u32();
+            row.polish_tier_tag = match rec.polish_tier {
+                PolishTierUsed::BypassPassthrough => 0,
+                PolishTierUsed::Tier1DeterministicAst => 1,
+                PolishTierUsed::Tier2NeuralEditTagger => 2,
+                PolishTierUsed::Tier3SpeculativeSlm => 3,
+            };
+            row.rms_dbfs = rec.rms_dbfs;
+            let app_prof = format!("{} · {:?}", rec.app_id, rec.context_profile);
+            let _ = write_fixed_c_buf::<VF_LINUX_DEBUG_APP_CAP>(&mut row.app_profile_utf8, &app_prof);
+            let _ = write_fixed_c_buf::<VF_LINUX_DEBUG_TEXT_CAP>(&mut row.raw_utf8, &rec.raw_transcript);
+            let _ = write_fixed_c_buf::<VF_LINUX_DEBUG_TEXT_CAP>(&mut row.polished_utf8, &rec.polished_transcript);
+            let _ = write_fixed_c_buf::<VF_LINUX_DEBUG_PATH_CAP>(&mut row.wav_path_utf8, &rec.wav_path);
+        }
+
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let rows_ptr = if count > 0 {
+                ffi_rows.as_ptr()
+            } else {
+                core::ptr::null()
+            };
+            vf_linux_desktop_sync_debug_inspector(&ffi_state, rows_ptr, count, rows_changed);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (&ffi_state, &ffi_rows, count, rows_changed);
         }
     }
 }

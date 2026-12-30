@@ -24,17 +24,25 @@ use voxflow_core::{
     TriggerMode, VoxError, VoxOrchestrator, VoxResult, VoxSessionState,
 };
 use voxflow_dict::UserLexicon;
-use voxflow_hw::auto_profile;
-use voxflow_types::BeanPhaseTag;
+use voxflow_hw::{auto_profile, ModelBundlePaths};
+use voxflow_types::{
+    AsrModelSelection, AudioCaptureSourceKind, BeanPhaseTag, PipelineOverrideConfig, QwenPolishMode,
+};
 
 use crate::bluez_bean::BluezBeanAdapter;
+use crate::debug_inspector::{
+    cycle_qwen_polish_mode, load_pipeline_overrides, save_pipeline_overrides_atomic,
+    validate_linux_asr_model, ConfigurableLinuxPolishBackend, ConfigurableLinuxSpeechEngine,
+    DebugCaptureStore, DebugStatusSummary, LinuxSpeechController, UtteranceCaptureTap,
+};
 use crate::fallback::{
     copy_to_system_clipboard, ensure_wayland_compositor_env, inject_fallback_text,
     probe_active_desktop_context,
 };
 use crate::ipc::{
-    read_ipc_frame, resolve_bean_pairing_store, resolve_lexicon_path, resolve_socket_path,
-    write_ipc_event, BeanStatusSummary, IpcContextPayload, IpcEvent, IpcRequest, WireFraming,
+    read_ipc_frame, resolve_bean_pairing_store, resolve_debug_capture_dir,
+    resolve_debug_overrides_path, resolve_lexicon_path, resolve_socket_path, write_ipc_event,
+    BeanStatusSummary, IpcContextPayload, IpcEvent, IpcRequest, WireFraming,
 };
 use crate::platform_bridge::{DesktopHudHandle, LinuxHudBackend, LinuxTrayAction};
 
@@ -276,6 +284,154 @@ pub fn query_local_status(socket_override: Option<&Path>) -> VoxResult<DaemonSta
         profile,
         bean,
     })
+}
+
+fn send_debug_ipc_request_on_stream(
+    stream: &mut UnixStream,
+    socket_path: &Path,
+    request: &IpcRequest,
+) -> VoxResult<DebugStatusSummary> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let mut payload = serde_json::to_vec(request).map_err(|e| VoxError::InvalidValue {
+        field: "debug_ipc_request",
+        reason: e.to_string(),
+    })?;
+    payload.push(b'\n');
+    stream
+        .write_all(&payload)
+        .and_then(|()| stream.flush())
+        .map_err(|e| VoxError::ContextUnavailable {
+            detail: format!(
+                "failed writing Debug Inspector IPC command to '{}': {e}",
+                socket_path.display()
+            ),
+        })?;
+
+    let mut reader = BufReader::new(stream);
+    for _ in 0..32 {
+        let mut line = String::new();
+        use std::io::BufRead;
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Err(e) => {
+                return Err(VoxError::ContextUnavailable {
+                    detail: format!(
+                        "failed reading Debug Inspector IPC reply from '{}': {e}",
+                        socket_path.display()
+                    ),
+                });
+            }
+            Ok(_) => {
+                if let Ok(ev) = serde_json::from_str::<IpcEvent>(line.trim()) {
+                    match ev {
+                        IpcEvent::DebugStatusReport { status } => return Ok(status),
+                        IpcEvent::Error { message } => {
+                            return Err(VoxError::Inference {
+                                stage: "debug_ipc_command",
+                                detail: message,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    Err(VoxError::ContextUnavailable {
+        detail: format!(
+            "daemon on '{}' closed connection without DebugStatusReport",
+            socket_path.display()
+        ),
+    })
+}
+
+fn build_offline_debug_status(socket_path: &Path) -> VoxResult<DebugStatusSummary> {
+    let (capabilities, profile) = auto_profile()?;
+    let overrides_path = resolve_debug_overrides_path();
+    let overrides = load_pipeline_overrides(&overrides_path);
+    let capture_dir = resolve_debug_capture_dir();
+    let capture_store = DebugCaptureStore::open(capture_dir.clone());
+    let qwen_model_installed = ModelBundlePaths::auto_discover(&profile)
+        .map(|b| b.has_qwen3_slm())
+        .unwrap_or(false);
+    let bean =
+        BeanStatusSummary::from_offline_store(&resolve_bean_pairing_store()).unwrap_or_default();
+
+    Ok(DebugStatusSummary {
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        socket_path: socket_path.display().to_string(),
+        daemon_running: false,
+        overrides_path: overrides_path.display().to_string(),
+        capture_dir: capture_dir.display().to_string(),
+        overrides,
+        qwen_model_installed,
+        session_state: "Offline".to_owned(),
+        live_rms_dbfs: -96.0,
+        secure_field_active: false,
+        audio_backend: "offline".to_owned(),
+        hud_backend: "offline".to_owned(),
+        capabilities,
+        profile,
+        bean,
+        recent_captures: capture_store.records().to_vec(),
+    })
+}
+
+/// Queries live or persisted `--debug-status` including `PipelineOverrideConfig`, Bean telemetry, and recent WAV captures.
+pub fn query_debug_status(socket_override: Option<&Path>) -> VoxResult<DebugStatusSummary> {
+    let socket_path = resolve_socket_path(socket_override);
+    if let Ok(mut stream) = UnixStream::connect(&socket_path) {
+        if let Ok(live) =
+            send_debug_ipc_request_on_stream(&mut stream, &socket_path, &IpcRequest::DebugStatus)
+        {
+            return Ok(live);
+        }
+    }
+    build_offline_debug_status(&socket_path)
+}
+
+/// Updates the active ASR model on the resident Linux daemon over IPC and persists `debug_overrides.json`.
+pub fn send_cli_set_asr_model(
+    selection: AsrModelSelection,
+    socket_override: Option<&Path>,
+) -> VoxResult<DebugStatusSummary> {
+    let valid = validate_linux_asr_model(selection)?;
+    let socket_path = resolve_socket_path(socket_override);
+    if let Ok(mut stream) = UnixStream::connect(&socket_path) {
+        return send_debug_ipc_request_on_stream(
+            &mut stream,
+            &socket_path,
+            &IpcRequest::DebugSetAsrModel { asr_model: valid },
+        );
+    }
+    let overrides_path = resolve_debug_overrides_path();
+    let mut cfg = load_pipeline_overrides(&overrides_path);
+    cfg.asr_model = valid;
+    save_pipeline_overrides_atomic(&overrides_path, &cfg)?;
+    build_offline_debug_status(&socket_path)
+}
+
+/// Updates the active Qwen3-0.6B polish policy on the resident Linux daemon over IPC and persists `debug_overrides.json`.
+pub fn send_cli_set_qwen_mode(
+    mode: QwenPolishMode,
+    socket_override: Option<&Path>,
+) -> VoxResult<DebugStatusSummary> {
+    let socket_path = resolve_socket_path(socket_override);
+    if let Ok(mut stream) = UnixStream::connect(&socket_path) {
+        return send_debug_ipc_request_on_stream(
+            &mut stream,
+            &socket_path,
+            &IpcRequest::DebugSetQwenMode { qwen_mode: mode },
+        );
+    }
+    let overrides_path = resolve_debug_overrides_path();
+    let mut cfg = load_pipeline_overrides(&overrides_path);
+    cfg.qwen_mode = mode;
+    save_pipeline_overrides_atomic(&overrides_path, &cfg)?;
+    build_offline_debug_status(&socket_path)
 }
 
 /// Routes `--pair-bean`, `--unpair-bean`, `--bean-hot-mic`, and `--bean-status` over Unix domain
@@ -979,6 +1135,63 @@ fn is_valid_observation(obs: &CommitObservation) -> bool {
     !obs.committed_text.is_empty() && !obs.edited_text.is_empty()
 }
 
+fn format_session_state_label(state: &VoxSessionState) -> String {
+    match state {
+        VoxSessionState::Idle => "Idle".to_owned(),
+        VoxSessionState::Capturing { mode, .. } => format!("Capturing ({mode:?})"),
+        VoxSessionState::Polishing { .. } => "Polishing".to_owned(),
+        VoxSessionState::Injecting { .. } => "Injecting".to_owned(),
+        VoxSessionState::CommittedWatch { .. } => "CommittedWatch".to_owned(),
+        VoxSessionState::Notice { kind, .. } => format!("Notice ({kind:?})"),
+    }
+}
+
+fn flush_completed_debug_capture(
+    capture_tap: &Arc<Mutex<UtteranceCaptureTap>>,
+    capture_store: &mut DebugCaptureStore,
+    state: &VoxSessionState,
+    active_qwen_mode: QwenPolishMode,
+) {
+    if state.is_capturing_audio()
+        || matches!(
+            state,
+            VoxSessionState::Polishing { .. } | VoxSessionState::Injecting { .. }
+        )
+    {
+        return;
+    }
+    let completed = capture_tap
+        .lock()
+        .expect("capture tap mutex poisoned")
+        .take_completed(active_qwen_mode);
+    if let Some(done) = completed {
+        let _ = capture_store.record_completed(done);
+    }
+}
+
+fn arm_capture_tap_for_new_session(
+    capture_tap: &Arc<Mutex<UtteranceCaptureTap>>,
+    source: AudioCaptureSourceKind,
+    surrounding: &SurroundingContext,
+    profile: &AppContextProfile,
+) {
+    let app_label = if !surrounding.app_id.trim().is_empty() {
+        surrounding.app_id.clone()
+    } else if !surrounding.app_name.trim().is_empty() {
+        surrounding.app_name.clone()
+    } else {
+        "unknown".to_owned()
+    };
+    if let Ok(mut tap) = capture_tap.lock() {
+        tap.arm_session(
+            source,
+            app_label,
+            profile.clone(),
+            surrounding.is_secure_field,
+        );
+    }
+}
+
 /// Runs the resident Linux voice IME daemon serving Unix domain socket IPC, PipeWire/ALSA mic capture,
 /// and the non-activating Wayland/X11 floating capsule HUD.
 pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResult<()> {
@@ -991,6 +1204,10 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
     let socket_path = resolve_socket_path(socket_override);
     let lexicon_path = resolve_lexicon_path();
     let mut lexicon = UserLexicon::load_from_path(&lexicon_path).unwrap_or_default();
+    let overrides_path = resolve_debug_overrides_path();
+    let mut pipeline_overrides: PipelineOverrideConfig = load_pipeline_overrides(&overrides_path);
+    let capture_dir = resolve_debug_capture_dir();
+    let mut debug_capture_store = DebugCaptureStore::open(capture_dir.clone());
 
     let hud_handle = if disable_hud {
         None
@@ -1001,9 +1218,28 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
         .as_ref()
         .map_or(LinuxHudBackend::HeadlessNone, DesktopHudHandle::backend);
 
+    let model_bundles = ModelBundlePaths::auto_discover(&profile)?;
     let vad = NcnnSileroVad::from_profile(&profile)?;
-    let speech = NcnnSpeechEngine::from_profile(profile.clone())?;
-    let polish = voxflow_asr::build_local_polish_engine(&profile);
+    let capture_tap = Arc::new(Mutex::new(UtteranceCaptureTap::new()));
+    let speech_ctrl = Arc::new(Mutex::new(LinuxSpeechController::new(
+        profile.clone(),
+        model_bundles.clone(),
+        pipeline_overrides.asr_model,
+    )?));
+    pipeline_overrides.asr_model = speech_ctrl
+        .lock()
+        .expect("speech ctrl mutex poisoned")
+        .active_model();
+    let qwen_mode_shared = Arc::new(Mutex::new(pipeline_overrides.qwen_mode));
+    let speech =
+        ConfigurableLinuxSpeechEngine::new(Arc::clone(&speech_ctrl), Arc::clone(&capture_tap));
+    let polish_ctrl = ConfigurableLinuxPolishBackend::from_profile_and_bundle(
+        &profile,
+        &model_bundles,
+        Arc::clone(&qwen_mode_shared),
+        Some(Arc::clone(&capture_tap)),
+    );
+    let qwen_model_installed = polish_ctrl.has_qwen_model();
 
     let router = Arc::new(Mutex::new(RouterShared::default()));
     let injector = DaemonImeAdapter {
@@ -1018,7 +1254,7 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
         .pre_roll_window(Millis::new(600))
         .vad_engine(Box::new(vad))
         .speech_engine(Box::new(speech))
-        .polish_backend(Box::new(polish))
+        .polish_backend(Box::new(polish_ctrl.clone()))
         .text_injector(Box::new(injector))
         .observer(Box::new(observer))
         .build();
@@ -1097,6 +1333,15 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
     let mut bluez_adapter = BluezBeanAdapter::new();
     bluez_adapter.flush_controller_cmds(&mut bean_controller);
     let mut last_tray_sync: Option<(BeanPhaseTag, bool, Option<u8>, String)> = None;
+    let mut last_debug_store_rev: u64 = 0;
+    let mut last_debug_ui_key: Option<(u32, u32, BeanPhaseTag, Option<u8>, bool, String, String)> =
+        None;
+    let mut last_debug_rms_sync: Option<Instant> = None;
+    let hardware_inspector_label = format!(
+        "{:?} · {:?} ({}/{} threads)",
+        profile.tier, profile.backend, profile.streaming_threads, profile.batch_threads
+    );
+    let version_inspector_label = format!("VoxFlow v{}", env!("CARGO_PKG_VERSION"));
 
     let mut live_audio: Option<AudioCaptureEngine> = None;
     let mut last_audio_backend = "closed_idle".to_owned();
@@ -1131,6 +1376,9 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                         }
                     }
                     if was_active && orchestrator.is_mic_active() {
+                        if let Ok(mut tap) = capture_tap.lock() {
+                            tap.disarm();
+                        }
                         let _ = orchestrator.cancel(Millis::new(now_ms));
                     }
                 }
@@ -1180,6 +1428,24 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                                 guard.active_profile = ctx_profile.clone();
                                 guard.active_is_secure = surrounding.is_secure_field;
                             }
+                            if matches!(
+                                orchestrator.state(),
+                                VoxSessionState::Idle
+                                    | VoxSessionState::CommittedWatch { .. }
+                                    | VoxSessionState::Notice { .. }
+                            ) {
+                                let src = if bean_controller.is_ready_for_capture() {
+                                    AudioCaptureSourceKind::AnkerBeanBle
+                                } else {
+                                    AudioCaptureSourceKind::LocalMicrophone
+                                };
+                                arm_capture_tap_for_new_session(
+                                    &capture_tap,
+                                    src,
+                                    &surrounding,
+                                    &ctx_profile,
+                                );
+                            }
                             external_wav_fed_in_session = false;
                             if let Err(err) =
                                 orchestrator.trigger_down(at, ctx_profile, surrounding)
@@ -1195,6 +1461,12 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                                 let mut guard = router.lock().expect("router mutex poisoned");
                                 guard.active_session_id = sid.as_u64();
                             }
+                            flush_completed_debug_capture(
+                                &capture_tap,
+                                &mut debug_capture_store,
+                                orchestrator.state(),
+                                pipeline_overrides.qwen_mode,
+                            );
                         }
                         IpcRequest::TriggerUp { timestamp_ms } => {
                             let at = Millis::new(timestamp_ms.unwrap_or(now_ms));
@@ -1206,6 +1478,12 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                                     },
                                 );
                             }
+                            flush_completed_debug_capture(
+                                &capture_tap,
+                                &mut debug_capture_store,
+                                orchestrator.state(),
+                                pipeline_overrides.qwen_mode,
+                            );
                         }
                         IpcRequest::CliStart {
                             timestamp_ms,
@@ -1230,6 +1508,17 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                                 VoxSessionState::Idle
                                 | VoxSessionState::CommittedWatch { .. }
                                 | VoxSessionState::Notice { .. } => {
+                                    let src = if bean_controller.is_ready_for_capture() {
+                                        AudioCaptureSourceKind::AnkerBeanBle
+                                    } else {
+                                        AudioCaptureSourceKind::LocalMicrophone
+                                    };
+                                    arm_capture_tap_for_new_session(
+                                        &capture_tap,
+                                        src,
+                                        &surrounding,
+                                        &ctx_profile,
+                                    );
                                     orchestrator.trigger_down(at, ctx_profile, surrounding)
                                 }
                                 _ => Ok(Vec::new()),
@@ -1285,6 +1574,12 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                                     },
                                 ),
                             }
+                            flush_completed_debug_capture(
+                                &capture_tap,
+                                &mut debug_capture_store,
+                                orchestrator.state(),
+                                pipeline_overrides.qwen_mode,
+                            );
                         }
                         IpcRequest::CliToggle {
                             timestamp_ms,
@@ -1310,6 +1605,17 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                                         guard.active_profile = ctx_profile.clone();
                                         guard.active_is_secure = surrounding.is_secure_field;
                                     }
+                                    let src = if bean_controller.is_ready_for_capture() {
+                                        AudioCaptureSourceKind::AnkerBeanBle
+                                    } else {
+                                        AudioCaptureSourceKind::LocalMicrophone
+                                    };
+                                    arm_capture_tap_for_new_session(
+                                        &capture_tap,
+                                        src,
+                                        &surrounding,
+                                        &ctx_profile,
+                                    );
                                     external_wav_fed_in_session = false;
                                     orchestrator
                                         .trigger_down(at, ctx_profile, surrounding)
@@ -1329,12 +1635,23 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                                     }
                                 },
                                 VoxSessionState::Polishing { .. }
-                                | VoxSessionState::Injecting { .. } => orchestrator.cancel(at),
+                                | VoxSessionState::Injecting { .. } => {
+                                    if let Ok(mut tap) = capture_tap.lock() {
+                                        tap.disarm();
+                                    }
+                                    orchestrator.cancel(at)
+                                }
                             };
                             if let Some(sid) = orchestrator.state().active_session_id() {
                                 let mut guard = router.lock().expect("router mutex poisoned");
                                 guard.active_session_id = sid.as_u64();
                             }
+                            flush_completed_debug_capture(
+                                &capture_tap,
+                                &mut debug_capture_store,
+                                orchestrator.state(),
+                                pipeline_overrides.qwen_mode,
+                            );
                             match res {
                                 Ok(_) => send_direct_reply(
                                     &writer,
@@ -1357,9 +1674,18 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                         IpcRequest::Enter { timestamp_ms } => {
                             let at = Millis::new(timestamp_ms.unwrap_or(now_ms));
                             let _ = orchestrator.enter_pressed(at);
+                            flush_completed_debug_capture(
+                                &capture_tap,
+                                &mut debug_capture_store,
+                                orchestrator.state(),
+                                pipeline_overrides.qwen_mode,
+                            );
                         }
                         IpcRequest::Cancel { timestamp_ms } => {
                             let at = Millis::new(timestamp_ms.unwrap_or(now_ms));
+                            if let Ok(mut tap) = capture_tap.lock() {
+                                tap.disarm();
+                            }
                             let _ = orchestrator.cancel(at);
                             send_direct_reply(
                                 &writer,
@@ -1487,6 +1813,243 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                                 },
                             );
                         }
+                        IpcRequest::DebugStatus => {
+                            flush_completed_debug_capture(
+                                &capture_tap,
+                                &mut debug_capture_store,
+                                orchestrator.state(),
+                                pipeline_overrides.qwen_mode,
+                            );
+                            let snap = bean_controller.status_snapshot();
+                            let hud_snap = orchestrator.hud_snapshot(Millis::new(now_ms));
+                            let is_sec = router
+                                .lock()
+                                .map(|g| g.active_is_secure)
+                                .unwrap_or(false)
+                                || hud_snap.secure_lock;
+                            send_direct_reply(
+                                &writer,
+                                &IpcEvent::DebugStatusReport {
+                                    status: DebugStatusSummary {
+                                        version: env!("CARGO_PKG_VERSION").to_owned(),
+                                        socket_path: socket_path.display().to_string(),
+                                        daemon_running: true,
+                                        overrides_path: overrides_path.display().to_string(),
+                                        capture_dir: capture_dir.display().to_string(),
+                                        overrides: pipeline_overrides,
+                                        qwen_model_installed,
+                                        session_state: format_session_state_label(
+                                            orchestrator.state(),
+                                        ),
+                                        live_rms_dbfs: hud_snap.rms_db.as_f32(),
+                                        secure_field_active: is_sec,
+                                        audio_backend: last_audio_backend.clone(),
+                                        hud_backend: hud_backend.as_str().to_owned(),
+                                        capabilities: capabilities.clone(),
+                                        profile: profile.clone(),
+                                        bean: BeanStatusSummary::from_drive_outcome(&snap),
+                                        recent_captures: debug_capture_store.records().to_vec(),
+                                    },
+                                },
+                            );
+                        }
+                        IpcRequest::DebugSetAsrModel { asr_model } => {
+                            let switch_res = (|| -> VoxResult<()> {
+                                let valid = validate_linux_asr_model(asr_model)?;
+                                if orchestrator.is_mic_active() {
+                                    if let Ok(mut tap) = capture_tap.lock() {
+                                        tap.disarm();
+                                    }
+                                    let _ = orchestrator.cancel(Millis::new(now_ms));
+                                }
+                                let applied = speech_ctrl
+                                    .lock()
+                                    .expect("speech ctrl mutex poisoned")
+                                    .set_asr_model(valid)?;
+                                pipeline_overrides.asr_model = applied;
+                                save_pipeline_overrides_atomic(
+                                    &overrides_path,
+                                    &pipeline_overrides,
+                                )?;
+                                Ok(())
+                            })();
+                            match switch_res {
+                                Ok(()) => {
+                                    let snap = bean_controller.status_snapshot();
+                                    let hud_snap = orchestrator.hud_snapshot(Millis::new(now_ms));
+                                    let is_sec = router
+                                        .lock()
+                                        .map(|g| g.active_is_secure)
+                                        .unwrap_or(false)
+                                        || hud_snap.secure_lock;
+                                    send_direct_reply(
+                                        &writer,
+                                        &IpcEvent::DebugStatusReport {
+                                            status: DebugStatusSummary {
+                                                version: env!("CARGO_PKG_VERSION").to_owned(),
+                                                socket_path: socket_path.display().to_string(),
+                                                daemon_running: true,
+                                                overrides_path: overrides_path
+                                                    .display()
+                                                    .to_string(),
+                                                capture_dir: capture_dir.display().to_string(),
+                                                overrides: pipeline_overrides,
+                                                qwen_model_installed,
+                                                session_state: format_session_state_label(
+                                                    orchestrator.state(),
+                                                ),
+                                                live_rms_dbfs: hud_snap.rms_db.as_f32(),
+                                                secure_field_active: is_sec,
+                                                audio_backend: last_audio_backend.clone(),
+                                                hud_backend: hud_backend.as_str().to_owned(),
+                                                capabilities: capabilities.clone(),
+                                                profile: profile.clone(),
+                                                bean: BeanStatusSummary::from_drive_outcome(&snap),
+                                                recent_captures: debug_capture_store
+                                                    .records()
+                                                    .to_vec(),
+                                            },
+                                        },
+                                    );
+                                }
+                                Err(err) => send_direct_reply(
+                                    &writer,
+                                    &IpcEvent::Error {
+                                        message: err.to_string(),
+                                    },
+                                ),
+                            }
+                        }
+                        IpcRequest::DebugSetQwenMode { qwen_mode } => {
+                            polish_ctrl.set_mode(qwen_mode);
+                            pipeline_overrides.qwen_mode = qwen_mode;
+                            if let Err(err) = save_pipeline_overrides_atomic(
+                                &overrides_path,
+                                &pipeline_overrides,
+                            ) {
+                                send_direct_reply(
+                                    &writer,
+                                    &IpcEvent::Error {
+                                        message: err.to_string(),
+                                    },
+                                );
+                            } else {
+                                let snap = bean_controller.status_snapshot();
+                                let hud_snap = orchestrator.hud_snapshot(Millis::new(now_ms));
+                                let is_sec = router
+                                    .lock()
+                                    .map(|g| g.active_is_secure)
+                                    .unwrap_or(false)
+                                    || hud_snap.secure_lock;
+                                send_direct_reply(
+                                    &writer,
+                                    &IpcEvent::DebugStatusReport {
+                                        status: DebugStatusSummary {
+                                            version: env!("CARGO_PKG_VERSION").to_owned(),
+                                            socket_path: socket_path.display().to_string(),
+                                            daemon_running: true,
+                                            overrides_path: overrides_path.display().to_string(),
+                                            capture_dir: capture_dir.display().to_string(),
+                                            overrides: pipeline_overrides,
+                                            qwen_model_installed,
+                                            session_state: format_session_state_label(
+                                                orchestrator.state(),
+                                            ),
+                                            live_rms_dbfs: hud_snap.rms_db.as_f32(),
+                                            secure_field_active: is_sec,
+                                            audio_backend: last_audio_backend.clone(),
+                                            hud_backend: hud_backend.as_str().to_owned(),
+                                            capabilities: capabilities.clone(),
+                                            profile: profile.clone(),
+                                            bean: BeanStatusSummary::from_drive_outcome(&snap),
+                                            recent_captures: debug_capture_store.records().to_vec(),
+                                        },
+                                    },
+                                );
+                            }
+                        }
+                        IpcRequest::DebugClearCaptures => {
+                            match debug_capture_store.clear_all() {
+                                Ok(()) => {
+                                    let snap = bean_controller.status_snapshot();
+                                    let hud_snap = orchestrator.hud_snapshot(Millis::new(now_ms));
+                                    let is_sec = router
+                                        .lock()
+                                        .map(|g| g.active_is_secure)
+                                        .unwrap_or(false)
+                                        || hud_snap.secure_lock;
+                                    send_direct_reply(
+                                        &writer,
+                                        &IpcEvent::DebugStatusReport {
+                                            status: DebugStatusSummary {
+                                                version: env!("CARGO_PKG_VERSION").to_owned(),
+                                                socket_path: socket_path.display().to_string(),
+                                                daemon_running: true,
+                                                overrides_path: overrides_path
+                                                    .display()
+                                                    .to_string(),
+                                                capture_dir: capture_dir.display().to_string(),
+                                                overrides: pipeline_overrides,
+                                                qwen_model_installed,
+                                                session_state: format_session_state_label(
+                                                    orchestrator.state(),
+                                                ),
+                                                live_rms_dbfs: hud_snap.rms_db.as_f32(),
+                                                secure_field_active: is_sec,
+                                                audio_backend: last_audio_backend.clone(),
+                                                hud_backend: hud_backend.as_str().to_owned(),
+                                                capabilities: capabilities.clone(),
+                                                profile: profile.clone(),
+                                                bean: BeanStatusSummary::from_drive_outcome(&snap),
+                                                recent_captures: debug_capture_store
+                                                    .records()
+                                                    .to_vec(),
+                                            },
+                                        },
+                                    );
+                                }
+                                Err(err) => send_direct_reply(
+                                    &writer,
+                                    &IpcEvent::Error {
+                                        message: err.to_string(),
+                                    },
+                                ),
+                            }
+                        }
+                        IpcRequest::DebugOpenInspector => {
+                            if let Some(ref hud) = hud_handle {
+                                let bean_summary = BeanStatusSummary::from_drive_outcome(
+                                    &bean_controller.status_snapshot(),
+                                );
+                                let hud_snap = orchestrator.hud_snapshot(Millis::new(now_ms));
+                                let is_sec = router
+                                    .lock()
+                                    .map(|g| g.active_is_secure)
+                                    .unwrap_or(false)
+                                    || hud_snap.secure_lock;
+                                hud.sync_debug_inspector(
+                                    &version_inspector_label,
+                                    &hardware_inspector_label,
+                                    &format_session_state_label(orchestrator.state()),
+                                    &last_audio_backend,
+                                    hud_snap.rms_db.as_f32(),
+                                    is_sec,
+                                    &pipeline_overrides,
+                                    qwen_model_installed,
+                                    &bean_summary,
+                                    debug_capture_store.records(),
+                                    true,
+                                );
+                                last_debug_store_rev = debug_capture_store.revision();
+                                hud.open_debug_inspector();
+                            }
+                            send_direct_reply(
+                                &writer,
+                                &IpcEvent::Ack {
+                                    op: "debug_open_inspector".to_owned(),
+                                },
+                            );
+                        }
                         IpcRequest::Status => {
                             let snap = bean_controller.status_snapshot();
                             send_direct_reply(
@@ -1549,6 +2112,17 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                                 guard.active_profile = ctx_profile.clone();
                                 guard.active_is_secure = surrounding.is_secure_field;
                             }
+                            let src = if bean_controller.is_ready_for_capture() {
+                                AudioCaptureSourceKind::AnkerBeanBle
+                            } else {
+                                AudioCaptureSourceKind::LocalMicrophone
+                            };
+                            arm_capture_tap_for_new_session(
+                                &capture_tap,
+                                src,
+                                &surrounding,
+                                &ctx_profile,
+                            );
                             external_wav_fed_in_session = false;
                             let _ = orchestrator
                                 .trigger_down(now, ctx_profile, surrounding)
@@ -1573,9 +2147,75 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                             }
                         },
                         VoxSessionState::Polishing { .. } | VoxSessionState::Injecting { .. } => {
+                            if let Ok(mut tap) = capture_tap.lock() {
+                                tap.disarm();
+                            }
                             let _ = orchestrator.cancel(now);
                         }
                     },
+                    LinuxTrayAction::OpenDebugInspector => {
+                        let bean_summary = BeanStatusSummary::from_drive_outcome(
+                            &bean_controller.status_snapshot(),
+                        );
+                        let hud_snap = orchestrator.hud_snapshot(now);
+                        let is_sec = router
+                            .lock()
+                            .map(|g| g.active_is_secure)
+                            .unwrap_or(false)
+                            || hud_snap.secure_lock;
+                        hud.sync_debug_inspector(
+                            &version_inspector_label,
+                            &hardware_inspector_label,
+                            &format_session_state_label(orchestrator.state()),
+                            &last_audio_backend,
+                            hud_snap.rms_db.as_f32(),
+                            is_sec,
+                            &pipeline_overrides,
+                            qwen_model_installed,
+                            &bean_summary,
+                            debug_capture_store.records(),
+                            true,
+                        );
+                        last_debug_store_rev = debug_capture_store.revision();
+                        hud.open_debug_inspector();
+                    }
+                    LinuxTrayAction::CycleQwenMode => {
+                        let next_mode = cycle_qwen_polish_mode(pipeline_overrides.qwen_mode);
+                        polish_ctrl.set_mode(next_mode);
+                        pipeline_overrides.qwen_mode = next_mode;
+                        let _ =
+                            save_pipeline_overrides_atomic(&overrides_path, &pipeline_overrides);
+                    }
+                    LinuxTrayAction::SetAsrModel(sel) => {
+                        if let Ok(valid) = validate_linux_asr_model(sel) {
+                            if orchestrator.is_mic_active() {
+                                if let Ok(mut tap) = capture_tap.lock() {
+                                    tap.disarm();
+                                }
+                                let _ = orchestrator.cancel(now);
+                            }
+                            if let Ok(applied) = speech_ctrl
+                                .lock()
+                                .expect("speech ctrl mutex poisoned")
+                                .set_asr_model(valid)
+                            {
+                                pipeline_overrides.asr_model = applied;
+                                let _ = save_pipeline_overrides_atomic(
+                                    &overrides_path,
+                                    &pipeline_overrides,
+                                );
+                            }
+                        }
+                    }
+                    LinuxTrayAction::SetQwenMode(mode) => {
+                        polish_ctrl.set_mode(mode);
+                        pipeline_overrides.qwen_mode = mode;
+                        let _ =
+                            save_pipeline_overrides_atomic(&overrides_path, &pipeline_overrides);
+                    }
+                    LinuxTrayAction::ClearDebugHistory => {
+                        let _ = debug_capture_store.clear_all();
+                    }
                 }
             }
         }
@@ -1594,9 +2234,20 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                     guard.active_profile = ctx_profile.clone();
                     guard.active_is_secure = surrounding.is_secure_field;
                 }
+                arm_capture_tap_for_new_session(
+                    &capture_tap,
+                    AudioCaptureSourceKind::AnkerBeanBle,
+                    &surrounding,
+                    &ctx_profile,
+                );
                 (ctx_profile, surrounding)
             },
         );
+        if bean_outcome.bean_capturing_audio && !external_wav_fed_in_session {
+            if let Ok(mut tap) = capture_tap.lock() {
+                tap.set_source(AudioCaptureSourceKind::AnkerBeanBle);
+            }
+        }
         if bean_outcome.button_start_requested {
             external_wav_fed_in_session = false;
             if let Some(sid) = orchestrator.state().active_session_id() {
@@ -1671,6 +2322,12 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
 
         let _ = orchestrator.tick_timer(now);
         persist_observations_to_lexicon(&mut orchestrator, &mut lexicon, &lexicon_path);
+        flush_completed_debug_capture(
+            &capture_tap,
+            &mut debug_capture_store,
+            orchestrator.state(),
+            pipeline_overrides.qwen_mode,
+        );
 
         if let Some(ref hud) = hud_handle {
             let tray_key = (
@@ -1687,6 +2344,47 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                     &bean_outcome.status_text,
                 );
                 last_tray_sync = Some(tray_key);
+            }
+
+            let session_lbl = format_session_state_label(orchestrator.state());
+            let hud_snap_now = orchestrator.hud_snapshot(now);
+            let is_sec_now = router
+                .lock()
+                .map(|g| g.active_is_secure)
+                .unwrap_or(false)
+                || hud_snap_now.secure_lock;
+            let ui_key = (
+                pipeline_overrides.asr_model.discriminant_u32(),
+                pipeline_overrides.qwen_mode.discriminant_u32(),
+                bean_outcome.phase,
+                bean_outcome.bean_battery_pct,
+                is_sec_now,
+                session_lbl.clone(),
+                last_audio_backend.clone(),
+            );
+            let rows_changed = debug_capture_store.revision() != last_debug_store_rev;
+            let now_inst = Instant::now();
+            let rms_due = orchestrator.is_mic_active()
+                && last_debug_rms_sync
+                    .is_none_or(|t| now_inst.duration_since(t) >= Duration::from_millis(80));
+            if rows_changed || last_debug_ui_key.as_ref() != Some(&ui_key) || rms_due {
+                let bean_summary = BeanStatusSummary::from_drive_outcome(&bean_outcome);
+                hud.sync_debug_inspector(
+                    &version_inspector_label,
+                    &hardware_inspector_label,
+                    &session_lbl,
+                    &last_audio_backend,
+                    hud_snap_now.rms_db.as_f32(),
+                    is_sec_now,
+                    &pipeline_overrides,
+                    qwen_model_installed,
+                    &bean_summary,
+                    debug_capture_store.records(),
+                    rows_changed,
+                );
+                last_debug_store_rev = debug_capture_store.revision();
+                last_debug_ui_key = Some(ui_key);
+                last_debug_rms_sync = Some(now_inst);
             }
 
             let pending_snap = {
