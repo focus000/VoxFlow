@@ -590,6 +590,134 @@ int main(void) {
         vf_multilingual_asr_destroy(multilingual_asr);
     }
 
+    const char *score_req =
+        "{\"hypothesis\":\"把云端 ci 推到 github，发个 release！\","
+        "\"expected_ref\":\"把云端CI推到GitHub发个Release\"}";
+    size_t score_req_needed = 0;
+    assert(
+        vf_eval_score_text_json(score_req, strlen(score_req), NULL, 0, &score_req_needed)
+        == VF_ERR_BUFFER_TOO_SMALL
+    );
+    assert(score_req_needed > 32u);
+    vf_clear_last_error();
+
+    char *score_out = (char *)calloc(score_req_needed + 2u, 1u);
+    assert(score_out != NULL);
+    size_t score_written = 0;
+    assert(
+        vf_eval_score_text_json(
+            score_req,
+            strlen(score_req),
+            score_out,
+            score_req_needed + 2u,
+            &score_written
+        ) == VF_OK
+    );
+    assert(score_written > 0u);
+    assert(strstr(score_out, "\"zero_edit\":true") != NULL);
+    assert(strstr(score_out, "\"accuracy_pct\":100.0") != NULL);
+    free(score_out);
+
+    const char *sample_chart_json =
+        "{\"title\":\"VoxFlow C99 Pareto Smoke\","
+        "\"subtitle\":\"Log10 weight vs accuracy\","
+        "\"clip_count\":1,"
+        "\"local_points\":[{"
+        "\"id\":\"sv-ane+fast-polish\","
+        "\"label\":\"SenseVoice ANE + FastPolish\","
+        "\"weight_bytes\":240977067,"
+        "\"weight_mb\":229.81,"
+        "\"p50_latency_ms\":14.5,"
+        "\"accuracy_pct\":96.2,"
+        "\"zero_edit_pct\":100.0,"
+        "\"verbatim_accuracy_pct\":95.0,"
+        "\"is_pareto_accuracy\":true,"
+        "\"is_pareto_zero_edit\":true,"
+        "\"is_pareto_verbatim\":true,"
+        "\"plot_x\":120.0,"
+        "\"plot_y\":140.0,"
+        "\"label_x\":132.0,"
+        "\"label_y\":130.0,"
+        "\"anchor_end\":false"
+        "}],"
+        "\"cloud_refs\":[{"
+        "\"id\":\"magpie-asr:openai/gpt-4o-transcribe+fast-polish\","
+        "\"label\":\"Magpie · openai/gpt-4o-transcribe\","
+        "\"p50_latency_ms\":640.0,"
+        "\"accuracy_pct\":98.5,"
+        "\"zero_edit_pct\":100.0,"
+        "\"verbatim_accuracy_pct\":98.5,"
+        "\"plot_y\":110.0,"
+        "\"label_y\":130.0"
+        "}],"
+        "\"pareto_accuracy_ids\":[\"sv-ane+fast-polish\"],"
+        "\"pareto_zero_edit_ids\":[\"sv-ane+fast-polish\"],"
+        "\"pareto_verbatim_ids\":[\"sv-ane+fast-polish\"]}";
+
+    size_t svg_needed = 0;
+    assert(
+        vf_eval_render_pareto_chart(
+            sample_chart_json,
+            strlen(sample_chart_json),
+            0u,
+            false,
+            NULL,
+            0,
+            &svg_needed
+        ) == VF_ERR_BUFFER_TOO_SMALL
+    );
+    assert(svg_needed > 256u);
+    vf_clear_last_error();
+
+    char *svg_out = (char *)calloc(svg_needed + 2u, 1u);
+    assert(svg_out != NULL);
+    size_t svg_written = 0;
+    assert(
+        vf_eval_render_pareto_chart(
+            sample_chart_json,
+            strlen(sample_chart_json),
+            0u,
+            false,
+            svg_out,
+            svg_needed + 2u,
+            &svg_written
+        ) == VF_OK
+    );
+    assert(strncmp(svg_out, "<svg ", 5) == 0);
+    assert(strstr(svg_out, "Magpie 闭源云端参考轨") != NULL);
+    free(svg_out);
+
+    size_t html_needed = 0;
+    assert(
+        vf_eval_render_pareto_chart(
+            sample_chart_json,
+            strlen(sample_chart_json),
+            0u,
+            true,
+            NULL,
+            0,
+            &html_needed
+        ) == VF_ERR_BUFFER_TOO_SMALL
+    );
+    vf_clear_last_error();
+    char *html_out = (char *)calloc(html_needed + 2u, 1u);
+    assert(html_out != NULL);
+    size_t html_written = 0;
+    assert(
+        vf_eval_render_pareto_chart(
+            sample_chart_json,
+            strlen(sample_chart_json),
+            0u,
+            true,
+            html_out,
+            html_needed + 2u,
+            &html_written
+        ) == VF_OK
+    );
+    assert(strstr(html_out, "<!doctype html>") != NULL);
+    assert(strstr(html_out, "100% - MER% 上屏准确率") != NULL);
+    free(html_out);
+
     printf("VoxFlow macOS FFI Bridge & Invariant Verification Suite\n");
     printf("  [PASS] 1. ABI v1 & IMK inline preedit -> <80ms polish -> 0ms zero-clipboard commit\n");
     printf("  [PASS] 2. Two-Stage Cmd+Z Undo (<= 4s: polished -> raw -> empty -> Idle)\n");
@@ -599,6 +727,7 @@ int main(void) {
     printf("  [PASS] 6. 380x88 Ghost HUD CJK/Vietnamese/Emoji UTF-8 & <1ms Esc cancel\n");
     printf("  [PASS] 7. Local multilingual Silero VAD + Zipformer + SenseVoiceSmall C99 ABI\n");
     printf("  [PASS] 8. Debug Inspector QwenPolishMode, ncnn preview, ASR model switcher & Bean raw PCM ABI\n");
-    printf("All 8/8 macOS FFI & UX invariant tests passed.\n");
+    printf("  [PASS] 9. voxflow-eval C99 ABI: mixed CJK/Latin MER scoring & SVG/HTML Pareto chart renderer\n");
+    printf("All 9/9 macOS FFI & UX invariant tests passed.\n");
     return 0;
 }

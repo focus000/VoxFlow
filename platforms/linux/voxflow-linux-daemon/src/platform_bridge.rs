@@ -5,10 +5,6 @@ use voxflow_core::{
     truncate_utf8_grapheme_safe, HudContextBadge, HudViewModel, PolishTierUsed, TriggerMode,
     VoxError, VoxResult, VoxSessionState,
 };
-use voxflow_types::{
-    AsrModelSelection, AudioCaptureSourceKind, BeanPhaseTag, PipelineOverrideConfig,
-    QwenBackendSelection, QwenPolishMode,
-};
 use voxflow_ffi::{
     VfHudSnapshot, VF_BEAN_FIRMWARE_UTF8_CAP, VF_BEAN_MAC_UTF8_CAP, VF_BEAN_STATUS_UTF8_CAP,
     VF_CONTEXT_CHAT_MESSAGING, VF_CONTEXT_CODE_IDE, VF_CONTEXT_EMAIL, VF_CONTEXT_PROSE_DOCUMENT,
@@ -19,8 +15,12 @@ use voxflow_ffi::{
 };
 #[cfg(target_os = "linux")]
 use voxflow_ffi::VF_OK;
+use voxflow_types::{
+    AsrModelSelection, AudioCaptureSourceKind, BeanPhaseTag, PipelineOverrideConfig,
+    QwenBackendSelection, QwenPolishMode,
+};
 
-use crate::debug_inspector::DebugCaptureRecord;
+use crate::debug_inspector::{DebugCaptureRecord, DownloadableModelBundle};
 use crate::ipc::BeanStatusSummary;
 
 pub const VF_LINUX_HUD_NONE: u32 = 0;
@@ -49,6 +49,20 @@ pub const VF_LINUX_TRAY_ACTION_SET_QWEN_BACKEND_AUTO: u32 = 17;
 pub const VF_LINUX_TRAY_ACTION_SET_QWEN_BACKEND_0_6B: u32 = 18;
 pub const VF_LINUX_TRAY_ACTION_SET_QWEN_BACKEND_2B: u32 = 19;
 pub const VF_LINUX_TRAY_ACTION_SET_QWEN_BACKEND_4B: u32 = 20;
+pub const VF_LINUX_TRAY_ACTION_DOWNLOAD_QWEN3_ASR_0_6B: u32 = 21;
+pub const VF_LINUX_TRAY_ACTION_DOWNLOAD_QWEN3_ASR_1_7B: u32 = 22;
+pub const VF_LINUX_TRAY_ACTION_DOWNLOAD_QWEN35_2B: u32 = 23;
+pub const VF_LINUX_TRAY_ACTION_DOWNLOAD_QWEN35_4B: u32 = 24;
+
+pub const VF_LINUX_PARETO_DL_BIT_ASR_0_6B: u32 = 1 << 0;
+pub const VF_LINUX_PARETO_DL_BIT_ASR_1_7B: u32 = 1 << 1;
+pub const VF_LINUX_PARETO_DL_BIT_QWEN_2B: u32 = 1 << 2;
+pub const VF_LINUX_PARETO_DL_BIT_QWEN_4B: u32 = 1 << 3;
+
+pub const VF_LINUX_INSPECTOR_CMD_NONE: u32 = 0;
+pub const VF_LINUX_INSPECTOR_CMD_RUN_EVAL: u32 = 1;
+pub const VF_LINUX_INSPECTOR_CMD_SAVE_FEEDBACK: u32 = 2;
+pub const VF_LINUX_INSPECTOR_CMD_UPLOAD_HF: u32 = 3;
 
 pub const VF_LINUX_DEBUG_VERSION_CAP: usize = 32;
 pub const VF_LINUX_DEBUG_HARDWARE_CAP: usize = 160;
@@ -58,6 +72,7 @@ pub const VF_LINUX_DEBUG_APP_CAP: usize = 96;
 pub const VF_LINUX_DEBUG_TEXT_CAP: usize = 512;
 pub const VF_LINUX_DEBUG_PATH_CAP: usize = 512;
 pub const VF_LINUX_DEBUG_MAX_ROWS: usize = 20;
+pub const VF_LINUX_DEBUG_MAX_EVAL_CELLS: usize = 16;
 
 /// User action clicked inside the `StatusNotifierItem` GTK system-tray popup menu or GTK3 Debug Inspector window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +87,7 @@ pub enum LinuxTrayAction {
     SetAsrModel(AsrModelSelection),
     SetQwenMode(QwenPolishMode),
     SetQwenBackend(QwenBackendSelection),
+    DownloadModel(DownloadableModelBundle),
     ClearDebugHistory,
 }
 
@@ -119,10 +135,152 @@ impl LinuxTrayAction {
             VF_LINUX_TRAY_ACTION_SET_QWEN_BACKEND_4B => {
                 Some(Self::SetQwenBackend(QwenBackendSelection::NcnnQwen35_4bInt8))
             }
+            VF_LINUX_TRAY_ACTION_DOWNLOAD_QWEN3_ASR_0_6B => {
+                Some(Self::DownloadModel(DownloadableModelBundle::Qwen3Asr0_6bInt8))
+            }
+            VF_LINUX_TRAY_ACTION_DOWNLOAD_QWEN3_ASR_1_7B => {
+                Some(Self::DownloadModel(DownloadableModelBundle::Qwen3Asr1_7bInt8))
+            }
+            VF_LINUX_TRAY_ACTION_DOWNLOAD_QWEN35_2B => {
+                Some(Self::DownloadModel(DownloadableModelBundle::Qwen35_2bInt8))
+            }
+            VF_LINUX_TRAY_ACTION_DOWNLOAD_QWEN35_4B => {
+                Some(Self::DownloadModel(DownloadableModelBundle::Qwen35_4bInt8))
+            }
             VF_LINUX_TRAY_ACTION_CLEAR_DEBUG_HISTORY => Some(Self::ClearDebugHistory),
             _ => None,
         }
     }
+}
+
+/// Structured command emitted by the GTK3 Debug Inspector evaluation and feedback bars.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LinuxInspectorCommand {
+    RunMultiModelEval {
+        utterance_id: u64,
+        expected_transcript: String,
+        magpie_url: String,
+        magpie_models: String,
+    },
+    SaveFeedbackCase {
+        utterance_id: u64,
+        expected_transcript: String,
+        error_tags: String,
+        include_app_context: bool,
+        upload_hf: bool,
+        hf_repo: String,
+    },
+}
+
+/// C99-compatible command payload popped from the GTK3 Debug Inspector queue.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VfLinuxDebugInspectorCommand {
+    pub cmd_tag: u32,
+    pub utterance_id: u64,
+    pub include_app_context: bool,
+    pub expected_utf8: [c_char; VF_LINUX_DEBUG_TEXT_CAP],
+    pub magpie_url_utf8: [c_char; VF_LINUX_DEBUG_PATH_CAP],
+    pub magpie_models_utf8: [c_char; VF_LINUX_DEBUG_TEXT_CAP],
+    pub error_tags_utf8: [c_char; VF_LINUX_DEBUG_APP_CAP],
+    pub hf_repo_utf8: [c_char; VF_LINUX_DEBUG_APP_CAP],
+}
+
+impl Default for VfLinuxDebugInspectorCommand {
+    fn default() -> Self {
+        Self {
+            cmd_tag: VF_LINUX_INSPECTOR_CMD_NONE,
+            utterance_id: 0,
+            include_app_context: false,
+            expected_utf8: [0; VF_LINUX_DEBUG_TEXT_CAP],
+            magpie_url_utf8: [0; VF_LINUX_DEBUG_PATH_CAP],
+            magpie_models_utf8: [0; VF_LINUX_DEBUG_TEXT_CAP],
+            error_tags_utf8: [0; VF_LINUX_DEBUG_APP_CAP],
+            hf_repo_utf8: [0; VF_LINUX_DEBUG_APP_CAP],
+        }
+    }
+}
+
+impl VfLinuxDebugInspectorCommand {
+    /// Converts a raw C99 inspector command struct into a validated [`LinuxInspectorCommand`].
+    pub fn into_domain(self) -> Option<LinuxInspectorCommand> {
+        if self.utterance_id == 0 {
+            return None;
+        }
+        let expected_transcript = read_fixed_c_buf(&self.expected_utf8);
+        let magpie_url = read_fixed_c_buf(&self.magpie_url_utf8);
+        let magpie_models = read_fixed_c_buf(&self.magpie_models_utf8);
+        let error_tags = read_fixed_c_buf(&self.error_tags_utf8);
+        let hf_repo = read_fixed_c_buf(&self.hf_repo_utf8);
+
+        match self.cmd_tag {
+            VF_LINUX_INSPECTOR_CMD_RUN_EVAL => Some(LinuxInspectorCommand::RunMultiModelEval {
+                utterance_id: self.utterance_id,
+                expected_transcript,
+                magpie_url,
+                magpie_models,
+            }),
+            VF_LINUX_INSPECTOR_CMD_SAVE_FEEDBACK => Some(LinuxInspectorCommand::SaveFeedbackCase {
+                utterance_id: self.utterance_id,
+                expected_transcript,
+                error_tags,
+                include_app_context: self.include_app_context,
+                upload_hf: false,
+                hf_repo,
+            }),
+            VF_LINUX_INSPECTOR_CMD_UPLOAD_HF => Some(LinuxInspectorCommand::SaveFeedbackCase {
+                utterance_id: self.utterance_id,
+                expected_transcript,
+                error_tags,
+                include_app_context: self.include_app_context,
+                upload_hf: true,
+                hf_repo,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// C99-compatible multi-model comparison cell rendered inside the GTK3 Debug Inspector results table.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VfLinuxDebugEvalCell {
+    pub total_weight_bytes: u64,
+    pub total_latency_ms: f64,
+    pub accuracy_pct: f64,
+    pub is_cloud_reference: bool,
+    pub has_metrics: bool,
+    pub zero_edit: bool,
+    pub pipeline_utf8: [c_char; VF_LINUX_DEBUG_APP_CAP],
+    pub transcript_utf8: [c_char; VF_LINUX_DEBUG_TEXT_CAP],
+}
+
+impl Default for VfLinuxDebugEvalCell {
+    fn default() -> Self {
+        Self {
+            total_weight_bytes: 0,
+            total_latency_ms: 0.0,
+            accuracy_pct: 0.0,
+            is_cloud_reference: false,
+            has_metrics: false,
+            zero_edit: false,
+            pipeline_utf8: [0; VF_LINUX_DEBUG_APP_CAP],
+            transcript_utf8: [0; VF_LINUX_DEBUG_TEXT_CAP],
+        }
+    }
+}
+
+/// Additional workbench metadata synced from the daemon into the GTK3 Debug Inspector.
+#[derive(Debug, Clone, Default)]
+pub struct InspectorWorkbenchSync {
+    pub downloading_bundle_mask: u32,
+    pub eval_busy: bool,
+    pub feedback_busy: bool,
+    pub magpie_url: String,
+    pub magpie_models: String,
+    pub hf_repo: String,
+    pub status_message: String,
+    pub default_chart_html_path: String,
 }
 
 /// C99-compatible live state snapshot pushed into the GTK3 Debug Inspector window.
@@ -134,6 +292,7 @@ pub struct VfLinuxDebugInspectorState {
     pub qwen_backend_tag: u32,
     pub installed_asr_mask: u32,
     pub installed_qwen_mask: u32,
+    pub downloading_bundle_mask: u32,
     pub bean_phase_tag: u32,
     pub bean_battery_pct: i32,
     pub case_battery_pct: i32,
@@ -141,6 +300,8 @@ pub struct VfLinuxDebugInspectorState {
     pub qwen_available: bool,
     pub secure_field_active: bool,
     pub bean_hot_mic_standby: bool,
+    pub eval_busy: bool,
+    pub feedback_busy: bool,
     pub version_utf8: [c_char; VF_LINUX_DEBUG_VERSION_CAP],
     pub hardware_utf8: [c_char; VF_LINUX_DEBUG_HARDWARE_CAP],
     pub session_state_utf8: [c_char; VF_LINUX_DEBUG_SESSION_CAP],
@@ -148,6 +309,11 @@ pub struct VfLinuxDebugInspectorState {
     pub bean_mac_utf8: [c_char; VF_BEAN_MAC_UTF8_CAP],
     pub bean_firmware_utf8: [c_char; VF_BEAN_FIRMWARE_UTF8_CAP],
     pub bean_status_utf8: [c_char; VF_BEAN_STATUS_UTF8_CAP],
+    pub magpie_url_utf8: [c_char; VF_LINUX_DEBUG_PATH_CAP],
+    pub magpie_models_utf8: [c_char; VF_LINUX_DEBUG_TEXT_CAP],
+    pub hf_repo_utf8: [c_char; VF_LINUX_DEBUG_APP_CAP],
+    pub workbench_status_utf8: [c_char; VF_LINUX_DEBUG_TEXT_CAP],
+    pub default_chart_html_utf8: [c_char; VF_LINUX_DEBUG_PATH_CAP],
 }
 
 impl Default for VfLinuxDebugInspectorState {
@@ -158,6 +324,7 @@ impl Default for VfLinuxDebugInspectorState {
             qwen_backend_tag: 0,
             installed_asr_mask: 0,
             installed_qwen_mask: 0,
+            downloading_bundle_mask: 0,
             bean_phase_tag: 0,
             bean_battery_pct: -1,
             case_battery_pct: -1,
@@ -165,6 +332,8 @@ impl Default for VfLinuxDebugInspectorState {
             qwen_available: false,
             secure_field_active: false,
             bean_hot_mic_standby: false,
+            eval_busy: false,
+            feedback_busy: false,
             version_utf8: [0; VF_LINUX_DEBUG_VERSION_CAP],
             hardware_utf8: [0; VF_LINUX_DEBUG_HARDWARE_CAP],
             session_state_utf8: [0; VF_LINUX_DEBUG_SESSION_CAP],
@@ -172,6 +341,11 @@ impl Default for VfLinuxDebugInspectorState {
             bean_mac_utf8: [0; VF_BEAN_MAC_UTF8_CAP],
             bean_firmware_utf8: [0; VF_BEAN_FIRMWARE_UTF8_CAP],
             bean_status_utf8: [0; VF_BEAN_STATUS_UTF8_CAP],
+            magpie_url_utf8: [0; VF_LINUX_DEBUG_PATH_CAP],
+            magpie_models_utf8: [0; VF_LINUX_DEBUG_TEXT_CAP],
+            hf_repo_utf8: [0; VF_LINUX_DEBUG_APP_CAP],
+            workbench_status_utf8: [0; VF_LINUX_DEBUG_TEXT_CAP],
+            default_chart_html_utf8: [0; VF_LINUX_DEBUG_PATH_CAP],
         }
     }
 }
@@ -188,11 +362,18 @@ pub struct VfLinuxDebugUtteranceRow {
     pub qwen_mode_tag: u32,
     pub qwen_backend_tag: u32,
     pub polish_tier_tag: u32,
+    pub eval_cell_count: u32,
     pub rms_dbfs: f32,
     pub app_profile_utf8: [c_char; VF_LINUX_DEBUG_APP_CAP],
     pub raw_utf8: [c_char; VF_LINUX_DEBUG_TEXT_CAP],
     pub polished_utf8: [c_char; VF_LINUX_DEBUG_TEXT_CAP],
     pub wav_path_utf8: [c_char; VF_LINUX_DEBUG_PATH_CAP],
+    pub expected_utf8: [c_char; VF_LINUX_DEBUG_TEXT_CAP],
+    pub error_tags_utf8: [c_char; VF_LINUX_DEBUG_APP_CAP],
+    pub saved_case_dir_utf8: [c_char; VF_LINUX_DEBUG_PATH_CAP],
+    pub hf_dataset_url_utf8: [c_char; VF_LINUX_DEBUG_PATH_CAP],
+    pub chart_html_path_utf8: [c_char; VF_LINUX_DEBUG_PATH_CAP],
+    pub eval_cells: [VfLinuxDebugEvalCell; VF_LINUX_DEBUG_MAX_EVAL_CELLS],
 }
 
 impl Default for VfLinuxDebugUtteranceRow {
@@ -206,11 +387,18 @@ impl Default for VfLinuxDebugUtteranceRow {
             qwen_mode_tag: 0,
             qwen_backend_tag: 0,
             polish_tier_tag: 0,
+            eval_cell_count: 0,
             rms_dbfs: -96.0,
             app_profile_utf8: [0; VF_LINUX_DEBUG_APP_CAP],
             raw_utf8: [0; VF_LINUX_DEBUG_TEXT_CAP],
             polished_utf8: [0; VF_LINUX_DEBUG_TEXT_CAP],
             wav_path_utf8: [0; VF_LINUX_DEBUG_PATH_CAP],
+            expected_utf8: [0; VF_LINUX_DEBUG_TEXT_CAP],
+            error_tags_utf8: [0; VF_LINUX_DEBUG_APP_CAP],
+            saved_case_dir_utf8: [0; VF_LINUX_DEBUG_PATH_CAP],
+            hf_dataset_url_utf8: [0; VF_LINUX_DEBUG_PATH_CAP],
+            chart_html_path_utf8: [0; VF_LINUX_DEBUG_PATH_CAP],
+            eval_cells: [VfLinuxDebugEvalCell::default(); VF_LINUX_DEBUG_MAX_EVAL_CELLS],
         }
     }
 }
@@ -281,6 +469,7 @@ extern "C" {
         bean_status_utf8: *const c_char,
     );
     fn vf_linux_desktop_poll_tray_action() -> u32;
+    fn vf_linux_desktop_poll_inspector_command(out_cmd: *mut VfLinuxDebugInspectorCommand) -> bool;
     fn vf_linux_desktop_sync_debug_inspector(
         state: *const VfLinuxDebugInspectorState,
         rows: *const VfLinuxDebugUtteranceRow,
@@ -303,6 +492,17 @@ fn write_fixed_c_buf<const N: usize>(dst: &mut [c_char; N], text: &str) -> usize
         dst[idx] = *byte as c_char;
     }
     safe.len()
+}
+
+fn read_fixed_c_buf<const N: usize>(src: &[c_char; N]) -> String {
+    let mut bytes = Vec::with_capacity(N);
+    for &ch in src {
+        if ch == 0 {
+            break;
+        }
+        bytes.push(ch as u8);
+    }
+    String::from_utf8_lossy(&bytes).trim().to_owned()
 }
 
 /// Converts a domain [`HudViewModel`] and [`VoxSessionState`] into the C99 [`VfHudSnapshot`] struct.
@@ -497,6 +697,23 @@ impl DesktopHudHandle {
         }
     }
 
+    pub fn poll_inspector_command(&self) -> Option<LinuxInspectorCommand> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut raw = VfLinuxDebugInspectorCommand::default();
+            let got = unsafe { vf_linux_desktop_poll_inspector_command(&mut raw) };
+            if got {
+                raw.into_domain()
+            } else {
+                None
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
     pub fn open_debug_inspector(&self) {
         #[cfg(target_os = "linux")]
         unsafe {
@@ -517,6 +734,7 @@ impl DesktopHudHandle {
         installed_asr_mask: u32,
         installed_qwen_mask: u32,
         bean: &BeanStatusSummary,
+        workbench: &InspectorWorkbenchSync,
         captures: &[DebugCaptureRecord],
         rows_changed: bool,
     ) {
@@ -526,6 +744,7 @@ impl DesktopHudHandle {
             qwen_backend_tag: overrides.qwen_backend.discriminant_u32(),
             installed_asr_mask,
             installed_qwen_mask,
+            downloading_bundle_mask: workbench.downloading_bundle_mask,
             bean_phase_tag: bean_phase_to_ffi_tag(bean.phase),
             bean_battery_pct: bean.bean_battery_pct.map_or(-1_i32, i32::from),
             case_battery_pct: bean.case_battery_pct.map_or(-1_i32, i32::from),
@@ -533,6 +752,8 @@ impl DesktopHudHandle {
             qwen_available,
             secure_field_active,
             bean_hot_mic_standby: bean.hot_mic_standby,
+            eval_busy: workbench.eval_busy,
+            feedback_busy: workbench.feedback_busy,
             ..VfLinuxDebugInspectorState::default()
         };
         let _ = write_fixed_c_buf::<VF_LINUX_DEBUG_VERSION_CAP>(&mut ffi_state.version_utf8, version);
@@ -544,15 +765,23 @@ impl DesktopHudHandle {
         }
         let _ = write_fixed_c_buf::<VF_BEAN_FIRMWARE_UTF8_CAP>(&mut ffi_state.bean_firmware_utf8, &bean.firmware);
         let _ = write_fixed_c_buf::<VF_BEAN_STATUS_UTF8_CAP>(&mut ffi_state.bean_status_utf8, &bean.status_text);
+        let _ = write_fixed_c_buf::<VF_LINUX_DEBUG_PATH_CAP>(&mut ffi_state.magpie_url_utf8, &workbench.magpie_url);
+        let _ = write_fixed_c_buf::<VF_LINUX_DEBUG_TEXT_CAP>(&mut ffi_state.magpie_models_utf8, &workbench.magpie_models);
+        let _ = write_fixed_c_buf::<VF_LINUX_DEBUG_APP_CAP>(&mut ffi_state.hf_repo_utf8, &workbench.hf_repo);
+        let _ = write_fixed_c_buf::<VF_LINUX_DEBUG_TEXT_CAP>(&mut ffi_state.workbench_status_utf8, &workbench.status_message);
+        let _ = write_fixed_c_buf::<VF_LINUX_DEBUG_PATH_CAP>(
+            &mut ffi_state.default_chart_html_utf8,
+            &workbench.default_chart_html_path,
+        );
 
-        let mut ffi_rows = [VfLinuxDebugUtteranceRow::default(); VF_LINUX_DEBUG_MAX_ROWS];
         let count = if rows_changed {
             captures.len().min(VF_LINUX_DEBUG_MAX_ROWS)
         } else {
             0
         };
-        for (idx, rec) in captures.iter().take(count).enumerate() {
-            let row = &mut ffi_rows[idx];
+        let mut ffi_rows: Vec<VfLinuxDebugUtteranceRow> = Vec::with_capacity(count);
+        for rec in captures.iter().take(count) {
+            let mut row = VfLinuxDebugUtteranceRow::default();
             row.utterance_id = rec.utterance_id;
             row.duration_ms = rec.duration_ms;
             row.latency_ms = rec.latency_ms;
@@ -580,6 +809,39 @@ impl DesktopHudHandle {
                 .as_deref()
                 .unwrap_or(rec.wav_path.as_str());
             let _ = write_fixed_c_buf::<VF_LINUX_DEBUG_PATH_CAP>(&mut row.wav_path_utf8, playback_wav);
+            let _ = write_fixed_c_buf::<VF_LINUX_DEBUG_TEXT_CAP>(&mut row.expected_utf8, &rec.expected_transcript);
+            let joined_tags = rec.error_tags.join(", ");
+            let _ = write_fixed_c_buf::<VF_LINUX_DEBUG_APP_CAP>(&mut row.error_tags_utf8, &joined_tags);
+            if let Some(ref case_dir) = rec.saved_case_dir {
+                let _ = write_fixed_c_buf::<VF_LINUX_DEBUG_PATH_CAP>(&mut row.saved_case_dir_utf8, case_dir);
+            }
+            if let Some(ref hf_url) = rec.hf_dataset_url {
+                let _ = write_fixed_c_buf::<VF_LINUX_DEBUG_PATH_CAP>(&mut row.hf_dataset_url_utf8, hf_url);
+            }
+            if let Some(ref chart_path) = rec.last_chart_html_path {
+                let _ = write_fixed_c_buf::<VF_LINUX_DEBUG_PATH_CAP>(&mut row.chart_html_path_utf8, chart_path);
+            }
+
+            let cell_n = rec.eval_cells.len().min(VF_LINUX_DEBUG_MAX_EVAL_CELLS);
+            row.eval_cell_count = cell_n as u32;
+            for (c_idx, cell) in rec.eval_cells.iter().take(cell_n).enumerate() {
+                let dst = &mut row.eval_cells[c_idx];
+                dst.is_cloud_reference = cell.weights.is_cloud_reference;
+                dst.total_weight_bytes = cell.weights.total_weight_bytes.unwrap_or(0);
+                dst.total_latency_ms = cell.total_latency_ms;
+                if let Some(ref m) = cell.metrics {
+                    dst.has_metrics = true;
+                    dst.accuracy_pct = m.mer.accuracy_pct;
+                    dst.zero_edit = m.zero_edit;
+                }
+                let _ = write_fixed_c_buf::<VF_LINUX_DEBUG_APP_CAP>(&mut dst.pipeline_utf8, &cell.pipeline_label);
+                let _ = write_fixed_c_buf::<VF_LINUX_DEBUG_TEXT_CAP>(
+                    &mut dst.transcript_utf8,
+                    &cell.polished_transcript,
+                );
+            }
+
+            ffi_rows.push(row);
         }
 
         #[cfg(target_os = "linux")]

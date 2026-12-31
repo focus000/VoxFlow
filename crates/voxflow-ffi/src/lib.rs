@@ -28,6 +28,8 @@ use voxflow_polish::{
 
 mod debug_ffi;
 pub use debug_ffi::*;
+mod eval_ffi;
+pub use eval_ffi::*;
 
 pub const VF_ABI_VERSION: u32 = 1;
 pub const VF_HUD_GHOST_BUF_CAP: usize = 512;
@@ -450,7 +452,7 @@ impl Drop for SharedClientCallbacks {
     }
 }
 
-fn read_utf8_from_callback<F>(stage: &'static str, mut call: F) -> VoxResult<String>
+pub(crate) fn read_utf8_from_callback<F>(stage: &'static str, mut call: F) -> VoxResult<String>
 where
     F: FnMut(*mut c_char, usize, *mut usize) -> i32,
 {
@@ -497,7 +499,7 @@ where
     Ok(text.to_owned())
 }
 
-fn make_nul_terminated_utf8(text: &str) -> (Vec<u8>, usize) {
+pub(crate) fn make_nul_terminated_utf8(text: &str) -> (Vec<u8>, usize) {
     let mut buf = Vec::with_capacity(text.len() + 1);
     for &b in text.as_bytes() {
         if b != 0 {

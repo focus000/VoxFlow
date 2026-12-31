@@ -1,0 +1,19 @@
+[package]
+name = "voxflow-eval"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Multi-model ASR/SLM evaluation matrix, Magpie gateway client, open-corpus hydrator, Pareto SVG/HTML benchmark renderer, and local/HuggingFace feedback case packager."
+
+[dependencies]
+voxflow-types.workspace = true
+voxflow-hw.workspace = true
+voxflow-audio = { path = "../voxflow-audio", default-features = false }
+voxflow-asr.workspace = true
+voxflow-ctx.workspace = true
+voxflow-dict.workspace = true
+voxflow-polish.workspace = true
+voxflow-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true

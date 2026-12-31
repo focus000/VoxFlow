@@ -33,11 +33,14 @@ use voxflow_types::{
 use crate::bluez_bean::BluezBeanAdapter;
 use crate::debug_inspector::{
     cycle_qwen_polish_mode, detect_installed_linux_asr_models,
-    detect_installed_linux_qwen_backends, installed_linux_asr_bitmask,
+    detect_installed_linux_qwen_backends, download_optional_model_bundle,
+    feedback_error_tag_slug, format_inspector_magpie_models_entry, installed_linux_asr_bitmask,
     installed_linux_qwen_bitmask, is_linux_qwen_backend_installed, load_pipeline_overrides,
+    parse_feedback_error_tags_csv, parse_inspector_magpie_models_entry, run_linux_eval_wav,
     save_pipeline_overrides_atomic, validate_linux_asr_model, validate_linux_qwen_backend,
     ConfigurableLinuxPolishBackend, ConfigurableLinuxSpeechEngine, DebugCaptureStore,
-    DebugStatusSummary, LinuxSpeechController, UtteranceCaptureTap,
+    DebugStatusSummary, DownloadableModelBundle, LinuxEvalWavOptions, LinuxEvalWavReport,
+    LinuxSpeechController, ModelDownloadReport, UtteranceCaptureTap,
 };
 use crate::fallback::{
     copy_to_system_clipboard, ensure_wayland_compositor_env, inject_fallback_text,
@@ -45,10 +48,14 @@ use crate::fallback::{
 };
 use crate::ipc::{
     read_ipc_frame, resolve_bean_pairing_store, resolve_debug_capture_dir,
-    resolve_debug_overrides_path, resolve_lexicon_path, resolve_socket_path, write_ipc_event,
+    resolve_debug_overrides_path, resolve_default_pareto_chart_paths, resolve_lexicon_path,
+    resolve_linux_eval_set_dir, resolve_socket_path, resolve_voxflow_state_dir, write_ipc_event,
     BeanStatusSummary, IpcContextPayload, IpcEvent, IpcRequest, WireFraming,
 };
-use crate::platform_bridge::{DesktopHudHandle, LinuxHudBackend, LinuxTrayAction};
+use crate::platform_bridge::{
+    DesktopHudHandle, InspectorWorkbenchSync, LinuxHudBackend, LinuxInspectorCommand,
+    LinuxTrayAction,
+};
 
 static SHUTDOWN_SIGNALED: AtomicBool = AtomicBool::new(false);
 static NEXT_CLIPBOARD_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -445,6 +452,18 @@ pub fn send_cli_set_qwen_mode(
     cfg.qwen_mode = mode;
     save_pipeline_overrides_atomic(&overrides_path, &cfg)?;
     build_offline_debug_status(&socket_path)
+}
+
+/// Best-effort IPC notification asking a running daemon to reload `debug_index.json` after an offline CLI update.
+pub fn notify_daemon_reload_captures(socket_override: Option<&Path>) {
+    let socket_path = resolve_socket_path(socket_override);
+    if let Ok(mut stream) = UnixStream::connect(&socket_path) {
+        let _ = send_debug_ipc_request_on_stream(
+            &mut stream,
+            &socket_path,
+            &IpcRequest::DebugReloadCaptures,
+        );
+    }
 }
 
 /// Updates the active `ncnn` Qwen SLM backend (`auto`, `0.6B`, `3.5-2B`, `3.5-4B`) over IPC and persists `debug_overrides.json`.
@@ -1107,6 +1126,21 @@ enum DaemonLoopMsg {
     ClientDisconnected {
         client_id: u64,
     },
+    InspectorDownloadFinished {
+        bundle: DownloadableModelBundle,
+        result: VoxResult<ModelDownloadReport>,
+    },
+    InspectorEvalFinished {
+        utterance_id: u64,
+        expected_transcript: Option<String>,
+        result: VoxResult<LinuxEvalWavReport>,
+    },
+    InspectorFeedbackFinished {
+        utterance_id: u64,
+        expected_transcript: String,
+        tag_slugs: Vec<String>,
+        result: VoxResult<(voxflow_eval::SavedEvalCaseReceipt, Option<voxflow_eval::HfUploadReceipt>)>,
+    },
 }
 
 fn prepare_unix_listener(socket_path: &Path) -> VoxResult<UnixListener> {
@@ -1377,25 +1411,48 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
     let mut bluez_adapter = BluezBeanAdapter::new();
     bluez_adapter.flush_controller_cmds(&mut bean_controller);
     let mut last_tray_sync: Option<(BeanPhaseTag, bool, Option<u8>, String)> = None;
+    #[derive(PartialEq, Eq)]
+    struct DebugUiSyncKey {
+        asr_model_tag: u32,
+        qwen_mode_tag: u32,
+        qwen_backend_tag: u32,
+        asr_mask: u32,
+        qwen_mask: u32,
+        downloading_bundle_mask: u32,
+        eval_busy: bool,
+        feedback_busy: bool,
+        bean_phase: BeanPhaseTag,
+        bean_battery_pct: Option<u8>,
+        is_secure: bool,
+        session_label: String,
+        audio_backend: String,
+        workbench_status: String,
+    }
+
     let mut last_debug_store_rev: u64 = 0;
-    let mut last_debug_ui_key: Option<(
-        u32,
-        u32,
-        u32,
-        u32,
-        u32,
-        BeanPhaseTag,
-        Option<u8>,
-        bool,
-        String,
-        String,
-    )> = None;
+    let mut last_debug_ui_key: Option<DebugUiSyncKey> = None;
     let mut last_debug_rms_sync: Option<Instant> = None;
     let hardware_inspector_label = format!(
         "{:?} · {:?} ({}/{} threads)",
         profile.tier, profile.backend, profile.streaming_threads, profile.batch_threads
     );
     let version_inspector_label = format!("VoxFlow v{}", env!("CARGO_PKG_VERSION"));
+    let state_dir_for_wb = resolve_voxflow_state_dir();
+    let mut workbench_cfg = voxflow_eval::load_workbench_config(Some(&state_dir_for_wb)).unwrap_or_default();
+    let (_, default_chart_html) = resolve_default_pareto_chart_paths();
+    let mut inspector_workbench = InspectorWorkbenchSync {
+        downloading_bundle_mask: 0,
+        eval_busy: false,
+        feedback_busy: false,
+        magpie_url: workbench_cfg.magpie.base_url.clone(),
+        magpie_models: format_inspector_magpie_models_entry(
+            &workbench_cfg.selected_magpie_asr_models,
+            &workbench_cfg.selected_magpie_polish_models,
+        ),
+        hf_repo: workbench_cfg.hf_dataset_repo.clone().unwrap_or_default(),
+        status_message: String::new(),
+        default_chart_html_path: default_chart_html.display().to_string(),
+    };
 
     let mut live_audio: Option<AudioCaptureEngine> = None;
     let mut last_audio_backend = "closed_idle".to_owned();
@@ -1415,6 +1472,89 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
         for msg in queued {
             let now_ms = epoch.elapsed().as_millis() as u64;
             match msg {
+                DaemonLoopMsg::InspectorDownloadFinished { bundle, result } => {
+                    inspector_workbench.downloading_bundle_mask &= !bundle.pareto_download_bit();
+                    match result {
+                        Ok(rep) => {
+                            let mb = (rep.total_bytes as f64) / (1_024.0 * 1_024.0);
+                            inspector_workbench.status_message = format!(
+                                "Downloaded {} ({:.0} MB) -> {}",
+                                rep.bundle, mb, rep.target_dir
+                            );
+                            let _ = polish_ctrl.has_qwen_model();
+                        }
+                        Err(err) => {
+                            inspector_workbench.status_message =
+                                format!("Download failed for {}: {err}", bundle.as_slug());
+                        }
+                    }
+                }
+                DaemonLoopMsg::InspectorEvalFinished {
+                    utterance_id,
+                    expected_transcript,
+                    result,
+                } => {
+                    inspector_workbench.eval_busy = false;
+                    match result {
+                        Ok(rep) => {
+                            let html_p = PathBuf::from(&rep.html_path);
+                            let _ = debug_capture_store.update_eval_results(
+                                utterance_id,
+                                expected_transcript.as_deref(),
+                                Some(&html_p),
+                                rep.utterance_report.cells.clone(),
+                            );
+                            inspector_workbench.status_message = format!(
+                                "Evaluated #{} across {} pipelines · Pareto HTML: {}",
+                                utterance_id,
+                                rep.utterance_report.cells.len(),
+                                rep.html_path
+                            );
+                        }
+                        Err(err) => {
+                            inspector_workbench.status_message =
+                                format!("Multi-model eval failed on #{utterance_id}: {err}");
+                        }
+                    }
+                }
+                DaemonLoopMsg::InspectorFeedbackFinished {
+                    utterance_id,
+                    expected_transcript,
+                    tag_slugs,
+                    result,
+                } => {
+                    inspector_workbench.feedback_busy = false;
+                    match result {
+                        Ok((saved, hf_opt)) => {
+                            let hf_url = hf_opt.as_ref().map(|h| h.dataset_url.clone());
+                            let _ = debug_capture_store.update_feedback_metadata(
+                                utterance_id,
+                                Some(&expected_transcript),
+                                Some(tag_slugs),
+                                Some(saved.case_dir.display().to_string()),
+                                hf_url.clone(),
+                            );
+                            if let Some(url) = hf_url {
+                                inspector_workbench.status_message = format!(
+                                    "Uploaded case {} -> {} (local: {})",
+                                    saved.case_id,
+                                    url,
+                                    saved.case_dir.display()
+                                );
+                            } else {
+                                inspector_workbench.status_message = format!(
+                                    "Saved eval case {} -> {}",
+                                    saved.case_id,
+                                    saved.case_dir.display()
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            inspector_workbench.status_message =
+                                format!("Feedback save/upload failed on #{utterance_id}: {err}");
+                        }
+                    }
+                }
                 DaemonLoopMsg::ClientConnected { client_id, writer } => {
                     let mut guard = router.lock().expect("router mutex poisoned");
                     guard.clients.insert(client_id, writer);
@@ -2182,6 +2322,49 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                                 ),
                             }
                         }
+                        IpcRequest::DebugReloadCaptures => {
+                            debug_capture_store.reload_from_disk();
+                            let snap = bean_controller.status_snapshot();
+                            let hud_snap = orchestrator.hud_snapshot(Millis::new(now_ms));
+                            let is_sec = router
+                                .lock()
+                                .map(|g| g.active_is_secure)
+                                .unwrap_or(false)
+                                || hud_snap.secure_lock;
+                            send_direct_reply(
+                                &writer,
+                                &IpcEvent::DebugStatusReport {
+                                    status: DebugStatusSummary {
+                                        version: env!("CARGO_PKG_VERSION").to_owned(),
+                                        socket_path: socket_path.display().to_string(),
+                                        daemon_running: true,
+                                        overrides_path: overrides_path.display().to_string(),
+                                        capture_dir: capture_dir.display().to_string(),
+                                        overrides: pipeline_overrides,
+                                        qwen_model_installed: polish_ctrl.has_qwen_model(),
+                                        installed_asr_models: detect_installed_linux_asr_models(
+                                            &model_bundles.models_root,
+                                        ),
+                                        installed_qwen_backends:
+                                            detect_installed_linux_qwen_backends(
+                                                &model_bundles.models_root,
+                                            ),
+                                        session_state: format_session_state_label(
+                                            orchestrator.state(),
+                                        ),
+                                        live_rms_dbfs: hud_snap.rms_db.as_f32(),
+                                        secure_field_active: is_sec,
+                                        audio_backend: last_audio_backend.clone(),
+                                        hud_backend: hud_backend.as_str().to_owned(),
+                                        capabilities: capabilities.clone(),
+                                        profile: profile.clone(),
+                                        bean: BeanStatusSummary::from_drive_outcome(&snap),
+                                        bean_debug_stats: bean_controller.debug_stats(),
+                                        recent_captures: debug_capture_store.records().to_vec(),
+                                    },
+                                },
+                            );
+                        }
                         IpcRequest::DebugOpenInspector => {
                             if let Some(ref hud) = hud_handle {
                                 let bean_summary = BeanStatusSummary::from_drive_outcome(
@@ -2205,6 +2388,7 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                                     installed_linux_asr_bitmask(&model_bundles.models_root),
                                     installed_linux_qwen_bitmask(&model_bundles.models_root),
                                     &bean_summary,
+                                    &inspector_workbench,
                                     debug_capture_store.records(),
                                     true,
                                 );
@@ -2343,6 +2527,7 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                             installed_linux_asr_bitmask(&model_bundles.models_root),
                             installed_linux_qwen_bitmask(&model_bundles.models_root),
                             &bean_summary,
+                            &inspector_workbench,
                             debug_capture_store.records(),
                             true,
                         );
@@ -2392,8 +2577,222 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                             );
                         }
                     }
+                    LinuxTrayAction::DownloadModel(bundle) => {
+                        let bit = bundle.pareto_download_bit();
+                        if bit == 0 || (inspector_workbench.downloading_bundle_mask & bit) == 0 {
+                            inspector_workbench.downloading_bundle_mask |= bit;
+                            inspector_workbench.status_message =
+                                format!("Downloading {} in background…", bundle.as_slug());
+                            let worker_tx = tx.clone();
+                            let target_models_root = model_bundles.models_root.clone();
+                            thread::spawn(move || {
+                                let explicit =
+                                    target_models_root.is_dir().then_some(target_models_root.as_path());
+                                let res = download_optional_model_bundle(bundle, explicit, true);
+                                let _ = worker_tx.send(DaemonLoopMsg::InspectorDownloadFinished {
+                                    bundle,
+                                    result: res,
+                                });
+                            });
+                        }
+                    }
                     LinuxTrayAction::ClearDebugHistory => {
                         let _ = debug_capture_store.clear_all();
+                        inspector_workbench.status_message.clear();
+                    }
+                }
+            }
+
+            while let Some(insp_cmd) = hud.poll_inspector_command() {
+                match insp_cmd {
+                    LinuxInspectorCommand::RunMultiModelEval {
+                        utterance_id,
+                        expected_transcript,
+                        magpie_url,
+                        magpie_models,
+                    } => {
+                        if inspector_workbench.eval_busy {
+                            continue;
+                        }
+                        let Some(rec) = debug_capture_store.find_record(utterance_id).cloned() else {
+                            inspector_workbench.status_message =
+                                format!("Utterance #{utterance_id} is no longer in capture ring.");
+                            continue;
+                        };
+                        let (mag_asrs, mag_polishes) =
+                            parse_inspector_magpie_models_entry(&magpie_models);
+                        if !magpie_url.trim().is_empty() {
+                            workbench_cfg.magpie.base_url = magpie_url.trim().to_owned();
+                            inspector_workbench.magpie_url = workbench_cfg.magpie.base_url.clone();
+                        }
+                        workbench_cfg.selected_magpie_asr_models = mag_asrs.clone();
+                        workbench_cfg.selected_magpie_polish_models = mag_polishes.clone();
+                        inspector_workbench.magpie_models = magpie_models;
+                        let _ = voxflow_eval::save_workbench_config(
+                            Some(&state_dir_for_wb),
+                            &workbench_cfg,
+                        );
+
+                        let mut asr_specs = vec!["installed".to_owned()];
+                        for m_asr in mag_asrs {
+                            if m_asr.starts_with("magpie") {
+                                asr_specs.push(m_asr);
+                            } else {
+                                asr_specs.push(format!("magpie:{m_asr}"));
+                            }
+                        }
+                        let mut polish_specs = vec!["installed".to_owned()];
+                        for m_pol in mag_polishes {
+                            polish_specs.push(format!("magpie:{m_pol}"));
+                        }
+
+                        let expected_opt = (!expected_transcript.trim().is_empty())
+                            .then(|| expected_transcript.trim().to_owned());
+                        let opts = LinuxEvalWavOptions {
+                            wav_path: PathBuf::from(&rec.wav_path),
+                            app_id: Some(rec.app_id),
+                            raw_unconditioned: false,
+                            expected_transcript: expected_opt.clone(),
+                            asr_specs,
+                            polish_specs,
+                            magpie_url: Some(workbench_cfg.magpie.base_url.clone()),
+                            magpie_key: Some(workbench_cfg.magpie.api_key.clone()),
+                            svg_out: None,
+                            html_out: None,
+                            models_dir: Some(model_bundles.models_root.clone()),
+                            utterance_id_hint: Some(utterance_id),
+                            skip_capture_store_persist: true,
+                        };
+                        inspector_workbench.eval_busy = true;
+                        inspector_workbench.status_message = format!(
+                            "Evaluating utterance #{utterance_id} across installed Pareto & Magpie models…"
+                        );
+                        let worker_tx = tx.clone();
+                        thread::spawn(move || {
+                            let res = run_linux_eval_wav(&opts);
+                            let _ = worker_tx.send(DaemonLoopMsg::InspectorEvalFinished {
+                                utterance_id,
+                                expected_transcript: expected_opt,
+                                result: res,
+                            });
+                        });
+                    }
+                    LinuxInspectorCommand::SaveFeedbackCase {
+                        utterance_id,
+                        expected_transcript,
+                        error_tags,
+                        include_app_context,
+                        upload_hf,
+                        hf_repo,
+                    } => {
+                        if inspector_workbench.feedback_busy {
+                            continue;
+                        }
+                        let Some(rec) = debug_capture_store.find_record(utterance_id).cloned() else {
+                            inspector_workbench.status_message =
+                                format!("Utterance #{utterance_id} is no longer in capture ring.");
+                            continue;
+                        };
+                        let parsed_tags = match parse_feedback_error_tags_csv(&error_tags) {
+                            Ok(t) => t,
+                            Err(err) => {
+                                inspector_workbench.status_message = err.to_string();
+                                continue;
+                            }
+                        };
+                        if !hf_repo.trim().is_empty() {
+                            workbench_cfg.hf_dataset_repo = Some(hf_repo.trim().to_owned());
+                            inspector_workbench.hf_repo = hf_repo.trim().to_owned();
+                            let _ = voxflow_eval::save_workbench_config(
+                                Some(&state_dir_for_wb),
+                                &workbench_cfg,
+                            );
+                        }
+                        let resolved_expected = if !expected_transcript.trim().is_empty() {
+                            expected_transcript.trim().to_owned()
+                        } else if !rec.expected_transcript.trim().is_empty() {
+                            rec.expected_transcript.trim().to_owned()
+                        } else {
+                            rec.polished_transcript.clone()
+                        };
+                        let tag_slugs: Vec<String> = parsed_tags
+                            .iter()
+                            .map(|&t| feedback_error_tag_slug(t).to_owned())
+                            .collect();
+                        let hotwords: Vec<String> =
+                            lexicon.entries().iter().map(|e| e.canonical.clone()).collect();
+                        let slm_model_id = (!matches!(
+                            rec.qwen_mode,
+                            QwenPolishMode::OffDeterministicOnly | QwenPolishMode::BypassRaw
+                        ))
+                        .then(|| rec.qwen_backend.as_slug().to_owned());
+                        let save_req = voxflow_eval::SaveEvalCaseRequest {
+                            eval_set_dir: Some(resolve_linux_eval_set_dir()),
+                            case_id: Some(format!(
+                                "linux-utt-{}-{}",
+                                rec.utterance_id, rec.captured_unix_ms
+                            )),
+                            is_secure_field: false,
+                            include_app_context,
+                            dsp_pcm_16k: Vec::new(),
+                            dsp_audio_path: Some(PathBuf::from(&rec.wav_path)),
+                            raw_mic_pcm_16k: None,
+                            raw_mic_audio_path: rec.raw_bean_wav_path.as_ref().map(PathBuf::from),
+                            raw_transcript: rec.raw_transcript,
+                            polished_output: rec.polished_transcript,
+                            expected_exact: resolved_expected.clone(),
+                            error_tags: parsed_tags,
+                            notes: String::new(),
+                            lang: String::new(),
+                            context_profile: rec.context_profile,
+                            app_name: rec.app_id.clone(),
+                            app_id: rec.app_id,
+                            window_title: String::new(),
+                            cursor_before: String::new(),
+                            cursor_after: String::new(),
+                            selected_text: None,
+                            screen_context: None,
+                            hotwords,
+                            asr_model_id: rec.asr_model.as_slug().to_owned(),
+                            slm_model_id,
+                            asr_latency_ms: Some(rec.asr_latency_ms as f64),
+                            polish_latency_ms: Some(rec.polish_latency_ms as f64),
+                        };
+                        let repo_for_worker = if !hf_repo.trim().is_empty() {
+                            Some(hf_repo.trim().to_owned())
+                        } else {
+                            workbench_cfg.hf_dataset_repo.clone()
+                        };
+                        inspector_workbench.feedback_busy = true;
+                        inspector_workbench.status_message = if upload_hf {
+                            format!("Saving & uploading utterance #{utterance_id} via hf CLI…")
+                        } else {
+                            format!("Saving utterance #{utterance_id} to local eval set…")
+                        };
+                        let worker_tx = tx.clone();
+                        thread::spawn(move || {
+                            let res = (|| -> VoxResult<(
+                                voxflow_eval::SavedEvalCaseReceipt,
+                                Option<voxflow_eval::HfUploadReceipt>,
+                            )> {
+                                let saved = voxflow_eval::save_feedback_case(&save_req)?;
+                                let hf = if upload_hf {
+                                    Some(voxflow_eval::upload_case_to_hf_dataset(
+                                        &saved.case_dir,
+                                        repo_for_worker.as_deref(),
+                                    )?)
+                                } else {
+                                    None
+                                };
+                                Ok((saved, hf))
+                            })();
+                            let _ = worker_tx.send(DaemonLoopMsg::InspectorFeedbackFinished {
+                                utterance_id,
+                                expected_transcript: resolved_expected,
+                                tag_slugs,
+                                result: res,
+                            });
+                        });
                     }
                 }
             }
@@ -2536,18 +2935,22 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                 || hud_snap_now.secure_lock;
             let asr_mask_now = installed_linux_asr_bitmask(&model_bundles.models_root);
             let qwen_mask_now = installed_linux_qwen_bitmask(&model_bundles.models_root);
-            let ui_key = (
-                pipeline_overrides.asr_model.discriminant_u32(),
-                pipeline_overrides.qwen_mode.discriminant_u32(),
-                pipeline_overrides.qwen_backend.discriminant_u32(),
-                asr_mask_now,
-                qwen_mask_now,
-                bean_outcome.phase,
-                bean_outcome.bean_battery_pct,
-                is_sec_now,
-                session_lbl.clone(),
-                last_audio_backend.clone(),
-            );
+            let ui_key = DebugUiSyncKey {
+                asr_model_tag: pipeline_overrides.asr_model.discriminant_u32(),
+                qwen_mode_tag: pipeline_overrides.qwen_mode.discriminant_u32(),
+                qwen_backend_tag: pipeline_overrides.qwen_backend.discriminant_u32(),
+                asr_mask: asr_mask_now,
+                qwen_mask: qwen_mask_now,
+                downloading_bundle_mask: inspector_workbench.downloading_bundle_mask,
+                eval_busy: inspector_workbench.eval_busy,
+                feedback_busy: inspector_workbench.feedback_busy,
+                bean_phase: bean_outcome.phase,
+                bean_battery_pct: bean_outcome.bean_battery_pct,
+                is_secure: is_sec_now,
+                session_label: session_lbl.clone(),
+                audio_backend: last_audio_backend.clone(),
+                workbench_status: inspector_workbench.status_message.clone(),
+            };
             let rows_changed = debug_capture_store.revision() != last_debug_store_rev;
             let now_inst = Instant::now();
             let rms_due = orchestrator.is_mic_active()
@@ -2567,6 +2970,7 @@ pub fn run_daemon(socket_override: Option<&Path>, disable_hud: bool) -> VoxResul
                     asr_mask_now,
                     qwen_mask_now,
                     &bean_summary,
+                    &inspector_workbench,
                     debug_capture_store.records(),
                     rows_changed,
                 );

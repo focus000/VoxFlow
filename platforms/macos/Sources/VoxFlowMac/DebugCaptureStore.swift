@@ -2,9 +2,11 @@
 import AppKit
 import CoreMLANEBridge
 import CryptoKit
+import Darwin
 import Foundation
 import Observation
 import RustCoreBridge
+import os
 
 /// Errors thrown while encoding or decoding `16 kHz` mono RIFF WAVE diagnostic captures.
 public enum DebugWavIOError: Error, Sendable, Equatable {
@@ -60,6 +62,41 @@ public enum NcnnModelInstallState: Sendable, Equatable {
             return progress
         case .failed(let message):
             return "ncnn Download Failed · \(message)"
+        }
+    }
+}
+
+/// Availability and SHA-256 download progress of the base Apple Silicon CoreML ANE SenseVoice & Silero VAD bundle.
+public enum CoreMLModelInstallState: Sendable, Equatable {
+    case ready(URL)
+    case notInstalled
+    case downloading(String)
+    case failed(String)
+
+    public var isReady: Bool {
+        if case .ready = self {
+            return true
+        }
+        return false
+    }
+
+    public var isDownloading: Bool {
+        if case .downloading = self {
+            return true
+        }
+        return false
+    }
+
+    public var statusLabel: String {
+        switch self {
+        case .ready:
+            return "CoreML ANE Ready"
+        case .notInstalled:
+            return "CoreML Bundle Missing"
+        case .downloading(let progress):
+            return progress
+        case .failed(let message):
+            return "CoreML Download Failed · \(message)"
         }
     }
 }
@@ -230,7 +267,7 @@ public struct DebugABComparisonRun: Identifiable, Sendable, Codable, Equatable {
     }
 }
 
-/// Immutable capture record pairing saved `16 kHz` WAV artifacts with stage transcripts, latencies, and A/B comparison runs.
+/// Capture record pairing saved `16 kHz` WAV artifacts with stage transcripts, latencies, ground-truth metrics, multi-model matrix evaluations, and feedback receipts.
 public struct DebugUtteranceRecord: Identifiable, Sendable, Codable, Equatable {
     public let id: UUID
     public let sessionID: UInt64
@@ -238,13 +275,20 @@ public struct DebugUtteranceRecord: Identifiable, Sendable, Codable, Equatable {
     public let source: DebugAudioCaptureSource
     public let appName: String
     public let appBundleID: String
+    public let windowTitle: String
+    public let localeIdentifier: String
+    public let languageHint: String?
+    public let cursorBefore: String
+    public let cursorAfter: String
+    public let screenContext: String?
+    public let isSecureField: Bool
     public let contextProfile: VoxContextProfileTag
     public let selectedText: String
     public let durationSeconds: Double
     public let pipelineSampleCount: Int
     public let beanRawSampleCount: Int
-    public let pipelineWavURL: URL
-    public let beanRawWavURL: URL?
+    public var pipelineWavURL: URL
+    public var beanRawWavURL: URL?
     public let rawTranscript: String
     public let polishedTranscript: String
     public let qwenOutputText: String?
@@ -257,11 +301,211 @@ public struct DebugUtteranceRecord: Identifiable, Sendable, Codable, Equatable {
     public let polishLatencyMs: Double
     public let totalLatencyMs: Double
     public var comparisonRuns: [DebugABComparisonRun]
+    public var expectedTranscript: String
+    public var errorTags: [String]
+    public var feedbackNotes: String
+    public var includeAppContext: Bool
+    public var savedCaseDir: String?
+    public var savedFlacPath: String?
+    public var hfDatasetUrl: String?
+    public var hfRepoId: String?
+    public var evalMatrixReport: VoxUtteranceEvalReport?
+    public var evalParetoChart: VoxParetoBenchmarkChart?
+    public var liveMetrics: VoxUtteranceEvalMetrics?
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case sessionID
+        case capturedAt
+        case source
+        case appName
+        case appBundleID
+        case windowTitle
+        case localeIdentifier
+        case languageHint
+        case cursorBefore
+        case cursorAfter
+        case screenContext
+        case isSecureField
+        case contextProfile
+        case selectedText
+        case durationSeconds
+        case pipelineSampleCount
+        case beanRawSampleCount
+        case pipelineWavURL
+        case beanRawWavURL
+        case rawTranscript
+        case polishedTranscript
+        case qwenOutputText
+        case asrModelChoice
+        case qwenPolishMode
+        case qwenBackendChoice
+        case asrBackendUsed
+        case polishEngineUsed
+        case asrLatencyMs
+        case polishLatencyMs
+        case totalLatencyMs
+        case comparisonRuns
+        case expectedTranscript
+        case errorTags
+        case feedbackNotes
+        case includeAppContext
+        case savedCaseDir
+        case savedFlacPath
+        case hfDatasetUrl
+        case hfRepoId
+        case evalMatrixReport
+        case evalParetoChart
+        case liveMetrics
+    }
+
+    public init(
+        id: UUID,
+        sessionID: UInt64,
+        capturedAt: Date,
+        source: DebugAudioCaptureSource,
+        appName: String,
+        appBundleID: String,
+        windowTitle: String = "",
+        localeIdentifier: String = Locale.current.identifier,
+        languageHint: String? = nil,
+        cursorBefore: String = "",
+        cursorAfter: String = "",
+        screenContext: String? = nil,
+        isSecureField: Bool = false,
+        contextProfile: VoxContextProfileTag,
+        selectedText: String,
+        durationSeconds: Double,
+        pipelineSampleCount: Int,
+        beanRawSampleCount: Int,
+        pipelineWavURL: URL,
+        beanRawWavURL: URL?,
+        rawTranscript: String,
+        polishedTranscript: String,
+        qwenOutputText: String?,
+        asrModelChoice: DebugASRModelChoice,
+        qwenPolishMode: DebugQwenPolishMode,
+        qwenBackendChoice: DebugQwenBackendChoice,
+        asrBackendUsed: String,
+        polishEngineUsed: String,
+        asrLatencyMs: Double,
+        polishLatencyMs: Double,
+        totalLatencyMs: Double,
+        comparisonRuns: [DebugABComparisonRun],
+        expectedTranscript: String = "",
+        errorTags: [String] = [],
+        feedbackNotes: String = "",
+        includeAppContext: Bool = false,
+        savedCaseDir: String? = nil,
+        savedFlacPath: String? = nil,
+        hfDatasetUrl: String? = nil,
+        hfRepoId: String? = nil,
+        evalMatrixReport: VoxUtteranceEvalReport? = nil,
+        evalParetoChart: VoxParetoBenchmarkChart? = nil,
+        liveMetrics: VoxUtteranceEvalMetrics? = nil
+    ) {
+        self.id = id
+        self.sessionID = sessionID
+        self.capturedAt = capturedAt
+        self.source = source
+        self.appName = appName
+        self.appBundleID = appBundleID
+        self.windowTitle = windowTitle
+        self.localeIdentifier = localeIdentifier
+        self.languageHint = languageHint
+        self.cursorBefore = cursorBefore
+        self.cursorAfter = cursorAfter
+        self.screenContext = screenContext
+        self.isSecureField = isSecureField
+        self.contextProfile = contextProfile
+        self.selectedText = selectedText
+        self.durationSeconds = durationSeconds
+        self.pipelineSampleCount = pipelineSampleCount
+        self.beanRawSampleCount = beanRawSampleCount
+        self.pipelineWavURL = pipelineWavURL
+        self.beanRawWavURL = beanRawWavURL
+        self.rawTranscript = rawTranscript
+        self.polishedTranscript = polishedTranscript
+        self.qwenOutputText = qwenOutputText
+        self.asrModelChoice = asrModelChoice
+        self.qwenPolishMode = qwenPolishMode
+        self.qwenBackendChoice = qwenBackendChoice
+        self.asrBackendUsed = asrBackendUsed
+        self.polishEngineUsed = polishEngineUsed
+        self.asrLatencyMs = asrLatencyMs
+        self.polishLatencyMs = polishLatencyMs
+        self.totalLatencyMs = totalLatencyMs
+        self.comparisonRuns = comparisonRuns
+        self.expectedTranscript = expectedTranscript
+        self.errorTags = errorTags
+        self.feedbackNotes = feedbackNotes
+        self.includeAppContext = includeAppContext
+        self.savedCaseDir = savedCaseDir
+        self.savedFlacPath = savedFlacPath
+        self.hfDatasetUrl = hfDatasetUrl
+        self.hfRepoId = hfRepoId
+        self.evalMatrixReport = evalMatrixReport
+        self.evalParetoChart = evalParetoChart
+        self.liveMetrics = liveMetrics
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(UUID.self, forKey: .id)
+        self.sessionID = try c.decode(UInt64.self, forKey: .sessionID)
+        self.capturedAt = try c.decode(Date.self, forKey: .capturedAt)
+        self.source = try c.decode(DebugAudioCaptureSource.self, forKey: .source)
+        self.appName = try c.decode(String.self, forKey: .appName)
+        self.appBundleID = try c.decode(String.self, forKey: .appBundleID)
+        self.windowTitle = try c.decodeIfPresent(String.self, forKey: .windowTitle) ?? ""
+        self.localeIdentifier = try c.decodeIfPresent(String.self, forKey: .localeIdentifier) ?? Locale.current.identifier
+        self.languageHint = try c.decodeIfPresent(String.self, forKey: .languageHint)
+        self.cursorBefore = try c.decodeIfPresent(String.self, forKey: .cursorBefore) ?? ""
+        self.cursorAfter = try c.decodeIfPresent(String.self, forKey: .cursorAfter) ?? ""
+        self.screenContext = try c.decodeIfPresent(String.self, forKey: .screenContext)
+        self.isSecureField = try c.decodeIfPresent(Bool.self, forKey: .isSecureField) ?? false
+        self.contextProfile = try c.decode(VoxContextProfileTag.self, forKey: .contextProfile)
+        self.selectedText = try c.decode(String.self, forKey: .selectedText)
+        self.durationSeconds = try c.decode(Double.self, forKey: .durationSeconds)
+        self.pipelineSampleCount = try c.decode(Int.self, forKey: .pipelineSampleCount)
+        self.beanRawSampleCount = try c.decode(Int.self, forKey: .beanRawSampleCount)
+        self.pipelineWavURL = try c.decode(URL.self, forKey: .pipelineWavURL)
+        self.beanRawWavURL = try c.decodeIfPresent(URL.self, forKey: .beanRawWavURL)
+        self.rawTranscript = try c.decode(String.self, forKey: .rawTranscript)
+        self.polishedTranscript = try c.decode(String.self, forKey: .polishedTranscript)
+        self.qwenOutputText = try c.decodeIfPresent(String.self, forKey: .qwenOutputText)
+        self.asrModelChoice = try c.decode(DebugASRModelChoice.self, forKey: .asrModelChoice)
+        self.qwenPolishMode = try c.decode(DebugQwenPolishMode.self, forKey: .qwenPolishMode)
+        self.qwenBackendChoice = try c.decode(DebugQwenBackendChoice.self, forKey: .qwenBackendChoice)
+        self.asrBackendUsed = try c.decode(String.self, forKey: .asrBackendUsed)
+        self.polishEngineUsed = try c.decode(String.self, forKey: .polishEngineUsed)
+        self.asrLatencyMs = try c.decode(Double.self, forKey: .asrLatencyMs)
+        self.polishLatencyMs = try c.decode(Double.self, forKey: .polishLatencyMs)
+        self.totalLatencyMs = try c.decode(Double.self, forKey: .totalLatencyMs)
+        self.comparisonRuns = try c.decodeIfPresent([DebugABComparisonRun].self, forKey: .comparisonRuns) ?? []
+        self.expectedTranscript = try c.decodeIfPresent(String.self, forKey: .expectedTranscript) ?? ""
+        self.errorTags = try c.decodeIfPresent([String].self, forKey: .errorTags) ?? []
+        self.feedbackNotes = try c.decodeIfPresent(String.self, forKey: .feedbackNotes) ?? ""
+        self.includeAppContext = try c.decodeIfPresent(Bool.self, forKey: .includeAppContext) ?? false
+        self.savedCaseDir = try c.decodeIfPresent(String.self, forKey: .savedCaseDir)
+        self.savedFlacPath = try c.decodeIfPresent(String.self, forKey: .savedFlacPath)
+        self.hfDatasetUrl = try c.decodeIfPresent(String.self, forKey: .hfDatasetUrl)
+        self.hfRepoId = try c.decodeIfPresent(String.self, forKey: .hfRepoId)
+        self.evalMatrixReport = try c.decodeIfPresent(VoxUtteranceEvalReport.self, forKey: .evalMatrixReport)
+        self.evalParetoChart = try c.decodeIfPresent(VoxParetoBenchmarkChart.self, forKey: .evalParetoChart)
+        self.liveMetrics = try c.decodeIfPresent(VoxUtteranceEvalMetrics.self, forKey: .liveMetrics)
+    }
 
     /// True when an unconditioned Anker Bean Opus-decoded raw WAV was captured alongside the conditioned pipeline WAV.
     public var hasBeanRawWav: Bool {
         beanRawWavURL != nil
     }
+}
+
+private struct DebugCaptureIndexEnvelope: Codable {
+    var schemaVersion: Int = 1
+    var selectedRecordID: UUID?
+    var records: [DebugUtteranceRecord]
 }
 
 private final class AudioPlayerFinishRelay: NSObject, AVAudioPlayerDelegate, Sendable {
@@ -280,14 +524,16 @@ private final class AudioPlayerFinishRelay: NSObject, AVAudioPlayerDelegate, Sen
     }
 }
 
-/// Bounded 20-utterance diagnostic store managing `16 kHz` PCM16 WAV artifacts, `Password Shield` zero-logging enforcement, inline audio playback, and SHA-256-verified `ncnn` model installation.
+/// Bounded 20-utterance diagnostic store managing `16 kHz` PCM16 WAV artifacts, atomic `0600` `debug_index.json` persistence, `Password Shield` zero-logging enforcement, inline audio playback, and SHA-256-verified model installation.
 @Observable
 @MainActor
 public final class DebugCaptureStore {
     public nonisolated static let maxRetainedRecords = 20
     public nonisolated static let nominalSampleRateHz: UInt32 = 16_000
+    public nonisolated static let indexFilename = "debug_index.json"
+    public nonisolated static let ncnnArchiveFallbackTag = "v0.1.13"
     public nonisolated static let ncnnArchiveReleaseURL = URL(
-        string: "https://github.com/focus000/VoxFlow/releases/download/v0.1.10/voxflow-models-ncnn-v0.1.10.tar.gz"
+        string: "https://github.com/focus000/VoxFlow/releases/download/v0.1.13/voxflow-models-ncnn-v0.1.13.tar.gz"
     )!
     public nonisolated static let ncnnArchiveExpectedSHA256 = "d5316098472f07e8d9f49cee7dfc4e15e2e06d4182ebf02bddd8f54c7a48b46e"
     public nonisolated static let sileroVadArchiveURL = URL(
@@ -301,17 +547,25 @@ public final class DebugCaptureStore {
     public private(set) var isPasswordShieldActive: Bool = false
     public private(set) var isReevaluatingRecord: Bool = false
     public private(set) var isCoreMLBundleInstalled: Bool = false
+    public private(set) var coremlModelState: CoreMLModelInstallState = .notInstalled
     public private(set) var ncnnModelState: NcnnModelInstallState = .notInstalled
     public private(set) var optionalBundleStates: [DebugDownloadableModelBundle: OptionalModelBundleInstallState] = Dictionary(
         uniqueKeysWithValues: DebugDownloadableModelBundle.allCases.map { ($0, .notInstalled) }
     )
 
     @ObservationIgnored
+    private let logger = Logger(subsystem: "com.voxflow.inputmethod.macos", category: "DebugCaptureStore")
+    @ObservationIgnored
     private var audioPlayer: AVAudioPlayer?
     @ObservationIgnored
     private var playerRelay: AudioPlayerFinishRelay?
     @ObservationIgnored
     private var lastIssuedTimestampMs: UInt64 = 0
+
+    /// Persisted `debug_index.json` file URL inside `storageDirectory`.
+    public nonisolated var indexFileURL: URL {
+        storageDirectory.appendingPathComponent(Self.indexFilename, isDirectory: false)
+    }
 
     /// Currently selected `DebugUtteranceRecord` in the Captured Recordings & A/B Lab list.
     public var selectedRecord: DebugUtteranceRecord? {
@@ -393,6 +647,7 @@ public final class DebugCaptureStore {
                 self?.audioPlayer = nil
             }
         }
+        loadPersistedIndexIfAvailable()
     }
 
     /// Enforces the `Password Shield` invariant across Bean raw capture, `CoreMLANERunner` buffers, and active debug state.
@@ -490,6 +745,13 @@ public final class DebugCaptureStore {
             source: resolvedSource,
             appName: context.appName.isEmpty ? "Focused App" : context.appName,
             appBundleID: context.appBundleID,
+            windowTitle: context.windowTitle,
+            localeIdentifier: context.localeIdentifier,
+            languageHint: context.languageHint,
+            cursorBefore: context.cursorBefore,
+            cursorAfter: context.cursorAfter,
+            screenContext: context.screenContext,
+            isSecureField: false,
             contextProfile: context.profile,
             selectedText: context.selectedText ?? "",
             durationSeconds: durationSec,
@@ -516,6 +778,7 @@ public final class DebugCaptureStore {
             selectedRecordID = record.id
         }
         evictOverflowRecordsIfNeeded()
+        persistIndexAtomically()
         return record
     }
 
@@ -524,10 +787,123 @@ public final class DebugCaptureStore {
         isReevaluatingRecord = active
     }
 
-    /// Appends an A/B model comparison run onto `recordID` (newest first).
+    /// Appends an A/B model comparison run onto `recordID` (newest first) and persists `debug_index.json`.
     public func appendComparisonRun(_ run: DebugABComparisonRun, toRecordID recordID: UUID) {
         guard let idx = records.firstIndex(where: { $0.id == recordID }) else { return }
         records[idx].comparisonRuns.insert(run, at: 0)
+        persistIndexAtomically()
+    }
+
+    /// Updates editable ground-truth `expectedTranscript`, live accuracy metrics, and any re-scored matrix/Pareto chart for `recordID`.
+    public func updateGroundTruth(
+        forRecordID recordID: UUID,
+        expectedTranscript: String,
+        liveMetrics: VoxUtteranceEvalMetrics?,
+        updatedMatrixReport: VoxUtteranceEvalReport? = nil,
+        updatedChart: VoxParetoBenchmarkChart? = nil
+    ) {
+        guard let idx = records.firstIndex(where: { $0.id == recordID }),
+              !records[idx].isSecureField
+        else {
+            return
+        }
+        records[idx].expectedTranscript = expectedTranscript
+        records[idx].liveMetrics = liveMetrics
+        if let updatedMatrixReport {
+            records[idx].evalMatrixReport = updatedMatrixReport
+        }
+        if let updatedChart {
+            records[idx].evalParetoChart = updatedChart
+        }
+        persistIndexAtomically()
+    }
+
+    /// Toggles a stage-mapped feedback error tag (`VoxFeedbackErrorTag.rawValue`) on `recordID`.
+    public func toggleErrorTag(_ tagRawValue: String, forRecordID recordID: UUID) {
+        guard let idx = records.firstIndex(where: { $0.id == recordID }),
+              !records[idx].isSecureField
+        else {
+            return
+        }
+        if let existing = records[idx].errorTags.firstIndex(of: tagRawValue) {
+            records[idx].errorTags.remove(at: existing)
+        } else {
+            records[idx].errorTags.append(tagRawValue)
+        }
+        persistIndexAtomically()
+    }
+
+    /// Replaces the feedback error tag list on `recordID`.
+    public func setErrorTags(_ tags: [String], forRecordID recordID: UUID) {
+        guard let idx = records.firstIndex(where: { $0.id == recordID }),
+              !records[idx].isSecureField
+        else {
+            return
+        }
+        records[idx].errorTags = tags
+        persistIndexAtomically()
+    }
+
+    /// Updates whether surrounding app & cursor context may be included when packaging a feedback case for `recordID`.
+    public func setIncludeAppContext(_ include: Bool, forRecordID recordID: UUID) {
+        guard let idx = records.firstIndex(where: { $0.id == recordID }),
+              !records[idx].isSecureField
+        else {
+            return
+        }
+        records[idx].includeAppContext = include
+        persistIndexAtomically()
+    }
+
+    /// Updates user feedback notes on `recordID`.
+    public func setFeedbackNotes(_ notes: String, forRecordID recordID: UUID) {
+        guard let idx = records.firstIndex(where: { $0.id == recordID }),
+              !records[idx].isSecureField
+        else {
+            return
+        }
+        records[idx].feedbackNotes = notes
+        persistIndexAtomically()
+    }
+
+    /// Stores a multi-model evaluation matrix report and computed Pareto chart on `recordID`.
+    public func setEvalMatrixResult(
+        report: VoxUtteranceEvalReport,
+        chart: VoxParetoBenchmarkChart,
+        forRecordID recordID: UUID
+    ) {
+        guard let idx = records.firstIndex(where: { $0.id == recordID }),
+              !records[idx].isSecureField
+        else {
+            return
+        }
+        records[idx].evalMatrixReport = report
+        records[idx].evalParetoChart = chart
+        persistIndexAtomically()
+    }
+
+    /// Stores the local evaluation set receipt (`caseDir` and lossless `.flac` path) on `recordID`.
+    public func setSavedCaseReceipt(_ receipt: VoxSavedEvalCaseReceipt, forRecordID recordID: UUID) {
+        guard let idx = records.firstIndex(where: { $0.id == recordID }),
+              !records[idx].isSecureField
+        else {
+            return
+        }
+        records[idx].savedCaseDir = receipt.caseDir
+        records[idx].savedFlacPath = receipt.dspAudioPath
+        persistIndexAtomically()
+    }
+
+    /// Stores the private HuggingFace Dataset upload receipt on `recordID`.
+    public func setHfUploadReceipt(_ receipt: VoxHfUploadReceipt, forRecordID recordID: UUID) {
+        guard let idx = records.firstIndex(where: { $0.id == recordID }),
+              !records[idx].isSecureField
+        else {
+            return
+        }
+        records[idx].hfDatasetUrl = receipt.datasetURL
+        records[idx].hfRepoId = receipt.repoID
+        persistIndexAtomically()
     }
 
     /// Starts `AVAudioPlayer` playback for a captured `.wav` file, stopping any prior playback.
@@ -574,7 +950,7 @@ public final class DebugCaptureStore {
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
-    /// Stops playback, deletes all captured `.wav` files in `storageDirectory`, and empties `records`.
+    /// Stops playback, deletes all captured `.wav` files and `debug_index.json` in `storageDirectory`, and empties `records`.
     public func clearAll() {
         stop()
         let fm = FileManager.default
@@ -582,20 +958,36 @@ public final class DebugCaptureStore {
             removeRecordFiles(record)
         }
         if let items = try? fm.contentsOfDirectory(at: storageDirectory, includingPropertiesForKeys: nil) {
-            for item in items where item.pathExtension.lowercased() == "wav" {
-                if playingURL == item {
-                    stop()
+            for item in items {
+                let name = item.lastPathComponent
+                if item.pathExtension.lowercased() == "wav"
+                    || name == Self.indexFilename
+                    || name.hasPrefix(".\(Self.indexFilename).tmp.")
+                {
+                    if playingURL == item {
+                        stop()
+                    }
+                    try? fm.removeItem(at: item)
                 }
-                try? fm.removeItem(at: item)
             }
         }
+        try? fm.removeItem(at: indexFileURL)
         records.removeAll()
         selectedRecordID = nil
     }
 
     /// Refreshes local CoreML ANE, base `ncnn`, and optional ASR/SLM model bundle availability badges.
     public func refreshModelAvailability(aneRunner: CoreMLANERunner) {
-        isCoreMLBundleInstalled = CoreMLANERunner.hasCompleteSenseVoiceCoreMLBundle(at: aneRunner.modelDirectory)
+        let coremlReady = CoreMLANERunner.hasCompleteSenseVoiceCoreMLBundle(at: aneRunner.modelDirectory)
+        isCoreMLBundleInstalled = coremlReady
+        if !coremlModelState.isDownloading {
+            if coremlReady {
+                coremlModelState = .ready(aneRunner.modelDirectory)
+            } else if case .failed = coremlModelState {
+            } else {
+                coremlModelState = .notInstalled
+            }
+        }
         let resolvedNcnn = aneRunner.ncnnModelsDirectory
         let userNcnnDir = Self.defaultUserNcnnModelsDirectory()
 
@@ -667,7 +1059,75 @@ public final class DebugCaptureStore {
         }
     }
 
-    /// Downloads, verifies SHA-256 (`d5316098472f07e8d9f49cee7dfc4e15e2e06d4182ebf02bddd8f54c7a48b46e`), and atomically extracts `voxflow-models-ncnn-v0.1.10.tar.gz` into `~/Library/Application Support/VoxFlow/models`.
+    /// Downloads or retries base Apple Silicon CoreML ANE (`SenseVoicePreprocessor`, `SenseVoiceSmall_int8`, and `Silero VAD`) atomically with SHA-256 verification.
+    @discardableResult
+    public func downloadAndInstallBaseCoreMLModels(
+        aneRunner: CoreMLANERunner,
+        mirrorBases: [String] = ["https://huggingface.co", "https://hf-mirror.com"],
+        destinationDirectory: URL? = nil,
+        requireCompleteBundleCheck: Bool = true
+    ) async -> Bool {
+        if coremlModelState.isDownloading {
+            return false
+        }
+        let targetDir = destinationDirectory ?? aneRunner.modelDirectory
+        if requireCompleteBundleCheck && CoreMLANERunner.hasCompleteSenseVoiceCoreMLBundle(at: targetDir) {
+            isCoreMLBundleInstalled = true
+            coremlModelState = .ready(targetDir)
+            return true
+        }
+
+        coremlModelState = .downloading("Downloading CoreML ANE SenseVoice & Silero VAD…")
+        let fm = FileManager.default
+        let parentDir = targetDir.deletingLastPathComponent()
+        let stageDir = parentDir.appendingPathComponent(".coreml-ane.tmp.\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? fm.removeItem(at: stageDir)
+        }
+
+        do {
+            try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
+            if fm.fileExists(atPath: targetDir.path),
+               let existingItems = try? fm.contentsOfDirectory(at: targetDir, includingPropertiesForKeys: nil)
+            {
+                for item in existingItems {
+                    let destItem = stageDir.appendingPathComponent(item.lastPathComponent, isDirectory: false)
+                    try? fm.copyItem(at: item, to: destItem)
+                }
+            }
+
+            let fetchedOK = await VoxFlowCoordinator.downloadCoreMLASRFilesFromHuggingFaceMirrors(
+                targetDir: stageDir,
+                mirrorBases: mirrorBases,
+                requireCompleteBundleCheck: requireCompleteBundleCheck,
+                logger: logger
+            )
+            guard fetchedOK else {
+                isCoreMLBundleInstalled = CoreMLANERunner.hasCompleteSenseVoiceCoreMLBundle(at: targetDir)
+                coremlModelState = .failed("Mirror SHA-256 fetch failed")
+                return false
+            }
+
+            if fm.fileExists(atPath: targetDir.path) {
+                _ = try fm.replaceItemAt(targetDir, withItemAt: stageDir)
+            } else {
+                try fm.moveItem(at: stageDir, to: targetDir)
+            }
+
+            isCoreMLBundleInstalled = CoreMLANERunner.hasCompleteSenseVoiceCoreMLBundle(at: targetDir) || !requireCompleteBundleCheck
+            coremlModelState = .ready(targetDir)
+            if destinationDirectory == nil {
+                await aneRunner.warmupModels()
+            }
+            return true
+        } catch {
+            isCoreMLBundleInstalled = CoreMLANERunner.hasCompleteSenseVoiceCoreMLBundle(at: targetDir)
+            coremlModelState = .failed(error.localizedDescription)
+            return false
+        }
+    }
+
+    /// Downloads, verifies SHA-256, and atomically extracts `voxflow-models-ncnn-v0.1.13.tar.gz` into `~/Library/Application Support/VoxFlow/models`.
     @discardableResult
     public func downloadAndInstallNcnnComparisonModels(
         aneRunner: CoreMLANERunner,
@@ -690,7 +1150,10 @@ public final class DebugCaptureStore {
             return true
         }
 
-        ncnnModelState = .downloading("Downloading voxflow-models-ncnn-v0.1.10.tar.gz…")
+        let archiveName = archiveURL.lastPathComponent.isEmpty
+            ? "voxflow-models-ncnn-\(Self.ncnnArchiveFallbackTag).tar.gz"
+            : archiveURL.lastPathComponent
+        ncnnModelState = .downloading("Downloading \(archiveName)…")
         optionalBundleStates[.baseNcnnComparisonPack] = .downloading("Downloading ncnn Base Pack…")
         let fm = FileManager.default
         let tempWork = fm.temporaryDirectory.appendingPathComponent("vf-ncnn-dl-\(UUID().uuidString)", isDirectory: true)
@@ -706,13 +1169,28 @@ public final class DebugCaptureStore {
                 optionalBundleStates[.baseNcnnComparisonPack] = .failed("HTTP \(http.statusCode)")
                 return false
             }
-            let stagedArchive = tempWork.appendingPathComponent("voxflow-models-ncnn-v0.1.10.tar.gz", isDirectory: false)
+            let stagedArchive = tempWork.appendingPathComponent(archiveName, isDirectory: false)
             try fm.moveItem(at: downloadedFile, to: stagedArchive)
 
             ncnnModelState = .downloading("Verifying SHA-256 digest…")
             optionalBundleStates[.baseNcnnComparisonPack] = .downloading("Verifying SHA-256 digest…")
             let actualSHA256 = try Self.computeSHA256Hex(forFileAt: stagedArchive)
-            guard actualSHA256.caseInsensitiveCompare(expectedSHA256) == .orderedSame else {
+            var resolvedExpectedSHA = expectedSHA256
+            if !archiveURL.isFileURL,
+               archiveURL == Self.ncnnArchiveReleaseURL,
+               expectedSHA256 == Self.ncnnArchiveExpectedSHA256,
+               actualSHA256.caseInsensitiveCompare(expectedSHA256) != .orderedSame
+            {
+                let sumsURL = archiveURL.deletingLastPathComponent().appendingPathComponent("SHA256SUMS.txt", isDirectory: false)
+                if let (sumsData, sumsResp) = try? await URLSession.shared.data(from: sumsURL),
+                   (sumsResp as? HTTPURLResponse)?.statusCode == 200,
+                   let sumsText = String(data: sumsData, encoding: .utf8),
+                   let tagDigest = Self.parseSHA256FromSums(sumsText, assetName: archiveName)
+                {
+                    resolvedExpectedSHA = tagDigest
+                }
+            }
+            guard actualSHA256.caseInsensitiveCompare(resolvedExpectedSHA) == .orderedSame else {
                 ncnnModelState = .failed("SHA-256 mismatch")
                 optionalBundleStates[.baseNcnnComparisonPack] = .failed("SHA-256 mismatch")
                 return false
@@ -1439,6 +1917,141 @@ public final class DebugCaptureStore {
                 selectedRecordID = records.first?.id
             }
         }
+    }
+
+    private func loadPersistedIndexIfAvailable() {
+        let fm = FileManager.default
+        let targetURL = indexFileURL
+        guard fm.fileExists(atPath: targetURL.path),
+              let data = try? Data(contentsOf: targetURL)
+        else {
+            return
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+
+        var loadedRecords: [DebugUtteranceRecord] = []
+        var loadedSelectedID: UUID?
+        if let envelope = try? decoder.decode(DebugCaptureIndexEnvelope.self, from: data) {
+            loadedRecords = envelope.records
+            loadedSelectedID = envelope.selectedRecordID
+        } else if let plain = try? JSONDecoder().decode(DebugCaptureIndexEnvelope.self, from: data) {
+            loadedRecords = plain.records
+            loadedSelectedID = plain.selectedRecordID
+        } else if let bare = try? decoder.decode([DebugUtteranceRecord].self, from: data) {
+            loadedRecords = bare
+        }
+
+        var normalized: [DebugUtteranceRecord] = []
+        var maxSeenMs: UInt64 = lastIssuedTimestampMs
+        for var rec in loadedRecords where !rec.isSecureField {
+            let rebasedPipeline = storageDirectory.appendingPathComponent(rec.pipelineWavURL.lastPathComponent, isDirectory: false)
+            if fm.fileExists(atPath: rebasedPipeline.path) {
+                rec.pipelineWavURL = rebasedPipeline
+            }
+            if let rawBean = rec.beanRawWavURL {
+                let rebasedBean = storageDirectory.appendingPathComponent(rawBean.lastPathComponent, isDirectory: false)
+                if fm.fileExists(atPath: rebasedBean.path) {
+                    rec.beanRawWavURL = rebasedBean
+                }
+            }
+            let tsMs = UInt64(max(0.0, rec.capturedAt.timeIntervalSince1970 * 1_000.0))
+            if tsMs > maxSeenMs {
+                maxSeenMs = tsMs
+            }
+            normalized.append(rec)
+            if normalized.count >= Self.maxRetainedRecords {
+                break
+            }
+        }
+
+        self.lastIssuedTimestampMs = maxSeenMs
+        self.records = normalized
+        if let sel = loadedSelectedID, normalized.contains(where: { $0.id == sel }) {
+            self.selectedRecordID = sel
+        } else {
+            self.selectedRecordID = normalized.first?.id
+        }
+    }
+
+    /// Atomically persists `debug_index.json` with `0600` permissions inside `storageDirectory`.
+    public func persistIndexAtomically() {
+        let safeRecords = Array(records.filter { !$0.isSecureField }.prefix(Self.maxRetainedRecords))
+        let fm = FileManager.default
+        let targetURL = indexFileURL
+        if safeRecords.isEmpty && !fm.fileExists(atPath: targetURL.path) {
+            return
+        }
+        do {
+            try fm.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
+            _ = Darwin.chmod(storageDirectory.path, mode_t(0o700))
+
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            encoder.dateEncodingStrategy = .iso8601
+            var payload = try encoder.encode(
+                DebugCaptureIndexEnvelope(
+                    schemaVersion: 1,
+                    selectedRecordID: selectedRecordID,
+                    records: safeRecords
+                )
+            )
+            payload.append(0x0A)
+
+            let tmpURL = storageDirectory.appendingPathComponent(
+                ".\(Self.indexFilename).tmp.\(UUID().uuidString)",
+                isDirectory: false
+            )
+            let fd = Darwin.open(
+                tmpURL.path,
+                O_WRONLY | O_CREAT | O_EXCL,
+                mode_t(0o600)
+            )
+            guard fd >= 0 else {
+                return
+            }
+            let wroteAll: Bool = payload.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.baseAddress else { return true }
+                var remaining = rawBuf.count
+                var offset = 0
+                while remaining > 0 {
+                    let n = Darwin.write(fd, base.advanced(by: offset), remaining)
+                    if n <= 0 {
+                        return false
+                    }
+                    offset += n
+                    remaining -= n
+                }
+                return true
+            }
+            _ = Darwin.fchmod(fd, mode_t(0o600))
+            _ = Darwin.fsync(fd)
+            _ = Darwin.close(fd)
+
+            guard wroteAll else {
+                try? fm.removeItem(at: tmpURL)
+                return
+            }
+            if Darwin.rename(tmpURL.path, targetURL.path) != 0 {
+                try? fm.removeItem(at: tmpURL)
+                return
+            }
+            _ = Darwin.chmod(targetURL.path, mode_t(0o600))
+        } catch {
+            logger.error("Failed persisting debug_index.json: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    nonisolated private static func parseSHA256FromSums(_ sumsText: String, assetName: String) -> String? {
+        for rawLine in sumsText.split(whereSeparator: \.isNewline) {
+            let parts = rawLine.split(whereSeparator: \.isWhitespace)
+            guard parts.count >= 2 else { continue }
+            let token = parts[1].hasPrefix("*") ? String(parts[1].dropFirst()) : String(parts[1])
+            if token == assetName {
+                return String(parts[0])
+            }
+        }
+        return nil
     }
 
     private func removeRecordFiles(_ record: DebugUtteranceRecord) {

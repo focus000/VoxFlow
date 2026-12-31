@@ -6,6 +6,7 @@
 
 pub mod e2e_audio;
 pub mod eval25;
+pub mod eval_cmd;
 pub mod hw_probe;
 pub mod pareto;
 pub mod render;
@@ -23,6 +24,13 @@ pub use e2e_audio::{
     run_e2e_audio, ClipE2eBenchmark, ColdStartupBenchmark, E2eAudioReport, VoxtHeadToHeadSummary,
 };
 pub use eval25::{run_eval_25, Eval25Report, EvalCaseBenchmark};
+pub use eval_cmd::{
+    build_chart_from_utterance_report, discover_installed_local_asr_targets,
+    discover_installed_local_polish_targets, emit_chart_artifacts, parse_slice_specs,
+    render_corpus_eval_report, render_hf_upload_receipt, render_hydrate_corpus_report,
+    render_utterance_eval_report, resolve_asr_targets, resolve_default_corpus_dir,
+    resolve_polish_targets,
+};
 pub use hw_probe::{run_hw_probe, HwProbeReport, LavapipeTrapProof, ModelFileAudit};
 pub use pareto::{
     render_pareto_bench, run_pareto_bench, ParetoAsrVertexResult, ParetoBenchReport,

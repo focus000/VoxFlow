@@ -19,6 +19,15 @@ use voxflow_core::{
     SessionId, SpeechEngine, VadEngine, VoxError, VoxResult,
 };
 use voxflow_dict::UserLexicon;
+use voxflow_eval::{
+    build_pareto_chart, load_workbench_config, render_pareto_html, render_pareto_svg,
+    run_corpus_eval_matrix, run_utterance_eval_matrix, save_feedback_case,
+    score_pipeline_utterance, upload_case_to_hf_dataset, write_bytes_atomic, ChartCloudSeed,
+    ChartLocalSeed, ChartYMetric, CorpusEvalReport, CorpusEvalRequest, EvalAsrTarget,
+    EvalMatrixCellResult, EvalPolishTarget, FeedbackErrorTag, HfUploadReceipt,
+    MagpieGatewayConfig, ParetoBenchmarkChart, SaveEvalCaseRequest, SavedEvalCaseReceipt,
+    UtteranceEvalReport, UtteranceEvalRequest,
+};
 use voxflow_hw::{auto_profile, discover_models_dir, ModelBundlePaths, ENV_MODELS_DIR};
 use voxflow_polish::{
     apply_inverse_text_normalization, enforce_chinese_script, format_structure_and_punctuation,
@@ -32,7 +41,9 @@ use voxflow_types::{
 };
 
 use crate::ipc::{
-    resolve_lexicon_path, resolve_voxflow_data_dir, BeanStatusSummary, IpcContextPayload,
+    resolve_debug_capture_dir, resolve_default_pareto_chart_paths, resolve_lexicon_path,
+    resolve_linux_eval_set_dir, resolve_voxflow_data_dir, resolve_voxflow_state_dir,
+    BeanStatusSummary, IpcContextPayload,
 };
 
 /// Maximum number of non-secure utterances retained on disk in `debug-captures`.
@@ -332,6 +343,18 @@ pub struct DebugCaptureRecord {
     pub asr_latency_ms: u64,
     pub polish_latency_ms: u64,
     pub latency_ms: u64,
+    #[serde(default)]
+    pub expected_transcript: String,
+    #[serde(default)]
+    pub error_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_case_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hf_dataset_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_chart_html_path: Option<String>,
+    #[serde(default)]
+    pub eval_cells: Vec<EvalMatrixCellResult>,
 }
 
 /// Structured live or offline `--debug-status` telemetry payload.
@@ -806,6 +829,12 @@ impl DebugCaptureStore {
             asr_latency_ms: done.asr_latency_ms,
             polish_latency_ms: done.polish_latency_ms,
             latency_ms,
+            expected_transcript: String::new(),
+            error_tags: Vec::new(),
+            saved_case_dir: None,
+            hf_dataset_url: None,
+            last_chart_html_path: None,
+            eval_cells: Vec::new(),
         };
 
         self.records.insert(0, record.clone());
@@ -814,6 +843,126 @@ impl DebugCaptureStore {
         self.save_index_atomic()?;
         self.revision = self.revision.saturating_add(1);
         Ok(record)
+    }
+
+    /// Reloads `debug_index.json` from disk after an external CLI update and increments `revision`.
+    pub fn reload_from_disk(&mut self) {
+        if let Ok(bytes) = fs::read(&self.index_path) {
+            if let Ok(loaded) = serde_json::from_slice::<PersistedDebugIndex>(&bytes) {
+                let max_seen = loaded
+                    .records
+                    .iter()
+                    .map(|r| r.utterance_id)
+                    .max()
+                    .unwrap_or(0);
+                self.next_utterance_id =
+                    loaded.next_utterance_id.max(max_seen.saturating_add(1)).max(1);
+                self.records = loaded.records;
+                self.revision = self.revision.saturating_add(1);
+            }
+        }
+    }
+
+    /// Looks up a persisted [`DebugCaptureRecord`] by `utterance_id`.
+    pub fn find_record(&self, utterance_id: u64) -> Option<&DebugCaptureRecord> {
+        self.records.iter().find(|r| r.utterance_id == utterance_id)
+    }
+
+    /// Matches a `.wav` path against `wav_path` or `raw_bean_wav_path` in the capture ring.
+    pub fn find_utterance_id_for_wav(&self, wav_path: &Path) -> Option<u64> {
+        let cand_canon = fs::canonicalize(wav_path).ok();
+        let cand_str = wav_path.display().to_string();
+        for rec in &self.records {
+            if rec.wav_path == cand_str
+                || rec.raw_bean_wav_path.as_deref() == Some(cand_str.as_str())
+            {
+                return Some(rec.utterance_id);
+            }
+            if let Some(ref c) = cand_canon {
+                if fs::canonicalize(&rec.wav_path).ok().as_ref() == Some(c) {
+                    return Some(rec.utterance_id);
+                }
+                if let Some(ref raw_p) = rec.raw_bean_wav_path {
+                    if fs::canonicalize(raw_p).ok().as_ref() == Some(c) {
+                        return Some(rec.utterance_id);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Persists multi-model evaluation cells, optional ground-truth reference, and Pareto chart path onto `utterance_id`.
+    pub fn update_eval_results(
+        &mut self,
+        utterance_id: u64,
+        expected_transcript: Option<&str>,
+        chart_html_path: Option<&Path>,
+        eval_cells: Vec<EvalMatrixCellResult>,
+    ) -> VoxResult<Option<DebugCaptureRecord>> {
+        let Some(rec) = self
+            .records
+            .iter_mut()
+            .find(|r| r.utterance_id == utterance_id)
+        else {
+            return Ok(None);
+        };
+        if let Some(exp) = expected_transcript {
+            rec.expected_transcript = exp.trim().to_owned();
+        }
+        if let Some(html) = chart_html_path {
+            rec.last_chart_html_path = Some(html.display().to_string());
+        }
+        rec.eval_cells = eval_cells;
+        let updated = rec.clone();
+        self.save_index_atomic()?;
+        self.revision = self.revision.saturating_add(1);
+        Ok(Some(updated))
+    }
+
+    /// Persists feedback triage metadata (`expected_transcript`, `error_tags`, `saved_case_dir`, `hf_dataset_url`) onto `utterance_id`.
+    pub fn update_feedback_metadata(
+        &mut self,
+        utterance_id: u64,
+        expected_transcript: Option<&str>,
+        error_tags: Option<Vec<String>>,
+        saved_case_dir: Option<String>,
+        hf_dataset_url: Option<String>,
+    ) -> VoxResult<Option<DebugCaptureRecord>> {
+        let Some(rec) = self
+            .records
+            .iter_mut()
+            .find(|r| r.utterance_id == utterance_id)
+        else {
+            return Ok(None);
+        };
+        if let Some(exp) = expected_transcript {
+            let trimmed = exp.trim();
+            rec.expected_transcript = trimmed.to_owned();
+            if !trimmed.is_empty() {
+                for cell in &mut rec.eval_cells {
+                    cell.metrics = Some(score_pipeline_utterance(
+                        &cell.raw_transcript,
+                        &cell.polished_transcript,
+                        trimmed,
+                        None,
+                    ));
+                }
+            }
+        }
+        if let Some(tags) = error_tags {
+            rec.error_tags = tags;
+        }
+        if let Some(dir) = saved_case_dir {
+            rec.saved_case_dir = Some(dir);
+        }
+        if let Some(url) = hf_dataset_url {
+            rec.hf_dataset_url = Some(url);
+        }
+        let updated = rec.clone();
+        self.save_index_atomic()?;
+        self.revision = self.revision.saturating_add(1);
+        Ok(Some(updated))
     }
 
     /// Deletes all captured `.wav` files and resets `debug_index.json` to an empty ring.
@@ -1577,15 +1726,65 @@ impl PolishBackend for ConfigurableLinuxPolishBackend {
     }
 }
 
-/// Optional quantized `ncnn` model bundles downloadable via `--download-model`.
+/// Quantized `ncnn` model bundles downloadable via `--download-model` or the GTK3 Debug Inspector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
 pub enum DownloadableModelBundle {
+    #[serde(rename = "silero-vad")]
+    SileroVad,
+    #[serde(rename = "sense-voice-int8")]
+    SenseVoiceInt8,
+    #[serde(rename = "qwen3-0.6b-int8")]
+    Qwen3_0_6bInt8,
+    #[serde(rename = "streaming-zipformer-small")]
+    StreamingZipformerSmall,
+    #[serde(rename = "qwen3-asr-0.6b-int8", alias = "qwen3-asr0-6b-int8")]
     Qwen3Asr0_6bInt8,
+    #[serde(rename = "qwen3-asr-1.7b-int8", alias = "qwen3-asr1-7b-int8")]
     Qwen3Asr1_7bInt8,
+    #[serde(rename = "qwen3.5-2b-int8", alias = "qwen35-2b-int8")]
     Qwen35_2bInt8,
+    #[serde(rename = "qwen3.5-4b-int8", alias = "qwen35-4b-int8")]
     Qwen35_4bInt8,
 }
+
+const DEFAULT_SILERO_VAD_ARCHIVE_URL: &str =
+    "https://github.com/k2-fsa/sherpa-ncnn/releases/download/models/sherpa-ncnn-silero-vad.tar.bz2";
+const DEFAULT_SENSE_VOICE_ARCHIVE_URL: &str =
+    "https://github.com/k2-fsa/sherpa-ncnn/releases/download/asr-models/sherpa-ncnn-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2";
+const DEFAULT_ZIPFORMER_BASE_URL: &str =
+    "https://huggingface.co/csukuangfj/sherpa-ncnn-streaming-zipformer-small-bilingual-zh-en-2023-02-16/resolve/main";
+
+const SILERO_VAD_FILES: &[(&str, u64)] = &[
+    ("silero.ncnn.param", 4_000),
+    ("silero.ncnn.bin", 250_000),
+];
+
+const SENSE_VOICE_INT8_FILES: &[(&str, u64)] = &[
+    ("model.ncnn.param", 100_000),
+    ("model.ncnn.bin", 200_000_000),
+    ("tokens.txt", 200_000),
+];
+
+const QWEN3_0_6B_FILES: &[(&str, u64)] = &[
+    ("model.json", 1_000),
+    ("vocab.txt", 1_400_000),
+    ("merges.txt", 1_500_000),
+    ("qwen3_embed_token.ncnn.param", 100),
+    ("qwen3_embed_token.ncnn.bin", 300_000_000),
+    ("qwen3_proj_out.ncnn.param", 100),
+    ("qwen3_decoder.ncnn.param", 50_000),
+    ("qwen3_decoder.ncnn.bin", 450_000_000),
+];
+
+const STREAMING_ZIPFORMER_SMALL_FILES: &[(&str, u64)] = &[
+    ("encoder_jit_trace-pnnx.ncnn.param", 10_000),
+    ("encoder_jit_trace-pnnx.ncnn.bin", 20_000_000),
+    ("decoder_jit_trace-pnnx.ncnn.param", 100),
+    ("decoder_jit_trace-pnnx.ncnn.bin", 100_000),
+    ("joiner_jit_trace-pnnx.ncnn.param", 100),
+    ("joiner_jit_trace-pnnx.ncnn.bin", 100_000),
+    ("tokens.txt", 10_000),
+];
 
 const QWEN3_ASR_0_6B_FILES: &[(&str, u64)] = &[
     ("model.json", 1_000),
@@ -1644,9 +1843,13 @@ const QWEN35_4B_FILES: &[(&str, u64)] = &[
 ];
 
 impl DownloadableModelBundle {
-    /// Stable CLI slug identifier (`qwen3-asr-0.6b-int8`, `qwen3-asr-1.7b-int8`, `qwen3.5-2b-int8`, `qwen3.5-4b-int8`).
+    /// Stable CLI slug identifier for `--download-model`.
     pub const fn as_slug(self) -> &'static str {
         match self {
+            Self::SileroVad => "silero-vad",
+            Self::SenseVoiceInt8 => "sense-voice-int8",
+            Self::Qwen3_0_6bInt8 => "qwen3-0.6b-int8",
+            Self::StreamingZipformerSmall => "streaming-zipformer-small",
             Self::Qwen3Asr0_6bInt8 => "qwen3-asr-0.6b-int8",
             Self::Qwen3Asr1_7bInt8 => "qwen3-asr-1.7b-int8",
             Self::Qwen35_2bInt8 => "qwen3.5-2b-int8",
@@ -1657,6 +1860,20 @@ impl DownloadableModelBundle {
     /// Parses a CLI `--download-model` bundle identifier.
     pub fn from_slug(raw: &str) -> VoxResult<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "silero-vad" | "silero_vad" | "vad" => Ok(Self::SileroVad),
+            "sense-voice-int8"
+            | "ncnn-sense-voice-int8"
+            | "sense_voice_int8"
+            | "sense-voice" => Ok(Self::SenseVoiceInt8),
+            "qwen3-0.6b-int8"
+            | "ncnn-qwen3-0.6b-int8"
+            | "qwen3_0.6b_int8"
+            | "qwen3-0.6b" => Ok(Self::Qwen3_0_6bInt8),
+            "streaming-zipformer-small"
+            | "ncnn-zipformer-bilingual"
+            | "streaming_zipformer_small"
+            | "streaming-zipformer"
+            | "zipformer" => Ok(Self::StreamingZipformerSmall),
             "qwen3-asr-0.6b-int8"
             | "ncnn-qwen3-asr-0.6b-int8"
             | "qwen3_asr_0.6b_int8"
@@ -1676,7 +1893,7 @@ impl DownloadableModelBundle {
             other => Err(VoxError::InvalidValue {
                 field: "download_model",
                 reason: format!(
-                    "unknown downloadable model '{other}'; expected qwen3-asr-0.6b-int8, qwen3-asr-1.7b-int8, qwen3.5-2b-int8, or qwen3.5-4b-int8"
+                    "unknown downloadable model '{other}'; expected silero-vad, sense-voice-int8, qwen3-0.6b-int8, streaming-zipformer-small, qwen3-asr-0.6b-int8, qwen3-asr-1.7b-int8, qwen3.5-2b-int8, or qwen3.5-4b-int8"
                 ),
             }),
         }
@@ -1687,9 +1904,13 @@ impl DownloadableModelBundle {
         self.as_slug()
     }
 
-    /// Upstream directory name under `https://mirrors.sdu.edu.cn/ncnn_modelzoo/`.
+    /// Upstream directory name under a per-file mirror root.
     pub const fn mirror_subdir(self) -> &'static str {
         match self {
+            Self::SileroVad => "silero-vad",
+            Self::SenseVoiceInt8 => "sense-voice-int8",
+            Self::Qwen3_0_6bInt8 => "qwen3_0.6b_int8",
+            Self::StreamingZipformerSmall => "streaming-zipformer-small",
             Self::Qwen3Asr0_6bInt8 => "qwen3_asr_0.6b_int8",
             Self::Qwen3Asr1_7bInt8 => "qwen3_asr_1.7b_int8",
             Self::Qwen35_2bInt8 => "qwen3.5_2b_int8",
@@ -1700,10 +1921,44 @@ impl DownloadableModelBundle {
     /// Required file manifest `(filename, minimum_bytes)` for this bundle.
     pub const fn files(self) -> &'static [(&'static str, u64)] {
         match self {
+            Self::SileroVad => SILERO_VAD_FILES,
+            Self::SenseVoiceInt8 => SENSE_VOICE_INT8_FILES,
+            Self::Qwen3_0_6bInt8 => QWEN3_0_6B_FILES,
+            Self::StreamingZipformerSmall => STREAMING_ZIPFORMER_SMALL_FILES,
             Self::Qwen3Asr0_6bInt8 => QWEN3_ASR_0_6B_FILES,
             Self::Qwen3Asr1_7bInt8 => QWEN3_ASR_1_7B_FILES,
             Self::Qwen35_2bInt8 => QWEN35_2B_FILES,
             Self::Qwen35_4bInt8 => QWEN35_4B_FILES,
+        }
+    }
+
+    /// Returns `true` when this bundle is an ASR recognizer requiring `silero-vad` alongside it.
+    pub const fn requires_silero_vad(self) -> bool {
+        matches!(
+            self,
+            Self::SenseVoiceInt8
+                | Self::StreamingZipformerSmall
+                | Self::Qwen3Asr0_6bInt8
+                | Self::Qwen3Asr1_7bInt8
+        )
+    }
+
+    /// Bitmask slot (`VF_LINUX_PARETO_DL_BIT_*`) for GTK3 Debug Inspector background download buttons.
+    pub const fn pareto_download_bit(self) -> u32 {
+        match self {
+            Self::Qwen3Asr0_6bInt8 => 1 << 0,
+            Self::Qwen3Asr1_7bInt8 => 1 << 1,
+            Self::Qwen35_2bInt8 => 1 << 2,
+            Self::Qwen35_4bInt8 => 1 << 3,
+            _ => 0,
+        }
+    }
+
+    const fn upstream_tar_bz2_url(self) -> Option<&'static str> {
+        match self {
+            Self::SileroVad => Some(DEFAULT_SILERO_VAD_ARCHIVE_URL),
+            Self::SenseVoiceInt8 => Some(DEFAULT_SENSE_VOICE_ARCHIVE_URL),
+            _ => None,
         }
     }
 }
@@ -1965,7 +2220,18 @@ pub fn download_optional_model_bundle_from_mirror(
     }
 
     let trimmed_base = mirror_base_url.trim().trim_end_matches('/');
-    let bundle_mirror_url = format!("{trimmed_base}/{}", bundle.mirror_subdir());
+    let using_default_upstream = trimmed_base == DEFAULT_NCNN_MODELZOO_BASE_URL;
+    let bundle_mirror_url = if using_default_upstream {
+        if let Some(archive_url) = bundle.upstream_tar_bz2_url() {
+            archive_url.to_owned()
+        } else if bundle == DownloadableModelBundle::StreamingZipformerSmall {
+            DEFAULT_ZIPFORMER_BASE_URL.to_owned()
+        } else {
+            format!("{trimmed_base}/{}", bundle.mirror_subdir())
+        }
+    } else {
+        format!("{trimmed_base}/{}", bundle.mirror_subdir())
+    };
     let target_dir = models_root.join(bundle.target_subdir());
     let files = bundle.files();
 
@@ -1998,6 +2264,57 @@ pub fn download_optional_model_bundle_from_mirror(
         enforce_min_bytes && bundle == DownloadableModelBundle::Qwen3Asr1_7bInt8;
 
     let download_res = (|| -> VoxResult<u64> {
+        if using_default_upstream {
+            if let Some(archive_url) = bundle.upstream_tar_bz2_url() {
+                let archive_part = stage_dir.join(format!("bundle.tar.bz2.part.{pid}"));
+                if !quiet {
+                    eprintln!(
+                        "[voxflow] downloading {} -> {}",
+                        archive_url,
+                        target_dir.display()
+                    );
+                }
+                let min_archive_bytes = if enforce_min_bytes { 100_000 } else { 1 };
+                let _ = curl_download_checked(
+                    archive_url,
+                    &archive_part,
+                    "bundle.tar.bz2",
+                    min_archive_bytes,
+                    bundle.as_slug(),
+                    quiet,
+                )?;
+                let tar_out = Command::new("tar")
+                    .arg("-xjf")
+                    .arg(&archive_part)
+                    .arg("--strip-components=1")
+                    .arg("-C")
+                    .arg(&stage_dir)
+                    .stdin(Stdio::null())
+                    .output()
+                    .map_err(|e| VoxError::ContextUnavailable {
+                        detail: format!("failed invoking tar for '{archive_url}': {e}"),
+                    })?;
+                let _ = fs::remove_file(&archive_part);
+                if !tar_out.status.success() {
+                    return Err(VoxError::ModelLoad {
+                        model_id: bundle.as_slug().to_owned(),
+                        detail: format!(
+                            "tar failed extracting '{}': {}",
+                            archive_url,
+                            String::from_utf8_lossy(&tar_out.stderr).trim()
+                        ),
+                    });
+                }
+                let mut verified_sum = 0_u64;
+                for &(file_name, prod_min_bytes) in files {
+                    let min_bytes = if enforce_min_bytes { prod_min_bytes } else { 1 };
+                    let sz = verify_bundle_file(&stage_dir.join(file_name), file_name, min_bytes)?;
+                    verified_sum = verified_sum.saturating_add(sz);
+                }
+                return Ok(verified_sum);
+            }
+        }
+
         let mut total_bytes = 0_u64;
         let mut need_quantize_1_7b = false;
 
@@ -2172,7 +2489,7 @@ pub fn download_optional_model_bundle_from_mirror(
     })
 }
 
-/// Resolves the writable `models/` directory and downloads `bundle` from `ncnn_modelzoo`.
+/// Resolves the writable `models/` directory and downloads `bundle` (auto-fetching `silero-vad` if missing for ASR bundles).
 pub fn download_optional_model_bundle(
     bundle: DownloadableModelBundle,
     explicit_models_dir: Option<&Path>,
@@ -2183,7 +2500,32 @@ pub fn download_optional_model_bundle(
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_NCNN_MODELZOO_BASE_URL.to_owned());
+    if bundle.requires_silero_vad() && !models_root.join("silero-vad/silero.ncnn.bin").is_file() {
+        let _ = download_optional_model_bundle_from_mirror(
+            DownloadableModelBundle::SileroVad,
+            &models_root,
+            &base_url,
+            true,
+            quiet,
+        )?;
+    }
     download_optional_model_bundle_from_mirror(bundle, &models_root, &base_url, true, quiet)
+}
+
+/// Returns `true` when `audio_path` is an unconditioned raw capture (`*-bean-raw.wav`, `*-raw.wav`, `raw_mic_16k.*`)
+/// or explicitly flagged via `raw_unconditioned` (`--raw-wav`), preventing double-conditioning on `utt-<id>-mic.wav` captures.
+pub fn should_condition_eval_audio(audio_path: &Path, raw_unconditioned: bool) -> bool {
+    if raw_unconditioned {
+        return true;
+    }
+    let fname = audio_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    fname.ends_with("-bean-raw.wav")
+        || fname.ends_with("-raw.wav")
+        || fname.starts_with("raw_mic_16k.")
 }
 
 /// Single cell in the `--ab-wav` side-by-side ASR × Qwen SLM evaluation matrix.
@@ -2214,6 +2556,8 @@ pub struct AbWavReport {
     pub app_id: String,
     pub context_profile: AppContextProfile,
     pub audio_duration_ms: u64,
+    #[serde(default)]
+    pub conditioned_audio: bool,
     pub conditioned_rms_dbfs: f32,
     pub hardware_tier: String,
     pub compute_backend: String,
@@ -2247,8 +2591,18 @@ fn run_single_asr_pass(
 }
 
 /// Evaluates all installed Linux `ncnn` ASR bundles (`SenseVoiceSmall`, `StreamingZipformer`, `Qwen3-ASR-0.6B/1.7B`)
-/// against `Qwen Off` and every installed `ncnn` Qwen SLM backend (`0.6B`, `3.5-2B`, `3.5-4B`).
+/// against `Qwen Off` and every installed `ncnn` Qwen SLM backend (`0.6B`, `3.5-2B`, `3.5-4B`) without double-conditioning `mic.wav` captures.
 pub fn run_wav_ab_matrix(wav_path: &Path, app_id: Option<&str>) -> VoxResult<AbWavReport> {
+    run_wav_ab_matrix_with_options(wav_path, app_id, false)
+}
+
+/// Evaluates all installed Linux `ncnn` ASR bundles against `Qwen Off` and installed Qwen SLM backends,
+/// conditioning `wav_path` only when [`should_condition_eval_audio`] returns `true`.
+pub fn run_wav_ab_matrix_with_options(
+    wav_path: &Path,
+    app_id: Option<&str>,
+    raw_unconditioned: bool,
+) -> VoxResult<AbWavReport> {
     let (_caps, profile) = auto_profile()?;
     let bundles = ModelBundlePaths::auto_discover(&profile)?;
     let installed_asr_models = detect_installed_linux_asr_models(&bundles.models_root);
@@ -2257,9 +2611,12 @@ pub fn run_wav_ab_matrix(wav_path: &Path, app_id: Option<&str>) -> VoxResult<AbW
     let mut conditioned_pcm = read_wav_16khz_mono(wav_path)?;
     let audio_duration_ms = (conditioned_pcm.len() as u64).saturating_mul(1_000) / 16_000;
 
-    let mut chain = VoxtConditioningChain::new(SampleRateHz::PCM_16KHZ);
-    for chunk in conditioned_pcm.chunks_mut(512) {
-        let _ = chain.process_in_place(chunk);
+    let conditioned_audio = should_condition_eval_audio(wav_path, raw_unconditioned);
+    if conditioned_audio {
+        let mut chain = VoxtConditioningChain::new(SampleRateHz::PCM_16KHZ);
+        for chunk in conditioned_pcm.chunks_mut(512) {
+            let _ = chain.process_in_place(chunk);
+        }
     }
     let conditioned_rms_dbfs = Decibels::from_rms(compute_rms(&conditioned_pcm)).as_f32();
 
@@ -2431,11 +2788,71 @@ pub fn run_wav_ab_matrix(wav_path: &Path, app_id: Option<&str>) -> VoxResult<AbW
         }
     }
 
+    let mut ab_local_seeds = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        let asr_t = EvalAsrTarget::Local {
+            selection: entry.asr_model,
+        };
+        let pol_t = match entry.qwen_mode {
+            QwenPolishMode::BypassRaw => EvalPolishTarget::BypassRaw,
+            QwenPolishMode::OffDeterministicOnly => EvalPolishTarget::DeterministicFastPolish,
+            QwenPolishMode::ForceOn | QwenPolishMode::Auto => {
+                if entry.qwen_backend == QwenBackendSelection::Auto && !qwen_model_installed {
+                    EvalPolishTarget::DeterministicFastPolish
+                } else {
+                    EvalPolishTarget::LocalSlm {
+                        backend: entry.qwen_backend,
+                    }
+                }
+            }
+        };
+        let weights = voxflow_eval::compute_model_bundle_bytes(
+            Some(&bundles.models_root),
+            None,
+            &asr_t,
+            &pol_t,
+        );
+        if let Some(wb) = weights.total_weight_bytes {
+            ab_local_seeds.push(ChartLocalSeed {
+                id: format!("{}+{}", asr_t.id_slug(), pol_t.id_slug()),
+                label: format!("{} + {}", asr_t.display_label(), pol_t.display_label()),
+                weight_bytes: wb,
+                p50_latency_ms: entry.total_ms as f64,
+                accuracy_pct: 100.0,
+                zero_edit_pct: 100.0,
+                verbatim_accuracy_pct: 100.0,
+            });
+        }
+    }
+    if !ab_local_seeds.is_empty() {
+        let ab_chart = build_pareto_chart(
+            format!(
+                "VoxFlow 单条语音多模型评测 · {}",
+                wav_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("ab-wav")
+            ),
+            "横轴为本地驻留量化权重总大小对数坐标",
+            1,
+            ab_local_seeds,
+            Vec::new(),
+        );
+        let (default_svg, default_html) = resolve_default_pareto_chart_paths();
+        let _ = write_bytes_atomic(
+            &default_svg,
+            render_pareto_svg(&ab_chart, ChartYMetric::Accuracy).as_bytes(),
+            false,
+        );
+        let _ = write_bytes_atomic(&default_html, render_pareto_html(&ab_chart).as_bytes(), false);
+    }
+
     Ok(AbWavReport {
         wav_path: wav_path.display().to_string(),
         app_id: app.to_owned(),
         context_profile,
         audio_duration_ms,
+        conditioned_audio,
         conditioned_rms_dbfs,
         hardware_tier: format!("{:?}", profile.tier),
         compute_backend: format!("{:?}", profile.backend),
@@ -2534,6 +2951,930 @@ pub fn format_ab_wav_table(report: &AbWavReport) -> String {
         ));
         out.push_str(&format!("  Raw:      {}\n", entry.raw_transcript));
         out.push_str(&format!("  Polished: {}\n", entry.polished_text));
+    }
+    out
+}
+
+/// Discovers locally installed Linux `ncnn` ASR evaluation targets under `models_dir` (or auto-discovered `models/`).
+pub fn discover_linux_eval_asr_targets(models_dir: Option<&Path>) -> Vec<EvalAsrTarget> {
+    let mut targets = Vec::new();
+    if let Ok((_, profile)) = auto_profile() {
+        let resolved_root = models_dir
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .or_else(|| discover_models_dir().ok());
+        if let Some(root) = resolved_root {
+            let bundles = ModelBundlePaths::resolve(&root, &profile);
+            if bundles.sense_voice_bin.is_file() {
+                targets.push(EvalAsrTarget::Local {
+                    selection: AsrModelSelection::NcnnSenseVoiceInt8,
+                });
+            }
+            if bundles.has_qwen3_asr_0_6b() {
+                targets.push(EvalAsrTarget::Local {
+                    selection: AsrModelSelection::NcnnQwen3Asr0_6bInt8,
+                });
+            }
+            if bundles.has_qwen3_asr_1_7b() {
+                targets.push(EvalAsrTarget::Local {
+                    selection: AsrModelSelection::NcnnQwen3Asr1_7bInt8,
+                });
+            }
+            if bundles.has_streaming_zipformer() {
+                targets.push(EvalAsrTarget::Local {
+                    selection: AsrModelSelection::NcnnZipformerBilingual,
+                });
+            }
+        }
+    }
+    if targets.is_empty() {
+        targets.push(EvalAsrTarget::Local {
+            selection: AsrModelSelection::NcnnSenseVoiceInt8,
+        });
+    }
+    targets
+}
+
+/// Discovers `BypassRaw`, `DeterministicFastPolish`, and locally installed Linux `ncnn` Qwen SLM targets.
+pub fn discover_linux_eval_polish_targets(models_dir: Option<&Path>) -> Vec<EvalPolishTarget> {
+    let mut targets = vec![
+        EvalPolishTarget::BypassRaw,
+        EvalPolishTarget::DeterministicFastPolish,
+    ];
+    if let Ok((_, profile)) = auto_profile() {
+        let resolved_root = models_dir
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .or_else(|| discover_models_dir().ok());
+        if let Some(root) = resolved_root {
+            let bundles = ModelBundlePaths::resolve(&root, &profile);
+            if bundles.has_qwen3_slm() {
+                targets.push(EvalPolishTarget::LocalSlm {
+                    backend: QwenBackendSelection::NcnnQwenInt8,
+                });
+            }
+            if bundles.has_qwen35_2b_slm() {
+                targets.push(EvalPolishTarget::LocalSlm {
+                    backend: QwenBackendSelection::NcnnQwen35_2bInt8,
+                });
+            }
+            if bundles.has_qwen35_4b_slm() {
+                targets.push(EvalPolishTarget::LocalSlm {
+                    backend: QwenBackendSelection::NcnnQwen35_4bInt8,
+                });
+            }
+        }
+    }
+    targets
+}
+
+/// Resolves `--asr` CLI/inspector target specs (`"installed"`, local slugs, or `"magpie:<model_id>"`).
+pub fn resolve_linux_eval_asr_targets(
+    raw_specs: &[String],
+    models_dir: Option<&Path>,
+) -> VoxResult<Vec<EvalAsrTarget>> {
+    if raw_specs.is_empty() {
+        return Ok(discover_linux_eval_asr_targets(models_dir));
+    }
+    let mut out = Vec::new();
+    for raw in raw_specs {
+        for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let lower = part.to_ascii_lowercase();
+            if matches!(lower.as_str(), "installed" | "local" | "all-local") {
+                for local_t in discover_linux_eval_asr_targets(models_dir) {
+                    if !out.contains(&local_t) {
+                        out.push(local_t);
+                    }
+                }
+            } else {
+                let parsed = EvalAsrTarget::parse_spec(part)?;
+                if !out.contains(&parsed) {
+                    out.push(parsed);
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        Ok(discover_linux_eval_asr_targets(models_dir))
+    } else {
+        Ok(out)
+    }
+}
+
+/// Resolves `--polish` CLI/inspector target specs (`"installed"`, `"bypass"`, `"deterministic"`, local SLM slugs, or `"magpie:<model_id>"`).
+pub fn resolve_linux_eval_polish_targets(
+    raw_specs: &[String],
+    models_dir: Option<&Path>,
+) -> VoxResult<Vec<EvalPolishTarget>> {
+    if raw_specs.is_empty() {
+        return Ok(discover_linux_eval_polish_targets(models_dir));
+    }
+    let mut out = Vec::new();
+    for raw in raw_specs {
+        for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let lower = part.to_ascii_lowercase();
+            if matches!(lower.as_str(), "installed" | "local" | "all-local") {
+                for local_t in discover_linux_eval_polish_targets(models_dir) {
+                    if !out.contains(&local_t) {
+                        out.push(local_t);
+                    }
+                }
+            } else {
+                let parsed = EvalPolishTarget::parse_spec(part)?;
+                if !out.contains(&parsed) {
+                    out.push(parsed);
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        Ok(discover_linux_eval_polish_targets(models_dir))
+    } else {
+        Ok(out)
+    }
+}
+
+/// Splits the GTK3 Debug Inspector `Remote Models` comma-separated entry into `(magpie_asr_ids, magpie_polish_ids)`.
+pub fn parse_inspector_magpie_models_entry(entry: &str) -> (Vec<String>, Vec<String>) {
+    let mut asr_ids = Vec::new();
+    let mut polish_ids = Vec::new();
+    for tok in entry.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(rest) = tok
+            .strip_prefix("polish:")
+            .or_else(|| tok.strip_prefix("chat:"))
+            .or_else(|| tok.strip_prefix("slm:"))
+        {
+            let clean = rest.trim().trim_start_matches("magpie:").trim();
+            if !clean.is_empty() && !polish_ids.iter().any(|x| x == clean) {
+                polish_ids.push(clean.to_owned());
+            }
+        } else {
+            let clean = tok
+                .strip_prefix("asr:")
+                .unwrap_or(tok)
+                .trim();
+            if !clean.is_empty() && !asr_ids.iter().any(|x| x == clean) {
+                asr_ids.push(clean.to_owned());
+            }
+        }
+    }
+    (asr_ids, polish_ids)
+}
+
+/// Formats persisted [`voxflow_eval::DebugWorkbenchConfig`] remote model lists back into the single-line GTK3 entry text.
+pub fn format_inspector_magpie_models_entry(
+    asr_models: &[String],
+    polish_models: &[String],
+) -> String {
+    let mut parts: Vec<String> = asr_models
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    for pol in polish_models.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        parts.push(format!("polish:{pol}"));
+    }
+    parts.join(", ")
+}
+
+/// Builds a single-clip [`ParetoBenchmarkChart`] from [`UtteranceEvalReport`].
+pub fn build_linux_utterance_pareto_chart(report: &UtteranceEvalReport) -> ParetoBenchmarkChart {
+    let mut local_seeds = Vec::new();
+    let mut cloud_seeds = Vec::new();
+
+    for cell in &report.cells {
+        let acc = cell
+            .metrics
+            .as_ref()
+            .map(|m| m.mer.accuracy_pct)
+            .unwrap_or(100.0);
+        let zero = cell
+            .metrics
+            .as_ref()
+            .map(|m| if m.zero_edit { 100.0 } else { 0.0 })
+            .unwrap_or(100.0);
+        let verb = cell
+            .metrics
+            .as_ref()
+            .and_then(|m| m.verbatim_mer.as_ref())
+            .map(|v| v.accuracy_pct)
+            .unwrap_or(acc);
+
+        if let Some(wb) = cell.weights.total_weight_bytes {
+            local_seeds.push(ChartLocalSeed {
+                id: cell.pipeline_id.clone(),
+                label: cell.pipeline_label.clone(),
+                weight_bytes: wb,
+                p50_latency_ms: cell.total_latency_ms,
+                accuracy_pct: acc,
+                zero_edit_pct: zero,
+                verbatim_accuracy_pct: verb,
+            });
+        } else {
+            cloud_seeds.push(ChartCloudSeed {
+                id: cell.pipeline_id.clone(),
+                label: cell.pipeline_label.clone(),
+                p50_latency_ms: cell.total_latency_ms,
+                accuracy_pct: acc,
+                zero_edit_pct: zero,
+                verbatim_accuracy_pct: verb,
+            });
+        }
+    }
+
+    build_pareto_chart(
+        format!("VoxFlow 单条语音多模型评测 · {}", report.clip_id),
+        "横轴为本地驻留量化权重总大小对数坐标，右侧独立参考轨锚定 Magpie 闭源模型参考线",
+        1,
+        local_seeds,
+        cloud_seeds,
+    )
+}
+
+/// Request options for `--eval-wav` and upgraded `--ab-wav` multi-model evaluation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LinuxEvalWavOptions {
+    pub wav_path: PathBuf,
+    pub app_id: Option<String>,
+    pub raw_unconditioned: bool,
+    pub expected_transcript: Option<String>,
+    pub asr_specs: Vec<String>,
+    pub polish_specs: Vec<String>,
+    pub magpie_url: Option<String>,
+    pub magpie_key: Option<String>,
+    pub svg_out: Option<PathBuf>,
+    pub html_out: Option<PathBuf>,
+    pub models_dir: Option<PathBuf>,
+    pub utterance_id_hint: Option<u64>,
+    pub skip_capture_store_persist: bool,
+}
+
+/// Structured output returned by [`run_linux_eval_wav`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinuxEvalWavReport {
+    pub wav_path: String,
+    pub app_id: String,
+    pub context_profile: AppContextProfile,
+    pub conditioned_audio: bool,
+    pub svg_path: String,
+    pub html_path: String,
+    pub utterance_report: UtteranceEvalReport,
+    pub chart: ParetoBenchmarkChart,
+}
+
+fn resolve_linux_magpie_config(
+    url_override: Option<&str>,
+    key_override: Option<&str>,
+) -> MagpieGatewayConfig {
+    let state_dir = resolve_voxflow_state_dir();
+    let mut cfg = load_workbench_config(Some(&state_dir))
+        .map(|wb| wb.magpie)
+        .unwrap_or_default();
+    if let Some(url) = url_override.map(str::trim).filter(|s| !s.is_empty()) {
+        cfg.base_url = url.to_owned();
+    }
+    if let Some(key) = key_override.map(str::trim).filter(|s| !s.is_empty()) {
+        cfg.api_key = key.to_owned();
+    }
+    cfg
+}
+
+/// Evaluates a single audio file across `[Local Pareto ncnn ASR + Magpie Remote ASR] x [Bypass / FastPolish / Local SLM / Magpie Polish]`,
+/// avoiding double-conditioning on captured `utt-<id>-mic.wav` clips and writing `benchmark-pareto.svg` + `benchmark-pareto.html`.
+pub fn run_linux_eval_wav(opts: &LinuxEvalWavOptions) -> VoxResult<LinuxEvalWavReport> {
+    let conditioned_audio = should_condition_eval_audio(&opts.wav_path, opts.raw_unconditioned);
+    let models_dir = opts
+        .models_dir
+        .clone()
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| discover_models_dir().ok());
+    let asr_targets = resolve_linux_eval_asr_targets(&opts.asr_specs, models_dir.as_deref())?;
+    let polish_targets =
+        resolve_linux_eval_polish_targets(&opts.polish_specs, models_dir.as_deref())?;
+    let magpie_config =
+        resolve_linux_magpie_config(opts.magpie_url.as_deref(), opts.magpie_key.as_deref());
+
+    let app = opts
+        .app_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("org.freedesktop.TextEditor");
+    let ctx_payload = IpcContextPayload {
+        app_name: app.to_owned(),
+        app_id: app.to_owned(),
+        supports_preedit: true,
+        ..IpcContextPayload::default()
+    };
+    let (context_profile, surrounding) = ctx_payload.into_domain_context();
+
+    let lexicon_path = resolve_lexicon_path();
+    let hotwords: Vec<String> = UserLexicon::load_from_path(&lexicon_path)
+        .map(|lex| lex.entries().iter().map(|e| e.canonical.clone()).collect())
+        .unwrap_or_default();
+
+    let clip_id = opts
+        .utterance_id_hint
+        .map(|id| format!("utt-{id}"))
+        .or_else(|| {
+            opts.wav_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "linux-utterance".to_owned());
+
+    let expected_clean = opts
+        .expected_transcript
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let utterance_report = run_utterance_eval_matrix(
+        &UtteranceEvalRequest {
+            clip_id,
+            samples_16k: Vec::new(),
+            audio_path: Some(opts.wav_path.clone()),
+            audio_needs_conditioning: conditioned_audio,
+            asr_targets,
+            polish_targets,
+            context_profile: context_profile.clone(),
+            locale: surrounding.locale,
+            selected_text: surrounding.selected_text,
+            hotwords,
+            expected_transcript: expected_clean.clone(),
+            verbatim_reference: None,
+            magpie_config,
+            models_dir,
+            coreml_dir: None,
+        },
+        None,
+    )?;
+
+    let chart = build_linux_utterance_pareto_chart(&utterance_report);
+    let (default_svg, default_html) = resolve_default_pareto_chart_paths();
+    let svg_path = opts.svg_out.clone().unwrap_or(default_svg);
+    let html_path = opts.html_out.clone().unwrap_or(default_html);
+
+    let svg_str = render_pareto_svg(&chart, ChartYMetric::Accuracy);
+    write_bytes_atomic(&svg_path, svg_str.as_bytes(), false)?;
+    let html_str = render_pareto_html(&chart);
+    write_bytes_atomic(&html_path, html_str.as_bytes(), false)?;
+
+    if !opts.skip_capture_store_persist {
+        let cap_dir = resolve_debug_capture_dir();
+        if cap_dir.join("debug_index.json").is_file() || opts.utterance_id_hint.is_some() {
+            let mut store = DebugCaptureStore::open(cap_dir);
+            let matched_id = opts
+                .utterance_id_hint
+                .or_else(|| store.find_utterance_id_for_wav(&opts.wav_path));
+            if let Some(uid) = matched_id {
+                let _ = store.update_eval_results(
+                    uid,
+                    expected_clean.as_deref(),
+                    Some(&html_path),
+                    utterance_report.cells.clone(),
+                );
+            }
+        }
+    }
+
+    Ok(LinuxEvalWavReport {
+        wav_path: opts.wav_path.display().to_string(),
+        app_id: app.to_owned(),
+        context_profile,
+        conditioned_audio,
+        svg_path: svg_path.display().to_string(),
+        html_path: html_path.display().to_string(),
+        utterance_report,
+        chart,
+    })
+}
+
+/// Request options for `--eval-corpus` multi-clip dataset evaluation on Linux.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LinuxEvalCorpusOptions {
+    pub corpus_dir: PathBuf,
+    pub max_clips: Option<usize>,
+    pub asr_specs: Vec<String>,
+    pub polish_specs: Vec<String>,
+    pub magpie_url: Option<String>,
+    pub magpie_key: Option<String>,
+    pub svg_out: Option<PathBuf>,
+    pub html_out: Option<PathBuf>,
+    pub models_dir: Option<PathBuf>,
+}
+
+/// Structured output returned by [`run_linux_eval_corpus`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinuxEvalCorpusReport {
+    pub corpus_dir: String,
+    pub svg_path: String,
+    pub html_path: String,
+    pub corpus_report: CorpusEvalReport,
+}
+
+/// Evaluates a `manifest.jsonl` corpus across `[Local Pareto ncnn ASR + Magpie] x [Bypass / FastPolish / Local SLM / Magpie]`
+/// and writes `benchmark-pareto.svg` + `benchmark-pareto.html`.
+pub fn run_linux_eval_corpus(opts: &LinuxEvalCorpusOptions) -> VoxResult<LinuxEvalCorpusReport> {
+    let models_dir = opts
+        .models_dir
+        .clone()
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| discover_models_dir().ok());
+    let asr_targets = resolve_linux_eval_asr_targets(&opts.asr_specs, models_dir.as_deref())?;
+    let polish_targets =
+        resolve_linux_eval_polish_targets(&opts.polish_specs, models_dir.as_deref())?;
+    let magpie_config =
+        resolve_linux_magpie_config(opts.magpie_url.as_deref(), opts.magpie_key.as_deref());
+
+    let (default_svg, default_html) = resolve_default_pareto_chart_paths();
+    let svg_path = opts.svg_out.clone().unwrap_or(default_svg);
+    let html_path = opts.html_out.clone().unwrap_or(default_html);
+
+    let corpus_report = run_corpus_eval_matrix(
+        &CorpusEvalRequest {
+            title: None,
+            subtitle: None,
+            corpus_dir: Some(opts.corpus_dir.clone()),
+            clips: Vec::new(),
+            max_clips: opts.max_clips,
+            asr_targets,
+            polish_targets,
+            magpie_config,
+            models_dir,
+            coreml_dir: None,
+            svg_out_path: Some(svg_path.clone()),
+            html_out_path: Some(html_path.clone()),
+        },
+        None,
+    )?;
+
+    let svg_str = render_pareto_svg(&corpus_report.chart, ChartYMetric::Accuracy);
+    write_bytes_atomic(&svg_path, svg_str.as_bytes(), false)?;
+    let html_str = render_pareto_html(&corpus_report.chart);
+    write_bytes_atomic(&html_path, html_str.as_bytes(), false)?;
+
+    Ok(LinuxEvalCorpusReport {
+        corpus_dir: opts.corpus_dir.display().to_string(),
+        svg_path: svg_path.display().to_string(),
+        html_path: html_path.display().to_string(),
+        corpus_report,
+    })
+}
+
+fn format_weight_bytes_human(total_weight_bytes: Option<u64>) -> String {
+    match total_weight_bytes {
+        Some(b) if b >= 1_073_741_824 => format!("{:.2} GiB", (b as f64) / 1_073_741_824.0),
+        Some(b) => format!("{:.0} MB", (b as f64) / 1_048_576.0),
+        None => "Cloud Rail".to_owned(),
+    }
+}
+
+/// Formats a [`LinuxEvalWavReport`] as an aligned monospace table including `100% - MER%`, `CER%`, `WER%`, `Zero-Edit`, and Pareto chart paths.
+pub fn format_linux_eval_wav_table(report: &LinuxEvalWavReport) -> String {
+    let mut out = String::new();
+    let ur = &report.utterance_report;
+    out.push_str(&format!(
+        "VoxFlow Multi-Model Utterance Evaluation\n\
+         Audio:       {} ({} ms, conditioned={})\n\
+         Context:     {} ({:?})\n",
+        report.wav_path,
+        ur.audio_duration_ms,
+        report.conditioned_audio,
+        report.app_id,
+        report.context_profile
+    ));
+    if let Some(ref exp) = ur.expected_transcript {
+        out.push_str(&format!("Expected:    {exp}\n"));
+    }
+    out.push_str(&format!(
+        "Pareto SVG:  {}\nPareto HTML: {}\n\n",
+        report.svg_path, report.html_path
+    ));
+    out.push_str(&format!(
+        "{:<40} | {:>10} | {:>8} | {:>8} | {:>8} | {:>7} | {:>7} | {:>8}\n",
+        "Pipeline (ASR + Polish)",
+        "Weight",
+        "ASR(ms)",
+        "Tot(ms)",
+        "100-MER%",
+        "CER%",
+        "WER%",
+        "ZeroEdit"
+    ));
+    out.push_str(&"-".repeat(118));
+    out.push('\n');
+
+    for cell in &ur.cells {
+        let weight_col = format_weight_bytes_human(cell.weights.total_weight_bytes);
+        let (acc_col, cer_col, wer_col, zero_col) = match &cell.metrics {
+            Some(m) => (
+                format!("{:.1}%", m.mer.accuracy_pct),
+                format!("{:.1}%", m.cer.error_rate_pct),
+                format!("{:.1}%", m.wer.error_rate_pct),
+                if m.zero_edit { "YES" } else { "NO" }.to_owned(),
+            ),
+            None => (
+                "n/a".to_owned(),
+                "n/a".to_owned(),
+                "n/a".to_owned(),
+                "n/a".to_owned(),
+            ),
+        };
+        out.push_str(&format!(
+            "{:<40} | {:>10} | {:>8.1} | {:>8.1} | {:>8} | {:>7} | {:>7} | {:>8}\n",
+            cell.pipeline_label,
+            weight_col,
+            cell.asr_latency_ms,
+            cell.total_latency_ms,
+            acc_col,
+            cer_col,
+            wer_col,
+            zero_col
+        ));
+        out.push_str(&format!("  Raw:      {}\n", cell.raw_transcript));
+        out.push_str(&format!("  Polished: {}\n", cell.polished_transcript));
+    }
+    out
+}
+
+/// Formats a [`LinuxEvalCorpusReport`] as an aligned monospace table.
+pub fn format_linux_eval_corpus_table(report: &LinuxEvalCorpusReport) -> String {
+    let mut out = String::new();
+    let cr = &report.corpus_report;
+    out.push_str(&format!(
+        "VoxFlow Multi-Model Corpus Pareto Evaluation (N={} clips)\n\
+         Corpus Dir:  {}\n\
+         Pareto SVG:  {}\n\
+         Pareto HTML: {}\n\n",
+        cr.clip_count, report.corpus_dir, report.svg_path, report.html_path
+    ));
+    out.push_str(&format!(
+        "{:<40} | {:>10} | {:>9} | {:>8} | {:>7} | {:>7} | {:>9} | {:>8}\n",
+        "Pipeline (ASR + Polish)",
+        "Weight",
+        "P50(ms)",
+        "100-MER%",
+        "CER%",
+        "WER%",
+        "ZeroEdit%",
+        "Frontier"
+    ));
+    out.push_str(&"-".repeat(118));
+    out.push('\n');
+    for p in &cr.pipelines {
+        let weight_col = format_weight_bytes_human(p.weights.total_weight_bytes);
+        let frontier = if p.weights.is_cloud_reference {
+            "MAGPIE"
+        } else if cr
+            .chart
+            .pareto_accuracy_ids
+            .iter()
+            .any(|id| id == &p.pipeline_id)
+        {
+            "PARETO*"
+        } else {
+            "dom"
+        };
+        out.push_str(&format!(
+            "{:<40} | {:>10} | {:>9.1} | {:>7.2}% | {:>6.2}% | {:>6.2}% | {:>8.2}% | {:>8}\n",
+            p.pipeline_label,
+            weight_col,
+            p.p50_latency_ms,
+            p.accuracy_pct,
+            p.corpus_cer_pct,
+            p.corpus_wer_pct,
+            p.zero_edit_pct,
+            frontier
+        ));
+    }
+    out
+}
+
+/// Canonical `snake_case` slug for [`FeedbackErrorTag`].
+pub const fn feedback_error_tag_slug(tag: FeedbackErrorTag) -> &'static str {
+    match tag {
+        FeedbackErrorTag::VadCutoff => "vad_cutoff",
+        FeedbackErrorTag::MicNoiseGain => "mic_noise_gain",
+        FeedbackErrorTag::Hallucination => "hallucination",
+        FeedbackErrorTag::Homophone => "homophone",
+        FeedbackErrorTag::TechTerm => "tech_term",
+        FeedbackErrorTag::ZhEnCodeSwitch => "zh_en_code_switch",
+        FeedbackErrorTag::AccentWhisper => "accent_whisper",
+        FeedbackErrorTag::SelfCorrectionMissed => "self_correction_missed",
+        FeedbackErrorTag::PolishOverEdit => "polish_over_edit",
+        FeedbackErrorTag::PunctuationItn => "punctuation_itn",
+        FeedbackErrorTag::WrongToneProfile => "wrong_tone_profile",
+    }
+}
+
+/// Parses a single [`FeedbackErrorTag`] slug (`homophone`, `tech_term`, `zh_en_code_switch`, `vad_cutoff`, etc.).
+pub fn parse_feedback_error_tag(raw: &str) -> VoxResult<FeedbackErrorTag> {
+    let norm: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c == '-' || c == ' ' { '_' } else { c })
+        .collect();
+    match norm.as_str() {
+        "vad_cutoff" | "vad" => Ok(FeedbackErrorTag::VadCutoff),
+        "mic_noise_gain" | "mic_noise" | "noise_gain" => Ok(FeedbackErrorTag::MicNoiseGain),
+        "hallucination" => Ok(FeedbackErrorTag::Hallucination),
+        "homophone" => Ok(FeedbackErrorTag::Homophone),
+        "tech_term" | "techterm" => Ok(FeedbackErrorTag::TechTerm),
+        "zh_en_code_switch" | "zh_en_codeswitch" | "code_switch" | "codeswitch" => {
+            Ok(FeedbackErrorTag::ZhEnCodeSwitch)
+        }
+        "accent_whisper" | "accent" | "whisper" => Ok(FeedbackErrorTag::AccentWhisper),
+        "self_correction_missed" | "self_correction" => {
+            Ok(FeedbackErrorTag::SelfCorrectionMissed)
+        }
+        "polish_over_edit" | "over_edit" => Ok(FeedbackErrorTag::PolishOverEdit),
+        "punctuation_itn" | "punctuation" | "itn" => Ok(FeedbackErrorTag::PunctuationItn),
+        "wrong_tone_profile" | "wrong_tone" => Ok(FeedbackErrorTag::WrongToneProfile),
+        other => Err(VoxError::InvalidValue {
+            field: "error_tags",
+            reason: format!(
+                "unknown feedback error tag '{other}'; expected homophone, tech_term, zh_en_code_switch, vad_cutoff, mic_noise_gain, hallucination, accent_whisper, self_correction_missed, polish_over_edit, punctuation_itn, or wrong_tone_profile"
+            ),
+        }),
+    }
+}
+
+/// Parses comma-separated feedback error tags into deduplicated [`FeedbackErrorTag`] values.
+pub fn parse_feedback_error_tags_csv(raw: &str) -> VoxResult<Vec<FeedbackErrorTag>> {
+    let mut tags = Vec::new();
+    for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let tag = parse_feedback_error_tag(part)?;
+        if !tags.contains(&tag) {
+            tags.push(tag);
+        }
+    }
+    Ok(tags)
+}
+
+fn parse_utterance_id_token(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix('#')
+        .or_else(|| trimmed.strip_prefix("utt-"))
+        .unwrap_or(trimmed);
+    stripped.parse::<u64>().ok().filter(|&id| id > 0)
+}
+
+/// Request options for `--save-feedback-case <UTTERANCE_ID_OR_WAV>` and the GTK3 Debug Inspector feedback bar.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LinuxSaveFeedbackOptions {
+    pub target: String,
+    pub expected_transcript: Option<String>,
+    pub error_tags: Vec<FeedbackErrorTag>,
+    pub notes: String,
+    pub include_app_context: bool,
+    pub upload_hf: bool,
+    pub hf_repo: Option<String>,
+    pub eval_set_dir: Option<PathBuf>,
+    pub app_id: Option<String>,
+}
+
+/// Structured output returned by [`save_and_optional_upload_feedback_case`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinuxFeedbackCaseReport {
+    pub utterance_id: Option<u64>,
+    pub saved_case: SavedEvalCaseReceipt,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hf_upload: Option<HfUploadReceipt>,
+}
+
+/// Packages a non-secure utterance capture or WAV file into `<eval_set_dir>/user_cases/<case_id>/` (`dsp_in_16k.flac` + `case.json` + `manifest.jsonl`)
+/// and optionally uploads it via the `hf` CLI to a private `<user>/voxflow-eval-vault` HuggingFace Dataset.
+pub fn save_and_optional_upload_feedback_case(
+    opts: &LinuxSaveFeedbackOptions,
+) -> VoxResult<LinuxFeedbackCaseReport> {
+    let target_trimmed = opts.target.trim();
+    if target_trimmed.is_empty() {
+        return Err(VoxError::InvalidValue {
+            field: "save_feedback_case",
+            reason: "target utterance ID or WAV path must not be empty".to_owned(),
+        });
+    }
+
+    let mut capture_store = DebugCaptureStore::open(resolve_debug_capture_dir());
+    let target_path = Path::new(target_trimmed);
+    let (matched_record, standalone_audio_path) = if target_path.is_file() {
+        let rec_opt = capture_store
+            .find_utterance_id_for_wav(target_path)
+            .and_then(|id| capture_store.find_record(id).cloned());
+        (rec_opt, Some(target_path.to_path_buf()))
+    } else if let Some(uid) = parse_utterance_id_token(target_trimmed) {
+        let rec = capture_store
+            .find_record(uid)
+            .cloned()
+            .ok_or_else(|| VoxError::InvalidValue {
+                field: "utterance_id",
+                reason: format!(
+                    "utterance #{uid} not found in '{}'",
+                    capture_store.capture_dir().display()
+                ),
+            })?;
+        (Some(rec), None)
+    } else {
+        return Err(VoxError::InvalidValue {
+            field: "save_feedback_case",
+            reason: format!(
+                "target '{target_trimmed}' is neither an existing audio file nor a valid utterance ID"
+            ),
+        });
+    };
+
+    let lexicon_path = resolve_lexicon_path();
+    let hotwords: Vec<String> = UserLexicon::load_from_path(&lexicon_path)
+        .map(|lex| lex.entries().iter().map(|e| e.canonical.clone()).collect())
+        .unwrap_or_default();
+
+    let eval_set_dir = opts
+        .eval_set_dir
+        .clone()
+        .unwrap_or_else(resolve_linux_eval_set_dir);
+
+    let (utterance_id, save_req, resolved_expected) = if let Some(rec) = matched_record {
+        let expected_exact = opts
+            .expected_transcript
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                (!rec.expected_transcript.trim().is_empty())
+                    .then(|| rec.expected_transcript.trim().to_owned())
+            })
+            .unwrap_or_else(|| rec.polished_transcript.clone());
+
+        let slm_model_id = (!matches!(
+            rec.qwen_mode,
+            QwenPolishMode::OffDeterministicOnly | QwenPolishMode::BypassRaw
+        ))
+        .then(|| rec.qwen_backend.as_slug().to_owned());
+
+        let req = SaveEvalCaseRequest {
+            eval_set_dir: Some(eval_set_dir),
+            case_id: Some(format!("linux-utt-{}-{}", rec.utterance_id, rec.captured_unix_ms)),
+            is_secure_field: false,
+            include_app_context: opts.include_app_context,
+            dsp_pcm_16k: Vec::new(),
+            dsp_audio_path: Some(PathBuf::from(&rec.wav_path)),
+            raw_mic_pcm_16k: None,
+            raw_mic_audio_path: rec.raw_bean_wav_path.as_ref().map(PathBuf::from),
+            raw_transcript: rec.raw_transcript,
+            polished_output: rec.polished_transcript,
+            expected_exact: expected_exact.clone(),
+            error_tags: opts.error_tags.clone(),
+            notes: opts.notes.clone(),
+            lang: String::new(),
+            context_profile: rec.context_profile,
+            app_name: rec.app_id.clone(),
+            app_id: rec.app_id,
+            window_title: String::new(),
+            cursor_before: String::new(),
+            cursor_after: String::new(),
+            selected_text: None,
+            screen_context: None,
+            hotwords,
+            asr_model_id: rec.asr_model.as_slug().to_owned(),
+            slm_model_id,
+            asr_latency_ms: Some(rec.asr_latency_ms as f64),
+            polish_latency_ms: Some(rec.polish_latency_ms as f64),
+        };
+        (Some(rec.utterance_id), req, expected_exact)
+    } else {
+        let wav_p = standalone_audio_path.expect("verified standalone file");
+        let app = opts
+            .app_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("org.freedesktop.TextEditor");
+        let ctx_payload = IpcContextPayload {
+            app_name: app.to_owned(),
+            app_id: app.to_owned(),
+            supports_preedit: true,
+            ..IpcContextPayload::default()
+        };
+        let (context_profile, surrounding) = ctx_payload.into_domain_context();
+        let expected_exact = opts
+            .expected_transcript
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+
+        let req = SaveEvalCaseRequest {
+            eval_set_dir: Some(eval_set_dir),
+            case_id: None,
+            is_secure_field: surrounding.is_secure_field,
+            include_app_context: opts.include_app_context,
+            dsp_pcm_16k: Vec::new(),
+            dsp_audio_path: Some(wav_p),
+            raw_mic_pcm_16k: None,
+            raw_mic_audio_path: None,
+            raw_transcript: String::new(),
+            polished_output: String::new(),
+            expected_exact: expected_exact.clone(),
+            error_tags: opts.error_tags.clone(),
+            notes: opts.notes.clone(),
+            lang: surrounding.locale,
+            context_profile,
+            app_name: app.to_owned(),
+            app_id: app.to_owned(),
+            window_title: String::new(),
+            cursor_before: String::new(),
+            cursor_after: String::new(),
+            selected_text: None,
+            screen_context: None,
+            hotwords,
+            asr_model_id: "ncnn-sense-voice-int8".to_owned(),
+            slm_model_id: None,
+            asr_latency_ms: None,
+            polish_latency_ms: None,
+        };
+        (None, req, expected_exact)
+    };
+
+    let saved_case = save_feedback_case(&save_req)?;
+    let tag_slugs: Vec<String> = opts
+        .error_tags
+        .iter()
+        .map(|&t| feedback_error_tag_slug(t).to_owned())
+        .collect();
+
+    if let Some(uid) = utterance_id {
+        let _ = capture_store.update_feedback_metadata(
+            uid,
+            Some(&resolved_expected),
+            Some(tag_slugs.clone()),
+            Some(saved_case.case_dir.display().to_string()),
+            None,
+        );
+    }
+
+    let hf_upload = if opts.upload_hf {
+        let state_dir = resolve_voxflow_state_dir();
+        let saved_repo = load_workbench_config(Some(&state_dir))
+            .ok()
+            .and_then(|wb| wb.hf_dataset_repo);
+        let repo_override = opts
+            .hf_repo
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| saved_repo.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+        let receipt = upload_case_to_hf_dataset(&saved_case.case_dir, repo_override)?;
+        if let Some(uid) = utterance_id {
+            let _ = capture_store.update_feedback_metadata(
+                uid,
+                None,
+                None,
+                Some(saved_case.case_dir.display().to_string()),
+                Some(receipt.dataset_url.clone()),
+            );
+        }
+        Some(receipt)
+    } else {
+        None
+    };
+
+    Ok(LinuxFeedbackCaseReport {
+        utterance_id,
+        saved_case,
+        hf_upload,
+    })
+}
+
+/// Formats a [`LinuxFeedbackCaseReport`] for human CLI output.
+pub fn format_linux_feedback_case_report(report: &LinuxFeedbackCaseReport) -> String {
+    let mut out = format!(
+        "VoxFlow Feedback Eval Case Saved\n\
+         Case ID:     {}\n\
+         Case Dir:    {}\n\
+         DSP Audio:   {}\n\
+         Case JSON:   {}\n\
+         Manifest:    {}\n",
+        report.saved_case.case_id,
+        report.saved_case.case_dir.display(),
+        report.saved_case.dsp_audio_path.display(),
+        report.saved_case.case_json_path.display(),
+        report.saved_case.manifest_path.display()
+    );
+    if let Some(ref raw_p) = report.saved_case.raw_mic_audio_path {
+        out.push_str(&format!("Raw Audio:   {}\n", raw_p.display()));
+    }
+    if let Some(ref hf) = report.hf_upload {
+        out.push_str(&format!(
+            "HF Repo:     {}\n\
+             HF Path:     {}\n\
+             Dataset URL: {}\n",
+            hf.repo_id, hf.remote_path, hf.dataset_url
+        ));
     }
     out
 }

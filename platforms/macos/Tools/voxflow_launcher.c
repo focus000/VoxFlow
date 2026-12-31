@@ -100,7 +100,7 @@ static long read_bundle_version_rank(const char *bundle_path) {
 }
 
 static void print_launcher_version(void) {
-    char ver_buf[64] = "0.1.13";
+    char ver_buf[64] = "0.1.14";
     CFBundleRef main_bundle = CFBundleGetMainBundle();
     if (main_bundle != NULL) {
         CFStringRef short_ver = lookup_info_plist_string(main_bundle, "CFBundleShortVersionString");

@@ -1867,4 +1867,607 @@ mod tests {
         let _ = std::fs::remove_dir_all(&mirror_root);
         let _ = std::fs::remove_dir_all(&target_models);
     }
+
+    #[test]
+    fn download_model_supports_all_eight_base_and_pareto_bundles_and_inspector_commands() {
+        use crate::debug_inspector::{
+            download_optional_model_bundle_from_mirror, DownloadableModelBundle,
+        };
+        use crate::platform_bridge::{
+            LinuxInspectorCommand, VfLinuxDebugInspectorCommand,
+            VF_LINUX_INSPECTOR_CMD_RUN_EVAL, VF_LINUX_INSPECTOR_CMD_SAVE_FEEDBACK,
+            VF_LINUX_INSPECTOR_CMD_UPLOAD_HF, VF_LINUX_TRAY_ACTION_DOWNLOAD_QWEN35_2B,
+            VF_LINUX_TRAY_ACTION_DOWNLOAD_QWEN35_4B,
+            VF_LINUX_TRAY_ACTION_DOWNLOAD_QWEN3_ASR_0_6B,
+            VF_LINUX_TRAY_ACTION_DOWNLOAD_QWEN3_ASR_1_7B,
+        };
+
+        assert_eq!(
+            LinuxTrayAction::from_tag(VF_LINUX_TRAY_ACTION_DOWNLOAD_QWEN3_ASR_0_6B),
+            Some(LinuxTrayAction::DownloadModel(
+                DownloadableModelBundle::Qwen3Asr0_6bInt8
+            ))
+        );
+        assert_eq!(
+            LinuxTrayAction::from_tag(VF_LINUX_TRAY_ACTION_DOWNLOAD_QWEN3_ASR_1_7B),
+            Some(LinuxTrayAction::DownloadModel(
+                DownloadableModelBundle::Qwen3Asr1_7bInt8
+            ))
+        );
+        assert_eq!(
+            LinuxTrayAction::from_tag(VF_LINUX_TRAY_ACTION_DOWNLOAD_QWEN35_2B),
+            Some(LinuxTrayAction::DownloadModel(
+                DownloadableModelBundle::Qwen35_2bInt8
+            ))
+        );
+        assert_eq!(
+            LinuxTrayAction::from_tag(VF_LINUX_TRAY_ACTION_DOWNLOAD_QWEN35_4B),
+            Some(LinuxTrayAction::DownloadModel(
+                DownloadableModelBundle::Qwen35_4bInt8
+            ))
+        );
+
+        let all_bundles = [
+            ("silero-vad", DownloadableModelBundle::SileroVad),
+            ("sense-voice-int8", DownloadableModelBundle::SenseVoiceInt8),
+            ("qwen3-0.6b-int8", DownloadableModelBundle::Qwen3_0_6bInt8),
+            (
+                "streaming-zipformer-small",
+                DownloadableModelBundle::StreamingZipformerSmall,
+            ),
+            ("qwen3-asr-0.6b-int8", DownloadableModelBundle::Qwen3Asr0_6bInt8),
+            ("qwen3-asr-1.7b-int8", DownloadableModelBundle::Qwen3Asr1_7bInt8),
+            ("qwen3.5-2b-int8", DownloadableModelBundle::Qwen35_2bInt8),
+            ("qwen3.5-4b-int8", DownloadableModelBundle::Qwen35_4bInt8),
+        ];
+
+        let mirror_root = unique_temp_dir("mock-all-bundles");
+        let target_models = unique_temp_dir("target-all-bundles");
+        let mirror_url = format!("file://{}", mirror_root.display());
+
+        for (slug, bundle) in all_bundles {
+            assert_eq!(DownloadableModelBundle::from_slug(slug).unwrap(), bundle);
+            assert_eq!(bundle.as_slug(), slug);
+            let dir = mirror_root.join(bundle.mirror_subdir());
+            std::fs::create_dir_all(&dir).unwrap();
+            for &(fname, _) in bundle.files() {
+                let body = if fname.ends_with(".ncnn.param") {
+                    b"7767517\n1 1\n".to_vec()
+                } else {
+                    vec![0x5A_u8; 24]
+                };
+                std::fs::write(dir.join(fname), body).unwrap();
+            }
+            let rep = download_optional_model_bundle_from_mirror(
+                bundle,
+                &target_models,
+                &mirror_url,
+                false,
+                true,
+            )
+            .expect("download bundle from local mock mirror");
+            assert!(!rep.already_installed);
+            assert_eq!(rep.files_verified, bundle.files().len());
+            assert!(target_models.join(slug).is_dir());
+        }
+
+        let mut raw_cmd = VfLinuxDebugInspectorCommand {
+            cmd_tag: VF_LINUX_INSPECTOR_CMD_RUN_EVAL,
+            utterance_id: 9,
+            include_app_context: true,
+            ..VfLinuxDebugInspectorCommand::default()
+        };
+        for (idx, &b) in b"expected text".iter().enumerate() {
+            raw_cmd.expected_utf8[idx] = b as core::ffi::c_char;
+        }
+        for (idx, &b) in b"http://127.0.0.1:3425/v1".iter().enumerate() {
+            raw_cmd.magpie_url_utf8[idx] = b as core::ffi::c_char;
+        }
+        assert_eq!(
+            raw_cmd.into_domain(),
+            Some(LinuxInspectorCommand::RunMultiModelEval {
+                utterance_id: 9,
+                expected_transcript: "expected text".to_owned(),
+                magpie_url: "http://127.0.0.1:3425/v1".to_owned(),
+                magpie_models: String::new(),
+            })
+        );
+
+        raw_cmd.cmd_tag = VF_LINUX_INSPECTOR_CMD_SAVE_FEEDBACK;
+        assert!(matches!(
+            raw_cmd.into_domain(),
+            Some(LinuxInspectorCommand::SaveFeedbackCase {
+                utterance_id: 9,
+                include_app_context: true,
+                upload_hf: false,
+                ..
+            })
+        ));
+        raw_cmd.cmd_tag = VF_LINUX_INSPECTOR_CMD_UPLOAD_HF;
+        assert!(matches!(
+            raw_cmd.into_domain(),
+            Some(LinuxInspectorCommand::SaveFeedbackCase {
+                utterance_id: 9,
+                include_app_context: true,
+                upload_hf: true,
+                ..
+            })
+        ));
+
+        let _ = std::fs::remove_dir_all(&mirror_root);
+        let _ = std::fs::remove_dir_all(&target_models);
+    }
+
+    #[test]
+    fn no_double_conditioning_on_captured_mic_wavs_while_conditioning_raw_bean_and_raw_wav() {
+        use voxflow_audio::{compute_rms, encode_wav_bytes, WavSampleFormat};
+        use voxflow_core::Decibels;
+
+        use crate::debug_inspector::{
+            run_wav_ab_matrix_with_options, should_condition_eval_audio,
+        };
+
+        assert!(!should_condition_eval_audio(Path::new("/tmp/utt-1-mic.wav"), false));
+        assert!(!should_condition_eval_audio(Path::new("/tmp/utt-2-bean.wav"), false));
+        assert!(!should_condition_eval_audio(
+            Path::new("/tmp/dsp_in_16k.flac"),
+            false
+        ));
+        assert!(!should_condition_eval_audio(Path::new("/tmp/zh.wav"), false));
+
+        assert!(should_condition_eval_audio(
+            Path::new("/tmp/utt-2-bean-raw.wav"),
+            false
+        ));
+        assert!(should_condition_eval_audio(
+            Path::new("/tmp/raw_mic_16k.flac"),
+            false
+        ));
+        assert!(should_condition_eval_audio(Path::new("/tmp/zh.wav"), true));
+
+        let _env_guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = ensure_test_models_dir();
+        let data_dir = unique_temp_dir("ab-cond-data");
+        std::env::set_var(ENV_DATA_DIR, &data_dir);
+
+        let quiet_speech_like: Vec<f32> = (0..16_000)
+            .map(|i| {
+                let t = (i as f32) / 16_000.0;
+                0.015 * (2.0 * core::f32::consts::PI * 320.0 * t).sin()
+            })
+            .collect();
+        let unconditioned_db = Decibels::from_rms(compute_rms(&quiet_speech_like)).as_f32();
+
+        let wav_bytes = encode_wav_bytes(
+            &quiet_speech_like,
+            SampleRateHz::PCM_16KHZ,
+            1,
+            WavSampleFormat::Pcm16Le,
+        )
+        .unwrap();
+        let cap_mic_path = data_dir.join("utt-1-mic.wav");
+        let raw_bean_path = data_dir.join("utt-1-bean-raw.wav");
+        std::fs::write(&cap_mic_path, &wav_bytes).unwrap();
+        std::fs::write(&raw_bean_path, &wav_bytes).unwrap();
+
+        let mic_rep =
+            run_wav_ab_matrix_with_options(&cap_mic_path, Some("org.telegram.desktop"), false)
+                .expect("ab-wav on conditioned utt-1-mic.wav");
+        assert!(
+            !mic_rep.conditioned_audio,
+            "utt-1-mic.wav must never be double-conditioned"
+        );
+        assert!(
+            (mic_rep.conditioned_rms_dbfs - unconditioned_db).abs() < 0.25,
+            "conditioned_rms_dbfs changed unexpectedly ({:.2} vs {:.2})",
+            mic_rep.conditioned_rms_dbfs,
+            unconditioned_db
+        );
+
+        let raw_bean_rep =
+            run_wav_ab_matrix_with_options(&raw_bean_path, Some("org.telegram.desktop"), false)
+                .expect("ab-wav on raw utt-1-bean-raw.wav");
+        assert!(
+            raw_bean_rep.conditioned_audio,
+            "utt-1-bean-raw.wav must receive VoxtConditioningChain"
+        );
+        assert!(
+            (raw_bean_rep.conditioned_rms_dbfs - mic_rep.conditioned_rms_dbfs).abs() > 1.5,
+            "VoxtConditioningChain AGC must measurably alter quiet raw Bean signal RMS ({:.2} vs {:.2})",
+            raw_bean_rep.conditioned_rms_dbfs,
+            mic_rep.conditioned_rms_dbfs
+        );
+
+        let forced_raw_rep =
+            run_wav_ab_matrix_with_options(&cap_mic_path, Some("org.telegram.desktop"), true)
+                .expect("ab-wav with --raw-wav override");
+        assert!(forced_raw_rep.conditioned_audio);
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn debug_capture_record_persists_expected_transcript_eval_cells_and_mock_magpie_pareto_charts()
+    {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        use voxflow_core::{PolishResult, PolishTierUsed};
+        use voxflow_eval::{save_corpus_manifest, EvalClipManifestEntry};
+        use voxflow_types::{AsrModelSelection, AudioCaptureSourceKind, QwenPolishMode};
+
+        use crate::debug_inspector::{
+            run_linux_eval_corpus, run_linux_eval_wav, DebugCaptureRecord, DebugCaptureStore,
+            LinuxEvalCorpusOptions, LinuxEvalWavOptions, UtteranceCaptureTap,
+        };
+        use crate::ipc::{ENV_DEBUG_CAPTURE_DIR, ENV_STATE_DIR};
+
+        let _env_guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let models_dir = ensure_test_models_dir();
+        let state_dir = unique_temp_dir("eval-state");
+        let cap_dir = state_dir.join("debug-captures");
+        std::env::set_var(ENV_STATE_DIR, &state_dir);
+        std::env::set_var(ENV_DEBUG_CAPTURE_DIR, &cap_dir);
+
+        let zh_wav = models_dir.join("sense-voice-int8/test_wavs/zh.wav");
+        let zh_pcm = voxflow_audio::read_wav_16khz_mono(&zh_wav).expect("read zh.wav");
+
+        let mut store = DebugCaptureStore::open(cap_dir.clone());
+        let mut tap = UtteranceCaptureTap::new();
+        tap.arm_session(
+            AudioCaptureSourceKind::LocalMicrophone,
+            "org.telegram.desktop".to_owned(),
+            AppContextProfile::ProseDocument,
+            false,
+        );
+        tap.push_pcm(&zh_pcm, SampleRateHz::PCM_16KHZ);
+        tap.seal_asr(
+            AsrModelSelection::NcnnSenseVoiceInt8,
+            "开放时间早上9点至下午5点".to_owned(),
+            42,
+        );
+        tap.seal_polish(
+            false,
+            QwenPolishMode::OffDeterministicOnly,
+            &PolishResult {
+                polished_text: "开放时间早上9点至下午5点。".to_owned(),
+                tier_used: PolishTierUsed::Tier1DeterministicAst,
+                latency: Millis::new(1),
+                applied_lexicon_terms: Vec::new(),
+                stripped_filler_count: 0,
+                resolved_backtrack: false,
+            },
+        );
+        let completed = tap
+            .take_completed(QwenPolishMode::OffDeterministicOnly)
+            .expect("completed utterance");
+        let rec = store.record_completed(completed).expect("persist utterance #1");
+        assert_eq!(rec.wav_filename, "utt-1-mic.wav");
+
+        let mut legacy_val = serde_json::to_value(&rec).unwrap();
+        let obj = legacy_val.as_object_mut().unwrap();
+        obj.remove("expected_transcript");
+        obj.remove("error_tags");
+        obj.remove("saved_case_dir");
+        obj.remove("hf_dataset_url");
+        obj.remove("last_chart_html_path");
+        obj.remove("eval_cells");
+        let legacy_parsed: DebugCaptureRecord =
+            serde_json::from_value(legacy_val).expect("backwards-compatible DebugCaptureRecord");
+        assert!(legacy_parsed.expected_transcript.is_empty());
+        assert!(legacy_parsed.eval_cells.is_empty());
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock Magpie HTTP server");
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut req_buf = Vec::new();
+                let mut chunk = [0_u8; 4_096];
+                let mut hdr_end = None;
+                let mut content_len = 0_usize;
+                loop {
+                    let Ok(n) = stream.read(&mut chunk) else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&chunk[..n]);
+                    if hdr_end.is_none() {
+                        if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            hdr_end = Some(pos);
+                            let hdr = String::from_utf8_lossy(&req_buf[..pos]);
+                            for ln in hdr.lines() {
+                                if let Some((k, v)) = ln.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(pos) = hdr_end {
+                        if req_buf.len() >= pos + 4 + content_len {
+                            break;
+                        }
+                    }
+                }
+                let req_line = String::from_utf8_lossy(&req_buf)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_owned();
+                let body = if req_line.starts_with("POST /v1/audio/transcriptions ") {
+                    r#"{"text":"开放时间早上9点至下午5点","language":"zh"}"#
+                } else {
+                    r#"{"choices":[{"message":{"content":"开放时间早上9点至下午5点。"}}]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let eval_rep = run_linux_eval_wav(&LinuxEvalWavOptions {
+            wav_path: PathBuf::from(&rec.wav_path),
+            app_id: Some("org.telegram.desktop".to_owned()),
+            raw_unconditioned: false,
+            expected_transcript: Some("开放时间早上9点至下午5点。".to_owned()),
+            asr_specs: vec![
+                "ncnn-sense-voice-int8".to_owned(),
+                "magpie:openai/gpt-4o-transcribe".to_owned(),
+            ],
+            polish_specs: vec![
+                "bypass".to_owned(),
+                "deterministic".to_owned(),
+                "magpie:openai/gpt-4.1-mini".to_owned(),
+            ],
+            magpie_url: Some(format!("http://{addr}/v1")),
+            magpie_key: Some("magpie-voxflow".to_owned()),
+            svg_out: None,
+            html_out: None,
+            models_dir: Some(models_dir.clone()),
+            utterance_id_hint: None,
+            skip_capture_store_persist: false,
+        })
+        .expect("run subset + mock-Magpie eval-wav");
+
+        server.join().expect("join mock Magpie server");
+
+        assert!(
+            !eval_rep.conditioned_audio,
+            "utt-1-mic.wav must not be double-conditioned during eval-wav"
+        );
+        assert_eq!(eval_rep.utterance_report.cells.len(), 6);
+        assert!(eval_rep
+            .utterance_report
+            .cells
+            .iter()
+            .any(|c| !c.weights.is_cloud_reference && c.metrics.is_some()));
+        assert!(eval_rep
+            .utterance_report
+            .cells
+            .iter()
+            .any(|c| c.weights.is_cloud_reference && c.metrics.as_ref().unwrap().zero_edit));
+
+        let svg_default = state_dir.join("benchmark-pareto.svg");
+        let html_default = state_dir.join("benchmark-pareto.html");
+        assert_eq!(PathBuf::from(&eval_rep.svg_path), svg_default);
+        assert_eq!(PathBuf::from(&eval_rep.html_path), html_default);
+        let svg_body = std::fs::read_to_string(&svg_default).expect("read Pareto SVG");
+        let html_body = std::fs::read_to_string(&html_default).expect("read Pareto HTML");
+        assert!(svg_body.starts_with("<svg "));
+        assert!(svg_body.contains("Magpie 闭源云端参考轨"));
+        assert!(html_body.contains("<!doctype html>"));
+        assert!(html_body.contains("100% - MER% 上屏准确率"));
+
+        let reopened = DebugCaptureStore::open(cap_dir.clone());
+        let persisted = reopened.find_record(1).expect("persisted utterance #1");
+        assert_eq!(persisted.expected_transcript, "开放时间早上9点至下午5点。");
+        assert_eq!(
+            persisted.last_chart_html_path.as_deref(),
+            Some(html_default.display().to_string().as_str())
+        );
+        assert_eq!(persisted.eval_cells.len(), 6);
+
+        let corpus_dir = state_dir.join("mini-corpus");
+        std::fs::create_dir_all(&corpus_dir).unwrap();
+        std::fs::copy(&rec.wav_path, corpus_dir.join("clip1.wav")).unwrap();
+        let (_, sha) = voxflow_eval::sha256_file(&corpus_dir.join("clip1.wav")).unwrap();
+        save_corpus_manifest(
+            &corpus_dir,
+            &[EvalClipManifestEntry {
+                clip_id: "clip-1".to_owned(),
+                slice: "zh_clean_aishell".to_owned(),
+                source: "local_test".to_owned(),
+                license: "Apache-2.0".to_owned(),
+                commercial_ok: true,
+                audio_relpath: "clip1.wav".to_owned(),
+                audio_sha256: sha,
+                duration_ms: rec.duration_ms,
+                lang: "zh-CN".to_owned(),
+                context_profile: AppContextProfile::ProseDocument,
+                app_name: String::new(),
+                app_id: String::new(),
+                hotwords: Vec::new(),
+                raw_verbatim_ref: None,
+                dictation_polished_ref: "开放时间早上9点至下午5点。".to_owned(),
+                audio_needs_conditioning: false,
+            }],
+            false,
+        )
+        .unwrap();
+
+        let corpus_svg = state_dir.join("corpus-pareto.svg");
+        let corpus_html = state_dir.join("corpus-pareto.html");
+        let corpus_rep = run_linux_eval_corpus(&LinuxEvalCorpusOptions {
+            corpus_dir,
+            max_clips: Some(1),
+            asr_specs: vec!["ncnn-sense-voice-int8".to_owned()],
+            polish_specs: vec!["bypass".to_owned(), "deterministic".to_owned()],
+            magpie_url: None,
+            magpie_key: None,
+            svg_out: Some(corpus_svg.clone()),
+            html_out: Some(corpus_html.clone()),
+            models_dir: Some(models_dir),
+        })
+        .expect("run mini corpus eval");
+        assert_eq!(corpus_rep.corpus_report.clip_count, 1);
+        assert_eq!(corpus_rep.corpus_report.pipelines.len(), 2);
+        assert!(corpus_svg.is_file());
+        assert!(corpus_html.is_file());
+
+        std::env::remove_var(ENV_DEBUG_CAPTURE_DIR);
+        std::env::remove_var(ENV_STATE_DIR);
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn save_feedback_case_and_mock_hf_cli_upload_persist_flac_case_json_and_hf_url() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use voxflow_core::{PolishResult, PolishTierUsed};
+        use voxflow_eval::FeedbackErrorTag;
+        use voxflow_types::{AsrModelSelection, AudioCaptureSourceKind, QwenPolishMode};
+
+        use crate::debug_inspector::{
+            save_and_optional_upload_feedback_case, DebugCaptureStore, LinuxSaveFeedbackOptions,
+            UtteranceCaptureTap,
+        };
+        use crate::ipc::{ENV_DEBUG_CAPTURE_DIR, ENV_EVAL_SET_DIR, ENV_STATE_DIR};
+
+        let _env_guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let state_dir = unique_temp_dir("fb-state");
+        let cap_dir = state_dir.join("debug-captures");
+        let eval_set_dir = state_dir.join("eval-set");
+        std::env::set_var(ENV_STATE_DIR, &state_dir);
+        std::env::set_var(ENV_DEBUG_CAPTURE_DIR, &cap_dir);
+        std::env::set_var(ENV_EVAL_SET_DIR, &eval_set_dir);
+
+        let pcm: Vec<f32> = (0..3_200)
+            .map(|i| 0.3 * ((i as f32) * 0.08).sin())
+            .collect();
+        let mut store = DebugCaptureStore::open(cap_dir.clone());
+        let mut tap = UtteranceCaptureTap::new();
+        tap.arm_session(
+            AudioCaptureSourceKind::LocalMicrophone,
+            "com.todesktop.cursor".to_owned(),
+            AppContextProfile::CodeIde {
+                language_hint: None,
+            },
+            false,
+        );
+        tap.push_pcm(&pcm, SampleRateHz::PCM_16KHZ);
+        tap.seal_asr(
+            AsrModelSelection::NcnnSenseVoiceInt8,
+            "把借口文档推到给特哈布".to_owned(),
+            31,
+        );
+        tap.seal_polish(
+            false,
+            QwenPolishMode::OffDeterministicOnly,
+            &PolishResult {
+                polished_text: "把借口文档推到 GitHub。".to_owned(),
+                tier_used: PolishTierUsed::Tier1DeterministicAst,
+                latency: Millis::new(1),
+                applied_lexicon_terms: Vec::new(),
+                stripped_filler_count: 0,
+                resolved_backtrack: false,
+            },
+        );
+        let done = tap
+            .take_completed(QwenPolishMode::OffDeterministicOnly)
+            .expect("completed capture");
+        let rec = store.record_completed(done).expect("persist capture #1");
+        assert_eq!(rec.utterance_id, 1);
+
+        let mock_hf_log = state_dir.join("mock_hf_args.log");
+        let mock_hf_bin = state_dir.join("mock-hf");
+        let script = format!(
+            "#!/usr/bin/env sh\n\
+             set -eu\n\
+             printf '%s\\n' \"$*\" >> \"{}\"\n\
+             if [ \"$1\" = \"auth\" ] && [ \"$2\" = \"whoami\" ]; then\n\
+               printf '{{\"name\":\"linuxvaultuser\"}}\\n'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"upload\" ]; then\n\
+               test -f \"$3/dsp_in_16k.flac\"\n\
+               test -f \"$3/case.json\"\n\
+               test -f \"$3/metadata.jsonl\"\n\
+               printf 'uploaded %s -> %s\\n' \"$2\" \"$4\"\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+            mock_hf_log.display()
+        );
+        std::fs::write(&mock_hf_bin, script).unwrap();
+        std::fs::set_permissions(&mock_hf_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("VOXFLOW_HF_BIN", &mock_hf_bin);
+
+        let fb_report = save_and_optional_upload_feedback_case(&LinuxSaveFeedbackOptions {
+            target: "1".to_owned(),
+            expected_transcript: Some("把接口文档推到 GitHub。".to_owned()),
+            error_tags: vec![
+                FeedbackErrorTag::Homophone,
+                FeedbackErrorTag::ZhEnCodeSwitch,
+            ],
+            notes: "homophone bug with Bearer sk-secret123456789".to_owned(),
+            include_app_context: false,
+            upload_hf: true,
+            hf_repo: None,
+            eval_set_dir: Some(eval_set_dir.clone()),
+            app_id: None,
+        })
+        .expect("save feedback case and upload via mock VOXFLOW_HF_BIN");
+
+        std::env::remove_var("VOXFLOW_HF_BIN");
+
+        assert_eq!(fb_report.utterance_id, Some(1));
+        assert!(fb_report.saved_case.dsp_audio_path.is_file());
+        let flac_head = std::fs::read(&fb_report.saved_case.dsp_audio_path).unwrap();
+        assert!(flac_head.starts_with(b"fLaC"));
+        assert!(fb_report.saved_case.metadata.app_id.is_empty());
+        assert!(fb_report
+            .saved_case
+            .metadata
+            .notes
+            .contains("[REDACTED_TOKEN]"));
+
+        let hf = fb_report.hf_upload.expect("HfUploadReceipt present");
+        assert_eq!(hf.repo_id, "linuxvaultuser/voxflow-eval-vault");
+        assert_eq!(
+            hf.dataset_url,
+            "https://huggingface.co/datasets/linuxvaultuser/voxflow-eval-vault"
+        );
+        let hf_log_text = std::fs::read_to_string(&mock_hf_log).unwrap();
+        assert!(hf_log_text.contains("auth whoami"));
+        assert!(hf_log_text.contains("--type dataset --private"));
+
+        let reopened = DebugCaptureStore::open(cap_dir);
+        let updated = reopened.find_record(1).expect("reloaded utterance #1");
+        assert_eq!(updated.expected_transcript, "把接口文档推到 GitHub。");
+        assert_eq!(
+            updated.error_tags,
+            vec!["homophone".to_owned(), "zh_en_code_switch".to_owned()]
+        );
+        assert_eq!(
+            updated.saved_case_dir.as_deref(),
+            Some(fb_report.saved_case.case_dir.display().to_string().as_str())
+        );
+        assert_eq!(updated.hf_dataset_url.as_deref(), Some(hf.dataset_url.as_str()));
+
+        std::env::remove_var(ENV_EVAL_SET_DIR);
+        std::env::remove_var(ENV_DEBUG_CAPTURE_DIR);
+        std::env::remove_var(ENV_STATE_DIR);
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
 }

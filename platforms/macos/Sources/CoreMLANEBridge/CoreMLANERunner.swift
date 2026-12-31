@@ -158,20 +158,23 @@ public enum ANEPolishProfile: UInt32, CaseIterable, Sendable, Equatable {
     }
 }
 
-/// Deterministic streaming/final ASR hook executed on `aneSerialQueue` during headless CI stress tests.
+/// Deterministic streaming/final ASR and optional SLM hook executed on `aneSerialQueue` during headless CI stress tests.
 public struct SpeechTranscriberOverride: Sendable {
     public let onPushPCM: @Sendable (_ samples16k: [Float]) -> String
     public let onFinalizeUtterance: @Sendable () -> String
     public let onReset: @Sendable () -> Void
+    public let onPolishSLM: (@Sendable (_ rawText: String, _ backendTag: UInt32, _ profileTag: UInt32, _ selectedText: String) -> String)?
 
     public init(
         onPushPCM: @escaping @Sendable (_ samples16k: [Float]) -> String,
         onFinalizeUtterance: @escaping @Sendable () -> String,
-        onReset: @escaping @Sendable () -> Void = {}
+        onReset: @escaping @Sendable () -> Void = {},
+        onPolishSLM: (@Sendable (_ rawText: String, _ backendTag: UInt32, _ profileTag: UInt32, _ selectedText: String) -> String)? = nil
     ) {
         self.onPushPCM = onPushPCM
         self.onFinalizeUtterance = onFinalizeUtterance
         self.onReset = onReset
+        self.onPolishSLM = onPolishSLM
     }
 }
 
@@ -1986,6 +1989,129 @@ public final class CoreMLANERunner: @unchecked Sendable {
             polishEngineUsed: "Tier-1 Deterministic FastPolish",
             asrLatencyMs: asrLatencyMs,
             polishLatencyMs: polishMs
+        )
+    }
+
+    /// Executes an isolated host ASR pass (`CoreML ANE SenseVoiceSmall-INT8` or `Apple On-Device Speech`) for `VfEvalHostBridgeVTable.transcribe_asr` without mutating active IME session state.
+    public func evaluateHostASRForEval(
+        samples16k: [Float],
+        asrModelTag: UInt32,
+        hotwordsJSON: String = "[]"
+    ) -> Result<(transcript: String, latencyMs: Double), Error> {
+        let clampedASR = asrModelTag <= 6 ? asrModelTag : 0
+        _ = hotwordsJSON
+        let startNs = DispatchTime.now().uptimeNanoseconds
+        let result = evaluateIsolatedASRForDebug(
+            samples16k: samples16k,
+            asrModelRaw: clampedASR
+        )
+        let latencyMs = Double(DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000.0
+        if result.transcript.isEmpty && result.backendUsed.hasSuffix("Unavailable") {
+            return .failure(
+                NSError(
+                    domain: "com.voxflow.coreml.eval",
+                    code: -3,
+                    userInfo: [NSLocalizedDescriptionKey: "\(result.backendUsed) on this host"]
+                )
+            )
+        }
+        return .success((result.transcript.trimmingCharacters(in: .whitespacesAndNewlines), latencyMs))
+    }
+
+    /// Executes an isolated host CoreML ANE Qwen SLM pass (`Qwen3-0.6B-LUT6` or `Qwen3-4B-LUT4`) for `VfEvalHostBridgeVTable.polish_slm` without mutating active IME session state.
+    public func evaluateHostSLMForEval(
+        rawText: String,
+        qwenBackendTag: UInt32,
+        profileTag: UInt32,
+        selectedText: String = ""
+    ) -> Result<(polishedText: String, latencyMs: Double), Error> {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return .success(("", 0.0))
+        }
+        let clampedBackend = qwenBackendTag <= 5 ? qwenBackendTag : 0
+        let startNs = DispatchTime.now().uptimeNanoseconds
+
+        if let customPolish = speechOverride?.onPolishSLM {
+            let out = customPolish(trimmed, clampedBackend, profileTag, selectedText)
+            let latencyMs = Double(DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000.0
+            return .success((out, latencyMs))
+        }
+
+        #if arch(arm64)
+        let allowCoreMLQwen = (speechOverride == nil) || (explicitModelDirectory != nil)
+        if #available(macOS 15.0, *),
+           allowCoreMLQwen,
+           hardwareProfile.supportsTier3SpeculativeSLM,
+           Self.hostHasNeuralEngineComputeDevice
+        {
+            let profile = ANEPolishProfile(rawValue: profileTag) ?? .proseDocument
+            let candidateSpecs = preferredCoreMLQwenSpecs(forBackendRaw: clampedBackend)
+            for spec in candidateSpecs {
+                if let qwenEngine = resolveOrLoadQwenANEEngine(
+                    spec: spec,
+                    blockingForSelectionCommand: true
+                ) {
+                    let (maxTokens, budgetMs) = Self.coreMLQwenLimits(
+                        for: spec,
+                        profile: profile,
+                        isDebugEvaluation: true
+                    )
+                    do {
+                        let rewritten = try qwenEngine.rewrite(
+                            rawText: trimmed,
+                            profile: profile,
+                            selectedText: selectedText,
+                            maxNewTokens: maxTokens,
+                            budgetMillis: budgetMs
+                        )
+                        let latencyMs = Double(DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000.0
+                        return .success((rewritten.text, latencyMs))
+                    } catch {
+                        return .failure(error)
+                    }
+                }
+            }
+        }
+        #endif
+
+        if speechOverride != nil {
+            let deterministic = Self.computeDeterministicFastPolish(
+                rawText: trimmed,
+                profileTag: profileTag,
+                selectedText: selectedText
+            )
+            let latencyMs = Double(DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000.0
+            return .success((deterministic, latencyMs))
+        }
+
+        if clampedBackend == 0 {
+            if let preview = Self.invokeNcnnPolishPreviewFFI(
+                modelsDirectory: ncnnModelsDirectory,
+                rawText: trimmed,
+                profileTag: profileTag,
+                selectedText: selectedText,
+                qwenModeTag: 1,
+                qwenBackendTag: 0
+            ),
+            !preview.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            {
+                let latencyMs = Double(DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000.0
+                return .success((preview.text, latencyMs))
+            }
+            let latencyMs = Double(DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000.0
+            return .success(("", latencyMs))
+        }
+
+        let missingName = (clampedBackend == 3)
+            ? "CoreML ANE · Qwen3-4B-LUT4 (qwen3-4b-ane)"
+            : "CoreML ANE · Qwen3-0.6B-LUT6 (qwen3-0.6b-ane)"
+        return .failure(
+            NSError(
+                domain: "com.voxflow.coreml.eval",
+                code: -3,
+                userInfo: [NSLocalizedDescriptionKey: "\(missingName) bundle is not installed"]
+            )
         )
     }
 

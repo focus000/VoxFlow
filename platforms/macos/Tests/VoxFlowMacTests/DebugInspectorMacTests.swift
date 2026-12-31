@@ -2,11 +2,201 @@ import AppKit
 @testable import CoreMLANEBridge
 import CoreML
 import CryptoKit
+import Darwin
 import Foundation
 import RustCoreBridge
+import SwiftUI
 import Testing
 import VoxFlowFFI
+import os
 @testable import VoxFlowMac
+
+private final class LoopbackMockMagpieServer: @unchecked Sendable {
+    let port: UInt16
+    private let listenFD: Int32
+    private let lock = NSLock()
+    private var closed = false
+    private(set) var helloCalls = 0
+    private(set) var modelsTranscriptionCalls = 0
+    private(set) var modelsChatCalls = 0
+    private(set) var audioTranscriptionCalls = 0
+    private(set) var qwenAudioChatCalls = 0
+    private(set) var chatPolishCalls = 0
+    private(set) var sawValidBearerAuth = true
+
+    var baseURL: String {
+        "http://127.0.0.1:\(port)/v1"
+    }
+
+    init(expectedAPIKey: String = VoxMagpieGatewayConfig.defaultAPIKey) throws {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw NSError(domain: "MockMagpie", code: -1, userInfo: [NSLocalizedDescriptionKey: "socket() failed"])
+        }
+        var yes: Int32 = 1
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(0).bigEndian
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+        let bindRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.bind(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRC == 0, Darwin.listen(fd, 16) == 0 else {
+            Darwin.close(fd)
+            throw NSError(domain: "MockMagpie", code: -2, userInfo: [NSLocalizedDescriptionKey: "bind/listen failed"])
+        }
+
+        var boundAddr = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameRC = withUnsafeMutablePointer(to: &boundAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.getsockname(fd, saPtr, &boundLen)
+            }
+        }
+        guard nameRC == 0 else {
+            Darwin.close(fd)
+            throw NSError(domain: "MockMagpie", code: -3, userInfo: [NSLocalizedDescriptionKey: "getsockname failed"])
+        }
+
+        self.listenFD = fd
+        self.port = UInt16(bigEndian: boundAddr.sin_port)
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.acceptLoop(expectedAPIKey: expectedAPIKey)
+        }
+    }
+
+    deinit {
+        stop()
+    }
+
+    func stop() {
+        lock.lock()
+        let alreadyClosed = closed
+        closed = true
+        lock.unlock()
+        if !alreadyClosed {
+            _ = Darwin.shutdown(listenFD, SHUT_RDWR)
+            _ = Darwin.close(listenFD)
+        }
+    }
+
+    private func acceptLoop(expectedAPIKey: String) {
+        while true {
+            var clientAddr = sockaddr_in()
+            var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let clientFD = withUnsafeMutablePointer(to: &clientAddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                    Darwin.accept(listenFD, saPtr, &clientLen)
+                }
+            }
+            if clientFD < 0 {
+                break
+            }
+            handleClient(fd: clientFD, expectedAPIKey: expectedAPIKey)
+            _ = Darwin.close(clientFD)
+        }
+    }
+
+    private func handleClient(fd: Int32, expectedAPIKey: String) {
+        var tv = timeval(tv_sec: 4, tv_usec: 0)
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var raw = Data()
+        var chunk = [UInt8](repeating: 0, count: 4_096)
+        var headerEndOffset: Int?
+        var contentLength = 0
+        let crlfcrlf = Data([0x0D, 0x0A, 0x0D, 0x0A])
+
+        while true {
+            let n = chunk.withUnsafeMutableBytes { buf in
+                Darwin.read(fd, buf.baseAddress, buf.count)
+            }
+            if n <= 0 {
+                break
+            }
+            raw.append(contentsOf: chunk[0..<n])
+            if headerEndOffset == nil, let sepRange = raw.range(of: crlfcrlf) {
+                headerEndOffset = sepRange.lowerBound
+                let headerText = String(decoding: raw[0..<sepRange.lowerBound], as: UTF8.self)
+                for line in headerText.split(whereSeparator: \.isNewline) {
+                    let parts = line.split(separator: ":", maxSplits: 1)
+                    if parts.count == 2,
+                       parts[0].trimmingCharacters(in: .whitespaces).lowercased() == "content-length"
+                    {
+                        contentLength = Int(parts[1].trimmingCharacters(in: .whitespaces)) ?? 0
+                    }
+                }
+            }
+            if let sep = headerEndOffset, raw.count >= sep + 4 + contentLength {
+                break
+            }
+        }
+
+        let sep = headerEndOffset ?? raw.count
+        let headerString = String(decoding: raw[0..<sep], as: UTF8.self)
+        let requestLine = headerString.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
+        let bodyData = (sep + 4 <= raw.count) ? Data(raw[(sep + 4)..<raw.count]) : Data()
+
+        let expectedBearer = "authorization: bearer \(expectedAPIKey.lowercased())"
+        let hasAuth = headerString.lowercased().contains(expectedBearer)
+
+        let responseBody: String
+        lock.lock()
+        if !hasAuth {
+            sawValidBearerAuth = false
+        }
+        if requestLine.hasPrefix("GET /api/hello ") {
+            helloCalls += 1
+            responseBody = #"{"name":"magpie","version":"0.9.4"}"#
+        } else if requestLine.hasPrefix("GET /v1/models?kind=transcription ") {
+            modelsTranscriptionCalls += 1
+            responseBody = #"{"data":[{"id":"openai/gpt-4o-transcribe","owned_by":"openai"}]}"#
+        } else if requestLine.hasPrefix("GET /v1/models ") {
+            modelsChatCalls += 1
+            responseBody = #"{"data":[{"id":"qwen-cn/qwen3-asr-flash","owned_by":"qwen"},{"id":"google/gemini-2.5-flash","owned_by":"google"},{"id":"openai/gpt-4.1-mini","owned_by":"openai"}]}"#
+        } else if requestLine.hasPrefix("POST /v1/audio/transcriptions ") {
+            let hasRIFF = bodyData.range(of: Data("RIFF".utf8)) != nil
+            if hasRIFF {
+                audioTranscriptionCalls += 1
+            }
+            responseBody = #"{"text":"嗯把借口文档推到给特哈布","language":"zh"}"#
+        } else if requestLine.hasPrefix("POST /v1/chat/completions ") {
+            let bodyStr = String(decoding: bodyData, as: UTF8.self)
+            if bodyStr.contains("qwen-cn/qwen3-asr-flash") && bodyStr.contains("data:audio/wav;base64,") {
+                qwenAudioChatCalls += 1
+                responseBody = #"{"choices":[{"message":{"content":"把接口文档推到 GitHub。"}}]}"#
+            } else {
+                chatPolishCalls += 1
+                responseBody = #"{"choices":[{"message":{"content":"<think>homophone fix</think>把接口文档推到 GitHub。"}}]}"#
+            }
+        } else {
+            responseBody = #"{"error":"not_found"}"#
+        }
+        lock.unlock()
+
+        let bodyUTF8 = Data(responseBody.utf8)
+        let status = hasAuth ? 200 : 401
+        let head = "HTTP/1.1 \(status) OK\r\nContent-Type: application/json\r\nContent-Length: \(bodyUTF8.count)\r\nConnection: close\r\n\r\n"
+        var fullResp = Data(head.utf8)
+        fullResp.append(bodyUTF8)
+        fullResp.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var sent = 0
+            while sent < rawBuf.count {
+                let n = Darwin.write(fd, base.advanced(by: sent), rawBuf.count - sent)
+                if n <= 0 { break }
+                sent += n
+            }
+        }
+    }
+}
 
 @Suite("macOS v0.1.12 Debug Inspector, Qwen3-4B ANE Multi-Chunk Homophone SLM, 7-ASR / 6-SLM Switcher & Atomic Bundle Downloader Tests")
 struct DebugInspectorMacTests {
@@ -1066,5 +1256,597 @@ struct DebugInspectorMacTests {
         let leftoverTempItems = ((try? fm.contentsOfDirectory(at: targetNcnnRoot, includingPropertiesForKeys: nil)) ?? [])
             .filter { $0.lastPathComponent.hasPrefix(".") }
         #expect(leftoverTempItems.isEmpty)
+    }
+
+    @Test("DebugCaptureStore debug_index.json 0600 Atomic Persistence Across Store Reload, v0.1.13 ncnn Fallback Tag, and Base CoreML ANE Manual Retry")
+    @MainActor
+    func debugIndexJsonAtomicPersistenceReloadAndCoreMLManualRetry() async throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory
+            .appendingPathComponent("vf-debug-index-persist-\(UUID().uuidString)", isDirectory: true)
+        let captureDir = tempRoot.appendingPathComponent("captures", isDirectory: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        #expect(DebugCaptureStore.ncnnArchiveFallbackTag == "v0.1.13")
+        #expect(DebugCaptureStore.ncnnArchiveReleaseURL.absoluteString.contains("v0.1.13"))
+        #expect(DebugCaptureStore.ncnnArchiveReleaseURL.lastPathComponent == "voxflow-models-ncnn-v0.1.13.tar.gz")
+
+        let storeA = DebugCaptureStore(storageDirectory: captureDir)
+        let sampleWave: [Float] = (0..<1_600).map { 0.28 * sinf(Float($0) * 0.14) }
+        let beanWave: [Float] = (0..<1_600).map { 0.34 * cosf(Float($0) * 0.19) }
+
+        let rec1 = try #require(
+            storeA.recordUtterance(
+                sessionID: 101,
+                source: .localMicrophone,
+                context: EditorContextSnapshot(
+                    profile: .codeIde,
+                    appName: "Cursor",
+                    appBundleID: "com.todesktop.cursor",
+                    windowTitle: "VoxEvalBridge.swift",
+                    localeIdentifier: "zh-CN",
+                    languageHint: "swift",
+                    cursorBefore: "let repo = ",
+                    cursorAfter: "\n",
+                    isSecureField: false
+                ),
+                pipelineSamples16k: sampleWave,
+                beanRawSamples16k: [],
+                rawTranscript: "嗯把借口文档推到给特哈布",
+                polishedTranscript: "把借口文档推到 GitHub",
+                qwenOutputText: nil,
+                asrModelChoice: .coremlSenseVoiceANE,
+                qwenPolishMode: .auto,
+                qwenBackendChoice: .coremlQwenANE,
+                asrBackendUsed: "CoreML ANE · SenseVoiceSmall-INT8",
+                polishEngineUsed: "Tier-1 Deterministic FastPolish",
+                asrLatencyMs: 14.2,
+                polishLatencyMs: 0.4,
+                beanSession: nil,
+                aneRunner: nil
+            )
+        )
+
+        let rec2 = try #require(
+            storeA.recordUtterance(
+                sessionID: 102,
+                source: .ankerBeanBLE,
+                context: EditorContextSnapshot(
+                    profile: .proseDocument,
+                    appName: "Notes",
+                    appBundleID: "com.apple.Notes",
+                    localeIdentifier: "zh-CN",
+                    isSecureField: false
+                ),
+                pipelineSamples16k: sampleWave,
+                beanRawSamples16k: beanWave,
+                rawTranscript: "今天下午三点发版",
+                polishedTranscript: "今天下午3点发版。",
+                qwenOutputText: "今天下午3点发版。",
+                asrModelChoice: .auto,
+                qwenPolishMode: .forceOn,
+                qwenBackendChoice: .coremlQwen3_4B,
+                asrBackendUsed: "CoreML ANE · SenseVoiceSmall-INT8",
+                polishEngineUsed: "CoreML ANE · Qwen3-4B-LUT4",
+                asrLatencyMs: 15.1,
+                polishLatencyMs: 92.3,
+                beanSession: nil,
+                aneRunner: nil
+            )
+        )
+
+        let liveScore = try VoxEvalBridge.scoreText(
+            VoxScoreTextRequest(
+                hypothesis: rec1.polishedTranscript,
+                expectedRef: "把接口文档推到 GitHub",
+                rawTranscript: rec1.rawTranscript
+            )
+        )
+        #expect(!liveScore.zeroEdit)
+        #expect(liveScore.mer.substitutions == 1)
+
+        storeA.updateGroundTruth(
+            forRecordID: rec1.id,
+            expectedTranscript: "把接口文档推到 GitHub",
+            liveMetrics: liveScore
+        )
+        storeA.toggleErrorTag(VoxFeedbackErrorTag.homophone.rawValue, forRecordID: rec1.id)
+        storeA.toggleErrorTag(VoxFeedbackErrorTag.zhEnCodeSwitch.rawValue, forRecordID: rec1.id)
+        storeA.setIncludeAppContext(true, forRecordID: rec1.id)
+        storeA.setFeedbackNotes("Homophone 借口 -> 接口", forRecordID: rec1.id)
+        storeA.appendComparisonRun(
+            DebugABComparisonRun(
+                wavVariant: .conditionedPipeline,
+                asrModel: .ncnnSenseVoiceInt8,
+                qwenMode: .offDeterministic,
+                qwenBackend: .auto,
+                rawTranscript: "嗯把借口文档推到给特哈布",
+                deterministicText: "把借口文档推到 GitHub",
+                finalText: "把借口文档推到 GitHub",
+                asrBackendUsed: "ncnn · SenseVoiceSmall-INT8",
+                polishEngineUsed: "Tier-1 Deterministic FastPolish",
+                asrLatencyMs: 42.0,
+                polishLatencyMs: 0.3
+            ),
+            toRecordID: rec1.id
+        )
+        storeA.selectedRecordID = rec1.id
+        storeA.persistIndexAtomically()
+
+        let indexURL = storeA.indexFileURL
+        #expect(fm.fileExists(atPath: indexURL.path))
+        let attrs = try fm.attributesOfItem(atPath: indexURL.path)
+        let posixMode = (attrs[.posixPermissions] as? NSNumber)?.uint16Value ?? 0
+        #expect((posixMode & 0o777) == 0o600)
+
+        let reloadedStore = DebugCaptureStore(storageDirectory: captureDir)
+        #expect(reloadedStore.records.count == 2)
+        #expect(reloadedStore.selectedRecordID == rec1.id)
+        let reloadedRec2 = try #require(reloadedStore.records.first(where: { $0.id == rec2.id }))
+        #expect(reloadedRec2.hasBeanRawWav)
+        #expect(fm.fileExists(atPath: reloadedRec2.pipelineWavURL.path))
+
+        let reloadedRec1 = try #require(reloadedStore.records.first(where: { $0.id == rec1.id }))
+        #expect(reloadedRec1.expectedTranscript == "把接口文档推到 GitHub")
+        #expect(reloadedRec1.errorTags == ["homophone", "zh_en_code_switch"])
+        #expect(reloadedRec1.includeAppContext == true)
+        #expect(reloadedRec1.feedbackNotes == "Homophone 借口 -> 接口")
+        #expect(reloadedRec1.liveMetrics?.mer.substitutions == 1)
+        #expect(reloadedRec1.comparisonRuns.count == 1)
+        #expect(reloadedRec1.windowTitle == "VoxEvalBridge.swift")
+        #expect(reloadedRec1.languageHint == "swift")
+
+        let emptyCoreMLDir = tempRoot.appendingPathComponent("coreml-target", isDirectory: true)
+        let preservedSubdir = emptyCoreMLDir.appendingPathComponent("qwen3-4b-ane", isDirectory: true)
+        try fm.createDirectory(at: preservedSubdir, withIntermediateDirectories: true)
+        try Data("keep-4b".utf8).write(to: preservedSubdir.appendingPathComponent("meta.yaml"))
+
+        let runner = CoreMLANERunner(
+            modelDirectory: emptyCoreMLDir,
+            ncnnModelsDirectory: tempRoot.appendingPathComponent("no-ncnn", isDirectory: true),
+            environment: [:]
+        )
+        storeA.refreshModelAvailability(aneRunner: runner)
+        #expect(!storeA.isCoreMLBundleInstalled)
+        #expect(storeA.coremlModelState == .notInstalled)
+
+        let brokenMirrorDir = tempRoot.appendingPathComponent("broken-coreml-mirror", isDirectory: true)
+        try fm.createDirectory(at: brokenMirrorDir, withIntermediateDirectories: true)
+        let retryFailed = await storeA.downloadAndInstallBaseCoreMLModels(
+            aneRunner: runner,
+            mirrorBases: [brokenMirrorDir.absoluteString],
+            destinationDirectory: emptyCoreMLDir
+        )
+        #expect(!retryFailed)
+        if case .failed = storeA.coremlModelState {
+        } else {
+            Issue.record("Expected coremlModelState to report .failed when mirror lacks CoreML files")
+        }
+        #expect(fm.fileExists(atPath: preservedSubdir.appendingPathComponent("meta.yaml").path))
+    }
+
+    @Test("Decoupled Multi-Model Matrix: CoreML ANE (VfEvalHostBridgeVTable) + Real ncnn SenseVoice + Loopback Mock Magpie Gateway -> UtteranceEvalReport + ParetoBenchmarkChart + SVG/HTML Without Mutating Live Dictation Overrides")
+    @MainActor
+    func decoupledMultiModelMatrixCoreMLNcnnAndMockMagpieWithoutMutatingLiveOverrides() async throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory
+            .appendingPathComponent("vf-eval-matrix-\(UUID().uuidString)", isDirectory: true)
+        let suiteName = "com.voxflow.tests.eval-matrix.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        let mockServer = try LoopbackMockMagpieServer(expectedAPIKey: VoxMagpieGatewayConfig.defaultAPIKey)
+        defer {
+            mockServer.stop()
+            try? fm.removeItem(at: tempRoot)
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+
+        defaults.set(true, forKey: "com.voxflow.macos.welcomeCompleted")
+        let repoModels = Self.resolveRepoModelsRoot()
+        let hostAsrCounter = OSAllocatedUnfairLock(initialState: 0)
+        let hostSlmCounter = OSAllocatedUnfairLock(initialState: 0)
+
+        let override = SpeechTranscriberOverride(
+            onPushPCM: { _ in "嗯把借口文档推到给特哈布" },
+            onFinalizeUtterance: {
+                hostAsrCounter.withLock { $0 += 1 }
+                return "嗯把借口文档推到给特哈布"
+            },
+            onPolishSLM: { _, _, _, _ in
+                hostSlmCounter.withLock { $0 += 1 }
+                return "把接口文档推到 GitHub。"
+            }
+        )
+        let runner = CoreMLANERunner(
+            ncnnModelsDirectory: repoModels,
+            speechOverride: override
+        )
+        let coordinator = VoxFlowCoordinator(
+            aneRunner: runner,
+            enableHardwareAudioCapture: false,
+            enableHardwareBluetooth: false,
+            customLexiconURL: tempRoot.appendingPathComponent("lexicon.json"),
+            customBeanStorageDirectory: tempRoot.appendingPathComponent("bean", isDirectory: true),
+            customDebugCaptureDirectory: tempRoot.appendingPathComponent("captures", isDirectory: true),
+            userDefaults: defaults,
+            environment: ["VOXFLOW_DISABLE_AUTO_MODEL_FETCH": "1"]
+        )
+
+        coordinator.debugASRModelChoice = .ncnnZipformerBilingual
+        coordinator.debugQwenPolishMode = .bypassRaw
+        coordinator.debugQwenBackendChoice = .ncnnQwen35_2B
+        await coordinator.drainPendingEvents()
+
+        coordinator.updateMagpieGateway(
+            baseURL: mockServer.baseURL,
+            apiKey: VoxMagpieGatewayConfig.defaultAPIKey
+        )
+        let discovery = try #require(await coordinator.discoverMagpieGatewayModels())
+        #expect(discovery.gatewayName == "magpie")
+        #expect(discovery.gatewayVersion == "0.9.4")
+        #expect(discovery.transcriptionModels.map(\.id) == ["openai/gpt-4o-transcribe"])
+        #expect(discovery.audioChatModels.map(\.id).contains("qwen-cn/qwen3-asr-flash"))
+        #expect(discovery.chatModels.map(\.id).contains("openai/gpt-4.1-mini"))
+
+        let workbenchFile = try #require(coordinator.evalStateDirectory)
+            .appendingPathComponent("debug_workbench.json", isDirectory: false)
+        #expect(fm.fileExists(atPath: workbenchFile.path))
+        let wbPerm = ((try? fm.attributesOfItem(atPath: workbenchFile.path)[.posixPermissions] as? NSNumber)?.uint16Value ?? 0) & 0o777
+        #expect(wbPerm == 0o600)
+
+        var selectedAsrs: [VoxEvalAsrTarget] = [
+            .local(.coremlSenseVoiceANE),
+            .magpie(modelID: "openai/gpt-4o-transcribe"),
+            .magpie(modelID: "qwen-cn/qwen3-asr-flash")
+        ]
+        if let repoModels,
+           fm.fileExists(atPath: repoModels.appendingPathComponent("sense-voice-int8/model.ncnn.bin").path)
+        {
+            selectedAsrs.insert(.local(.ncnnSenseVoiceInt8), at: 1)
+        }
+        coordinator.evalSelectedAsrTargets = selectedAsrs
+        coordinator.evalSelectedPolishTargets = [
+            .bypassRaw,
+            .deterministicFastPolish,
+            .localSlm(.coremlQwenANE),
+            .magpieChat(modelID: "openai/gpt-4.1-mini")
+        ]
+        coordinator.persistEvalWorkbenchConfig()
+
+        var audioSamples: [Float] = (0..<4_800).map { 0.25 * sinf(Float($0) * 0.18) }
+        if let repoModels {
+            let zhWav = repoModels.appendingPathComponent("sense-voice-int8/test_wavs/zh.wav", isDirectory: false)
+            let enWav = repoModels.appendingPathComponent("sense-voice-int8/test_wavs/en.wav", isDirectory: false)
+            if fm.fileExists(atPath: zhWav.path), let loaded = try? DebugCaptureStore.readPCM16Mono16kWAV(from: zhWav) {
+                audioSamples = Array(loaded.prefix(48_000))
+            } else if fm.fileExists(atPath: enWav.path), let loaded = try? DebugCaptureStore.readPCM16Mono16kWAV(from: enWav) {
+                audioSamples = Array(loaded.prefix(48_000))
+            }
+        }
+
+        let captured = try #require(
+            coordinator.debugCaptureStore.recordUtterance(
+                sessionID: 501,
+                source: .ankerBeanBLE,
+                context: EditorContextSnapshot(
+                    profile: .proseDocument,
+                    appName: "Notes",
+                    appBundleID: "com.apple.Notes",
+                    localeIdentifier: "zh-CN",
+                    isSecureField: false
+                ),
+                pipelineSamples16k: audioSamples,
+                beanRawSamples16k: audioSamples,
+                rawTranscript: "嗯把借口文档推到给特哈布",
+                polishedTranscript: "把借口文档推到 GitHub。",
+                qwenOutputText: nil,
+                asrModelChoice: .auto,
+                qwenPolishMode: .auto,
+                qwenBackendChoice: .auto,
+                asrBackendUsed: "CoreML ANE · SenseVoiceSmall-INT8",
+                polishEngineUsed: "Tier-1 Deterministic FastPolish",
+                asrLatencyMs: 12.0,
+                polishLatencyMs: 0.4,
+                beanSession: nil,
+                aneRunner: runner
+            )
+        )
+        coordinator.updateExpectedTranscript(for: captured.id, expectedTranscript: "把接口文档推到 GitHub。")
+
+        let beanRawReport = try #require(
+            await coordinator.runMultiModelEvalOnRecord(captured.id, wavVariant: .ankerBeanRaw)
+        )
+        #expect(beanRawReport.conditionedAudio == true)
+        #expect(beanRawReport.cells.count == selectedAsrs.count * 4)
+
+        let hostCallsBeforePipeline = hostAsrCounter.withLock { $0 }
+        #expect(hostCallsBeforePipeline == 1)
+        #expect(hostSlmCounter.withLock { $0 } == selectedAsrs.count)
+
+        let pipelineReport = try #require(
+            await coordinator.runMultiModelEvalOnRecord(captured.id, wavVariant: .conditionedPipeline)
+        )
+        #expect(pipelineReport.conditionedAudio == false)
+        #expect(hostAsrCounter.withLock { $0 } == 2)
+        #expect(mockServer.sawValidBearerAuth)
+        #expect(mockServer.helloCalls >= 1)
+        #expect(mockServer.modelsTranscriptionCalls >= 1)
+        #expect(mockServer.modelsChatCalls >= 1)
+        #expect(mockServer.audioTranscriptionCalls == 2)
+        #expect(mockServer.qwenAudioChatCalls == 2)
+        #expect(mockServer.chatPolishCalls == selectedAsrs.count * 2)
+
+        let aneSlmCell = try #require(
+            pipelineReport.cells.first {
+                $0.asrTarget == .local(.coremlSenseVoiceANE) && $0.polishTarget == .localSlm(.coremlQwenANE)
+            }
+        )
+        #expect(aneSlmCell.polishedTranscript == "把接口文档推到 GitHub。")
+        #expect(aneSlmCell.metrics?.zeroEdit == true)
+        #expect(aneSlmCell.metrics?.mer.accuracyPct == 100.0)
+        #expect(!aneSlmCell.weights.isCloudReference)
+        #expect((aneSlmCell.weights.totalWeightBytes ?? 0) > 200_000_000)
+
+        let magpieCell = try #require(
+            pipelineReport.cells.first {
+                $0.asrTarget == .magpie(modelID: "openai/gpt-4o-transcribe")
+                    && $0.polishTarget == .magpieChat(modelID: "openai/gpt-4.1-mini")
+            }
+        )
+        #expect(magpieCell.weights.isCloudReference)
+        #expect(magpieCell.weights.totalWeightBytes == nil)
+        #expect(magpieCell.metrics?.zeroEdit == true)
+
+        let chart = try #require(coordinator.latestParetoChart)
+        #expect(!chart.localPoints.isEmpty)
+        #expect(!chart.cloudRefs.isEmpty)
+        #expect(!chart.paretoAccuracyIDs.isEmpty)
+
+        let exportDir = tempRoot.appendingPathComponent("exports", isDirectory: true)
+        let exported = try coordinator.exportParetoChartArtifacts(
+            for: chart,
+            outputDirectory: exportDir,
+            openHTMLInBrowser: false
+        )
+        let svgText = try String(contentsOf: exported.svgURL, encoding: .utf8)
+        let htmlText = try String(contentsOf: exported.htmlURL, encoding: .utf8)
+        #expect(svgText.hasPrefix("<svg "))
+        #expect(svgText.contains("Magpie 闭源云端参考轨"))
+        #expect(htmlText.contains("<!doctype html>"))
+        #expect(htmlText.contains("100% - MER% 上屏准确率"))
+        #expect(htmlText.contains("Zero-Edit 整句免改率"))
+        #expect(htmlText.contains("100% - Verbatim 逐字准确率"))
+
+        let bypassBeforeRescore = try #require(
+            pipelineReport.cells.first {
+                $0.asrTarget == .local(.coremlSenseVoiceANE) && $0.polishTarget == .bypassRaw
+            }
+        )
+        #expect(bypassBeforeRescore.metrics?.zeroEdit == false)
+
+        coordinator.updateExpectedTranscript(for: captured.id, expectedTranscript: "把借口文档推到 GitHub。")
+        let rescoredRecord = try #require(coordinator.debugCaptureStore.records.first(where: { $0.id == captured.id }))
+        #expect(rescoredRecord.liveMetrics?.zeroEdit == true)
+        let rescoredAneCell = try #require(
+            rescoredRecord.evalMatrixReport?.cells.first {
+                $0.asrTarget == .local(.coremlSenseVoiceANE) && $0.polishTarget == .localSlm(.coremlQwenANE)
+            }
+        )
+        #expect(rescoredAneCell.metrics?.zeroEdit == false)
+        #expect(rescoredAneCell.metrics?.mer.substitutions == 1)
+
+        coordinator.updateExpectedTranscript(for: captured.id, expectedTranscript: "嗯把借口文档推到给特哈布")
+        let secondRescored = try #require(coordinator.debugCaptureStore.records.first(where: { $0.id == captured.id }))
+        let rescoredBypassCell = try #require(
+            secondRescored.evalMatrixReport?.cells.first {
+                $0.asrTarget == .local(.coremlSenseVoiceANE) && $0.polishTarget == .bypassRaw
+            }
+        )
+        #expect(rescoredBypassCell.metrics?.zeroEdit == true)
+
+        #expect(coordinator.debugASRModelChoice == .ncnnZipformerBilingual)
+        #expect(coordinator.debugQwenPolishMode == .bypassRaw)
+        #expect(coordinator.debugQwenBackendChoice == .ncnnQwen35_2B)
+        #expect(runner.asrModelOverrideRaw == DebugASRModelChoice.ncnnZipformerBilingual.rawValue)
+        #expect(runner.qwenPolishModeRaw == DebugQwenPolishMode.bypassRaw.rawValue)
+        #expect(runner.qwenBackendOverrideRaw == DebugQwenBackendChoice.ncnnQwen35_2B.rawValue)
+
+        let inspectorHosting = NSHostingView(rootView: DebugInspectorView(coordinator: coordinator))
+        inspectorHosting.frame = NSRect(x: 0, y: 0, width: 1_040, height: 920)
+        inspectorHosting.layoutSubtreeIfNeeded()
+        #expect(inspectorHosting.bounds.width == 1_040)
+    }
+
+    @Test("Feedback Save to Local Eval Set (Lossless FLAC + Redacted case.json), Saved Eval Set Corpus Run, isSecureField Hard Block, and VOXFLOW_HF_BIN hf upload Roundtrip")
+    @MainActor
+    func feedbackSaveLosslessFlacRedactionSecureBlockAndMockHfCliUploadRoundtrip() async throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory
+            .appendingPathComponent("vf-feedback-hf-\(UUID().uuidString)", isDirectory: true)
+        let suiteName = "com.voxflow.tests.feedback-hf.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        let priorHfBin = getenv("VOXFLOW_HF_BIN").map { String(cString: $0) }
+        defer {
+            if let priorHfBin {
+                setenv("VOXFLOW_HF_BIN", priorHfBin, 1)
+            } else {
+                unsetenv("VOXFLOW_HF_BIN")
+            }
+            try? fm.removeItem(at: tempRoot)
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+
+        defaults.set(true, forKey: "com.voxflow.macos.welcomeCompleted")
+
+        let forbiddenEvalDir = tempRoot.appendingPathComponent("secure-must-not-exist", isDirectory: true)
+        var threwSecureError = false
+        do {
+            _ = try VoxEvalBridge.saveFeedbackCase(
+                VoxSaveEvalCaseRequest(
+                    evalSetDir: forbiddenEvalDir.path,
+                    caseID: "forbidden-secure-case",
+                    isSecureField: true,
+                    includeAppContext: true,
+                    dspPcm16k: [0.1, -0.1, 0.2, -0.2],
+                    rawTranscript: "hunter2",
+                    polishedOutput: "hunter2",
+                    expectedExact: "hunter2"
+                )
+            )
+        } catch let err as VoxCoreFFIError {
+            threwSecureError = (err.status == .invalidValue)
+        }
+        #expect(threwSecureError)
+        #expect(!fm.fileExists(atPath: forbiddenEvalDir.path))
+
+        let runner = CoreMLANERunner(
+            speechOverride: SpeechTranscriberOverride(
+                onPushPCM: { _ in "嗯把借口文档推到给特哈布" },
+                onFinalizeUtterance: { "嗯把借口文档推到给特哈布" }
+            )
+        )
+        let coordinator = VoxFlowCoordinator(
+            aneRunner: runner,
+            enableHardwareAudioCapture: false,
+            enableHardwareBluetooth: false,
+            customLexiconURL: tempRoot.appendingPathComponent("lexicon.json"),
+            customBeanStorageDirectory: tempRoot.appendingPathComponent("bean", isDirectory: true),
+            customDebugCaptureDirectory: tempRoot.appendingPathComponent("captures", isDirectory: true),
+            userDefaults: defaults,
+            environment: ["VOXFLOW_DISABLE_AUTO_MODEL_FETCH": "1"]
+        )
+
+        let homePath = ProcessInfo.processInfo.environment["HOME"] ?? "/Users/tester"
+        let pcmWave: [Float] = (0..<4_000).map { 0.31 * sinf(Float($0) * 0.15) }
+        let beanWave: [Float] = (0..<4_000).map { 0.27 * cosf(Float($0) * 0.13) }
+
+        let rec = try #require(
+            coordinator.debugCaptureStore.recordUtterance(
+                sessionID: 777,
+                source: .ankerBeanBLE,
+                context: EditorContextSnapshot(
+                    profile: .codeIde,
+                    appName: "Cursor",
+                    appBundleID: "com.todesktop.cursor",
+                    windowTitle: "\(homePath)/secret-repo/main.swift",
+                    localeIdentifier: "zh-CN",
+                    languageHint: "swift",
+                    cursorBefore: "Authorization: Bearer sk-proj-1234567890abcdef",
+                    cursorAfter: ";",
+                    isSecureField: false
+                ),
+                pipelineSamples16k: pcmWave,
+                beanRawSamples16k: beanWave,
+                rawTranscript: "嗯把借口文档推到给特哈布",
+                polishedTranscript: "把借口文档推到 GitHub。",
+                qwenOutputText: nil,
+                asrModelChoice: .coremlSenseVoiceANE,
+                qwenPolishMode: .auto,
+                qwenBackendChoice: .auto,
+                asrBackendUsed: "CoreML ANE · SenseVoiceSmall-INT8",
+                polishEngineUsed: "Tier-1 Deterministic FastPolish",
+                asrLatencyMs: 13.4,
+                polishLatencyMs: 0.5,
+                beanSession: nil,
+                aneRunner: runner
+            )
+        )
+
+        coordinator.updateExpectedTranscript(for: rec.id, expectedTranscript: "把接口文档推到 GitHub。")
+        coordinator.debugCaptureStore.toggleErrorTag(VoxFeedbackErrorTag.homophone.rawValue, forRecordID: rec.id)
+        coordinator.debugCaptureStore.toggleErrorTag(VoxFeedbackErrorTag.techTerm.rawValue, forRecordID: rec.id)
+        coordinator.debugCaptureStore.setFeedbackNotes(
+            "Observed in \(homePath)/notes.md with Bearer sk-secret987654321",
+            forRecordID: rec.id
+        )
+        coordinator.debugCaptureStore.setIncludeAppContext(false, forRecordID: rec.id)
+
+        let savedNoCtx = try #require(
+            await coordinator.saveFeedbackCaseForRecord(rec.id, explicitCaseID: "case-no-ctx-777")
+        )
+        let flacData = try Data(contentsOf: URL(fileURLWithPath: savedNoCtx.dspAudioPath))
+        #expect(flacData.starts(with: Data("fLaC".utf8)))
+        #expect(savedNoCtx.rawMicAudioPath != nil)
+        #expect(savedNoCtx.metadata.appName.isEmpty)
+        #expect(savedNoCtx.metadata.windowTitle.isEmpty)
+        #expect(savedNoCtx.metadata.cursorBefore.isEmpty)
+        #expect(!savedNoCtx.metadata.notes.contains("sk-secret987654321"))
+        #expect(savedNoCtx.metadata.notes.contains("[REDACTED_TOKEN]"))
+        #expect(!savedNoCtx.metadata.notes.contains(homePath))
+
+        coordinator.debugCaptureStore.setIncludeAppContext(true, forRecordID: rec.id)
+        let savedWithCtx = try #require(
+            await coordinator.saveFeedbackCaseForRecord(rec.id, explicitCaseID: "case-with-ctx-777")
+        )
+        #expect(savedWithCtx.metadata.appName == "Cursor")
+        #expect(!savedWithCtx.metadata.windowTitle.contains(homePath))
+        #expect(savedWithCtx.metadata.cursorBefore.contains("[REDACTED_TOKEN]"))
+        #expect(!savedWithCtx.metadata.cursorBefore.contains("sk-proj-1234567890abcdef"))
+
+        let listedCases = try VoxEvalBridge.listSavedFeedbackCases(evalSetDirectory: coordinator.evalSetDirectory)
+        #expect(listedCases.count == 2)
+
+        coordinator.evalSelectedAsrTargets = [.local(.coremlSenseVoiceANE)]
+        coordinator.evalSelectedPolishTargets = [.deterministicFastPolish]
+        let corpusReport = try #require(await coordinator.runMultiModelEvalOnSavedEvalSet())
+        #expect(corpusReport.clipCount == 2)
+        #expect(corpusReport.pipelines.count == 1)
+
+        let hfLogFile = tempRoot.appendingPathComponent("hf-cli-invocations.log", isDirectory: false)
+        let mockHfScript = tempRoot.appendingPathComponent("mock-hf", isDirectory: false)
+        let scriptText = """
+        #!/bin/sh
+        echo "$@" >> "\(hfLogFile.path)"
+        if [ "$1" = "auth" ] && [ "$2" = "whoami" ]; then
+          echo '{"user":"voxtester"}'
+          exit 0
+        fi
+        if [ "$1" = "upload" ]; then
+          STAGE_DIR="$3"
+          if [ ! -f "$STAGE_DIR/case.json" ] || [ ! -f "$STAGE_DIR/metadata.jsonl" ] || [ ! -f "$STAGE_DIR/dsp_in_16k.flac" ]; then
+            echo "missing staged case artifacts" >&2
+            exit 2
+          fi
+          exit 0
+        fi
+        exit 1
+        """
+        try Data(scriptText.utf8).write(to: mockHfScript)
+        _ = Darwin.chmod(mockHfScript.path, mode_t(0o755))
+        setenv("VOXFLOW_HF_BIN", mockHfScript.path, 1)
+
+        let uploadReceipt = try #require(
+            await coordinator.uploadFeedbackCaseToHuggingFaceForRecord(rec.id)
+        )
+        #expect(uploadReceipt.repoID == "voxtester/voxflow-eval-vault")
+        #expect(uploadReceipt.datasetURL == "https://huggingface.co/datasets/voxtester/voxflow-eval-vault")
+        #expect(uploadReceipt.remotePath == "cases/case-with-ctx-777")
+
+        let cliLog = try String(contentsOf: hfLogFile, encoding: .utf8)
+        #expect(cliLog.contains("auth whoami"))
+        #expect(cliLog.contains("upload voxtester/voxflow-eval-vault"))
+        #expect(cliLog.contains("--type dataset --private"))
+
+        let persistedReload = DebugCaptureStore(storageDirectory: coordinator.debugCaptureStore.storageDirectory)
+        let persistedRec = try #require(persistedReload.records.first(where: { $0.id == rec.id }))
+        #expect(persistedRec.savedCaseDir == savedWithCtx.caseDir)
+        #expect(persistedRec.hfDatasetUrl == "https://huggingface.co/datasets/voxtester/voxflow-eval-vault")
+
+        coordinator.debugCaptureStore.applySecureFieldShield(
+            isSecureField: true,
+            beanSession: coordinator.beanSession,
+            aneRunner: runner
+        )
+        #expect(coordinator.isFeedbackBlockedBySecureShield(for: rec))
+        let blockedSave = await coordinator.saveFeedbackCaseForRecord(rec.id, explicitCaseID: "must-not-save-under-shield")
+        #expect(blockedSave == nil)
+        let blockedUpload = await coordinator.uploadFeedbackCaseToHuggingFaceForRecord(rec.id)
+        #expect(blockedUpload == nil)
+        #expect(
+            !fm.fileExists(
+                atPath: coordinator.evalSetDirectory
+                    .appendingPathComponent("user_cases/must-not-save-under-shield")
+                    .path
+            )
+        )
     }
 }

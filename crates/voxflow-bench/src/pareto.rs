@@ -273,6 +273,11 @@ pub fn run_pareto_bench(warm_trials: usize) -> VoxResult<ParetoBenchReport> {
     let homophone_prompt = "嗯帮我看一下这个磨型的笑果和借口文档";
     for (backend, expect_homophone, lim) in [
         (
+            QwenBackendSelection::NcnnQwen35_4bInt8,
+            true,
+            "4.80 GiB Qwen3.5-4B INT8 GatedDeltaNet + Attention hybrid token decode (DRAM memory bandwidth bound)",
+        ),
+        (
             QwenBackendSelection::NcnnQwen35_2bInt8,
             true,
             "1.46 GiB Qwen3.5-2B INT8 GatedDeltaNet + Attention hybrid token decode (DRAM memory bandwidth bound)",

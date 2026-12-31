@@ -33,11 +33,12 @@ public struct DebugInspectorView: View {
                 headerBar(palette: p)
                 modelAndQwenSection(bindableCoordinator: bindableCoordinator, palette: p)
                 telemetryRow(palette: p)
+                multiModelEvalAndParetoSection(bindableCoordinator: bindableCoordinator, palette: p)
                 capturedRecordingsLabSection(bindableStore: bindableStore, palette: p)
             }
             .padding(18)
         }
-        .frame(minWidth: 880, minHeight: 660)
+        .frame(minWidth: 920, minHeight: 720)
         .background(p.surfaceCompanion.swiftUIColor)
         .onAppear {
             coordinator.refreshDebugTelemetry()
@@ -117,18 +118,31 @@ public struct DebugInspectorView: View {
 
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("Model & Qwen SLM Controls")
+                Text("Live Dictation Overrides · Model & Qwen SLM Controls")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(p.inkPrimary.swiftUIColor)
 
                 Spacer()
 
                 statusBadge(
-                    text: store.isCoreMLBundleInstalled ? "CoreML ANE Ready" : "CoreML Bundle Missing",
-                    foreground: store.isCoreMLBundleInstalled ? p.signalOk : p.signalLocked,
-                    background: store.isCoreMLBundleInstalled ? p.signalOkSoft : p.signalLockedSoft,
-                    border: store.isCoreMLBundleInstalled ? p.signalOk : p.signalLocked
+                    text: store.coremlModelState.statusLabel,
+                    foreground: store.isCoreMLBundleInstalled ? p.signalOk : (store.coremlModelState.isDownloading ? p.signalPolish : p.signalLocked),
+                    background: store.isCoreMLBundleInstalled ? p.signalOkSoft : (store.coremlModelState.isDownloading ? p.signalPolishSoft : p.signalLockedSoft),
+                    border: store.isCoreMLBundleInstalled ? p.signalOk : (store.coremlModelState.isDownloading ? p.signalPolish : p.signalLocked)
                 )
+
+                if !store.isCoreMLBundleInstalled {
+                    let isRetry: Bool = {
+                        if case .failed = store.coremlModelState { return true }
+                        return false
+                    }()
+                    Button(store.coremlModelState.isDownloading ? "Downloading CoreML…" : (isRetry ? "Retry CoreML ANE" : "Download CoreML ANE")) {
+                        coordinator.downloadBaseCoreMLModelsFromUI()
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+                    .disabled(store.coremlModelState.isDownloading)
+                }
 
                 statusBadge(
                     text: store.ncnnModelState.statusLabel,
@@ -560,6 +574,15 @@ public struct DebugInspectorView: View {
 
                     Spacer()
 
+                    if let liveMetrics = record.liveMetrics {
+                        statusBadge(
+                            text: liveMetrics.zeroEdit ? "ZERO-EDIT" : String(format: "%.0f%%", liveMetrics.mer.accuracyPct),
+                            foreground: liveMetrics.zeroEdit ? p.signalOk : p.signalPolish,
+                            background: liveMetrics.zeroEdit ? p.signalOkSoft : p.signalPolishSoft,
+                            border: liveMetrics.zeroEdit ? p.signalOk : p.signalPolish
+                        )
+                    }
+
                     Text(String(format: "%.2fs · %.0fms", record.durationSeconds, record.totalLatencyMs))
                         .font(.system(size: 10, weight: .medium).monospacedDigit())
                         .foregroundStyle(p.inkSecondary.swiftUIColor)
@@ -659,7 +682,7 @@ public struct DebugInspectorView: View {
             }
 
             HStack(spacing: 8) {
-                Text("A/B Lab Target: \(coordinator.debugASRModelChoice.shortBadge) + \(coordinator.debugQwenPolishMode.shortBadge) (\(coordinator.debugQwenBackendChoice.shortBadge))")
+                Text("Live Override A/B Target: \(coordinator.debugASRModelChoice.shortBadge) + \(coordinator.debugQwenPolishMode.shortBadge) (\(coordinator.debugQwenBackendChoice.shortBadge))")
                     .font(.system(size: AppleDesignTokens.microFontSizePt, weight: .medium))
                     .foregroundStyle(p.inkSecondary.swiftUIColor)
 
@@ -685,7 +708,20 @@ public struct DebugInspectorView: View {
                 .controlSize(.small)
                 .buttonStyle(.bordered)
                 .disabled(store.isReevaluatingRecord)
+
+                Button(coordinator.isRunningEvalMatrix ? "Running Matrix…" : "Run Multi-Model Matrix (\(coordinator.evalSelectedAsrTargets.count)x\(coordinator.evalSelectedPolishTargets.count))") {
+                    Task {
+                        _ = await coordinator.runMultiModelEvalOnRecord(record.id)
+                    }
+                }
+                .font(.system(size: AppleDesignTokens.microFontSizePt, weight: .semibold).monospacedDigit())
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+                .tint(p.signalRec.swiftUIColor)
+                .disabled(coordinator.isRunningEvalMatrix)
             }
+
+            feedbackAndGroundTruthCard(record: record, palette: p)
 
             if !record.comparisonRuns.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
@@ -977,5 +1013,712 @@ public struct DebugInspectorView: View {
     private func formatBattery(_ pct: Int?, charging: Bool) -> String {
         guard let pct else { return "N/A" }
         return charging ? "\(pct)% (Chg)" : "\(pct)%"
+    }
+
+    @ViewBuilder
+    private func multiModelEvalAndParetoSection(
+        bindableCoordinator: VoxFlowCoordinator,
+        palette p: VoxResolvedPalette
+    ) -> some View {
+        @Bindable var coord = bindableCoordinator
+        let selectedRecord = coordinator.debugCaptureStore.selectedRecord
+        let matrixCount = coordinator.evalSelectedAsrTargets.count * coordinator.evalSelectedPolishTargets.count
+        let localAsrChoices: [DebugASRModelChoice] = [
+            .coremlSenseVoiceANE,
+            .ncnnSenseVoiceInt8,
+            .ncnnZipformerBilingual,
+            .ncnnQwen3Asr0_6B,
+            .ncnnQwen3Asr1_7B,
+            .appleOnDeviceSpeech
+        ]
+        let localSlmBackends: [DebugQwenBackendChoice] = [
+            .coremlQwenANE,
+            .coremlQwen3_4B,
+            .ncnnQwenInt8,
+            .ncnnQwen35_2B,
+            .ncnnQwen35_4B
+        ]
+        let magpiePresets: [(label: String, id: String, isAsr: Bool)] = [
+            ("gpt-4o-transcribe", "openai/gpt-4o-transcribe", true),
+            ("qwen3-asr-flash", "qwen-cn/qwen3-asr-flash", true),
+            ("gemini-2.5-flash", "google/gemini-2.5-flash", true),
+            ("doubao-seed-asr-2.0", "volcengine/doubao-seed-asr-2.0", true),
+            ("gpt-4.1-mini (Polish)", "openai/gpt-4.1-mini", false)
+        ]
+
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Text("Multi-Model Eval & Pareto Benchmark")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(p.inkPrimary.swiftUIColor)
+
+                statusBadge(
+                    text: "DECOUPLED FROM LIVE IME",
+                    foreground: p.signalPolish,
+                    background: p.signalPolishSoft,
+                    border: p.signalPolish
+                )
+
+                statusBadge(
+                    text: "\(coordinator.evalSelectedAsrTargets.count) ASR x \(coordinator.evalSelectedPolishTargets.count) POLISH = \(matrixCount) CELLS",
+                    foreground: p.inkSecondary,
+                    background: p.surfaceCompanion,
+                    border: p.borderHairline
+                )
+
+                Spacer()
+
+                Picker("Eval WAV Source", selection: $coord.evalWavVariant) {
+                    Text(DebugWavVariant.conditionedPipeline.rawValue).tag(DebugWavVariant.conditionedPipeline)
+                    Text(DebugWavVariant.ankerBeanRaw.rawValue).tag(DebugWavVariant.ankerBeanRaw)
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(width: 195)
+
+                Button(coordinator.isRunningEvalMatrix ? "Running…" : "Run Saved Eval Set") {
+                    Task {
+                        _ = await coordinator.runMultiModelEvalOnSavedEvalSet()
+                    }
+                }
+                .controlSize(.small)
+                .buttonStyle(.bordered)
+                .disabled(coordinator.isRunningEvalMatrix)
+
+                Button(coordinator.isRunningEvalMatrix ? "Evaluating Matrix…" : "Run Selected Utterance") {
+                    guard let rec = selectedRecord else { return }
+                    Task {
+                        _ = await coordinator.runMultiModelEvalOnRecord(rec.id, wavVariant: coordinator.evalWavVariant)
+                    }
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+                .tint(p.signalRec.swiftUIColor)
+                .disabled(coordinator.isRunningEvalMatrix || selectedRecord == nil)
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Text("Magpie Gateway")
+                        .font(.system(size: AppleDesignTokens.microFontSizePt, weight: .semibold))
+                        .foregroundStyle(p.inkSecondary.swiftUIColor)
+
+                    TextField(
+                        VoxMagpieGatewayConfig.defaultBaseURL,
+                        text: Binding(
+                            get: { coordinator.evalWorkbenchConfig.magpie.baseURL },
+                            set: { coordinator.updateMagpieGateway(baseURL: $0, apiKey: coordinator.evalWorkbenchConfig.magpie.apiKey) }
+                        )
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: AppleDesignTokens.microFontSizePt).monospacedDigit())
+                    .frame(minWidth: 210)
+
+                    SecureField(
+                        VoxMagpieGatewayConfig.defaultAPIKey,
+                        text: Binding(
+                            get: { coordinator.evalWorkbenchConfig.magpie.apiKey },
+                            set: { coordinator.updateMagpieGateway(baseURL: coordinator.evalWorkbenchConfig.magpie.baseURL, apiKey: $0) }
+                        )
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: AppleDesignTokens.microFontSizePt))
+                    .frame(width: 140)
+
+                    Button(coordinator.isDiscoveringMagpie ? "Discovering…" : "Discover Models") {
+                        Task {
+                            _ = await coordinator.discoverMagpieGatewayModels()
+                        }
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+                    .disabled(coordinator.isDiscoveringMagpie)
+
+                    Divider()
+                        .frame(height: 18)
+
+                    TextField("provider/model-id", text: $coord.magpieQuickAddModelID)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: AppleDesignTokens.microFontSizePt))
+                        .frame(minWidth: 150)
+
+                    Button("+ ASR") {
+                        let draft = coordinator.magpieQuickAddModelID
+                        coordinator.addMagpieAsrModel(draft)
+                        coordinator.magpieQuickAddModelID = ""
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+                    .disabled(coordinator.magpieQuickAddModelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    Button("+ Polish") {
+                        let draft = coordinator.magpieQuickAddModelID
+                        coordinator.addMagpiePolishModel(draft)
+                        coordinator.magpieQuickAddModelID = ""
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+                    .disabled(coordinator.magpieQuickAddModelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        Text("Quick-Add Magpie:")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(p.inkSecondary.swiftUIColor)
+
+                        ForEach(magpiePresets, id: \.id) { preset in
+                            Button("+ \(preset.label)") {
+                                if preset.isAsr {
+                                    coordinator.addMagpieAsrModel(preset.id)
+                                } else {
+                                    coordinator.addMagpiePolishModel(preset.id)
+                                }
+                            }
+                            .font(.system(size: 10, weight: .medium))
+                            .controlSize(.mini)
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                }
+            }
+            .padding(10)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(p.surfaceCompanion.swiftUIColor)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(p.borderHairline.swiftUIColor, lineWidth: 1)
+            )
+
+            HStack(alignment: .top, spacing: 14) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("ASR Targets (Local Pareto + Magpie Remote)")
+                        .font(.system(size: AppleDesignTokens.microFontSizePt, weight: .semibold))
+                        .foregroundStyle(p.inkSecondary.swiftUIColor)
+
+                    ForEach(localAsrChoices, id: \.self) { choice in
+                        let target = VoxEvalAsrTarget.local(choice)
+                        evalTargetCheckboxRow(
+                            title: target.displayLabel,
+                            badge: choice == .coremlSenseVoiceANE ? "ANE" : (choice == .appleOnDeviceSpeech ? "OS" : "ncnn"),
+                            isSelected: coordinator.isEvalAsrTargetSelected(target),
+                            isCloud: false,
+                            palette: p
+                        ) {
+                            coordinator.toggleEvalAsrTarget(target)
+                        }
+                    }
+
+                    ForEach(coordinator.availableMagpieAsrModelIDs, id: \.self) { modelID in
+                        let target = VoxEvalAsrTarget.magpie(modelID: modelID)
+                        evalTargetCheckboxRow(
+                            title: target.displayLabel,
+                            badge: "MAGPIE",
+                            isSelected: coordinator.isEvalAsrTargetSelected(target),
+                            isCloud: true,
+                            palette: p
+                        ) {
+                            coordinator.toggleEvalAsrTarget(target)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Polish & SLM Targets (Bypass / FastPolish / Local SLM / Magpie)")
+                        .font(.system(size: AppleDesignTokens.microFontSizePt, weight: .semibold))
+                        .foregroundStyle(p.inkSecondary.swiftUIColor)
+
+                    evalTargetCheckboxRow(
+                        title: VoxEvalPolishTarget.bypassRaw.displayLabel,
+                        badge: "0 MB",
+                        isSelected: coordinator.isEvalPolishTargetSelected(.bypassRaw),
+                        isCloud: false,
+                        palette: p
+                    ) {
+                        coordinator.toggleEvalPolishTarget(.bypassRaw)
+                    }
+
+                    evalTargetCheckboxRow(
+                        title: VoxEvalPolishTarget.deterministicFastPolish.displayLabel,
+                        badge: "<1 ms",
+                        isSelected: coordinator.isEvalPolishTargetSelected(.deterministicFastPolish),
+                        isCloud: false,
+                        palette: p
+                    ) {
+                        coordinator.toggleEvalPolishTarget(.deterministicFastPolish)
+                    }
+
+                    ForEach(localSlmBackends, id: \.self) { backend in
+                        let target = VoxEvalPolishTarget.localSlm(backend)
+                        evalTargetCheckboxRow(
+                            title: target.displayLabel,
+                            badge: (backend == .coremlQwenANE || backend == .coremlQwen3_4B) ? "ANE" : "ncnn",
+                            isSelected: coordinator.isEvalPolishTargetSelected(target),
+                            isCloud: false,
+                            palette: p
+                        ) {
+                            coordinator.toggleEvalPolishTarget(target)
+                        }
+                    }
+
+                    ForEach(coordinator.availableMagpiePolishModelIDs, id: \.self) { modelID in
+                        let target = VoxEvalPolishTarget.magpieChat(modelID: modelID)
+                        evalTargetCheckboxRow(
+                            title: target.displayLabel,
+                            badge: "MAGPIE",
+                            isSelected: coordinator.isEvalPolishTargetSelected(target),
+                            isCloud: true,
+                            palette: p
+                        ) {
+                            coordinator.toggleEvalPolishTarget(target)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            if let err = coordinator.evalErrorBanner, !err.isEmpty {
+                Text(err)
+                    .font(.system(size: AppleDesignTokens.microFontSizePt, weight: .medium))
+                    .foregroundStyle(p.signalRec.swiftUIColor)
+            } else if let msg = coordinator.evalStatusBanner, !msg.isEmpty {
+                Text(msg)
+                    .font(.system(size: AppleDesignTokens.microFontSizePt, weight: .medium).monospacedDigit())
+                    .foregroundStyle(p.signalOk.swiftUIColor)
+            }
+
+            if let activeChart = selectedRecord?.evalParetoChart ?? coordinator.latestParetoChart {
+                ParetoBenchmarkChartView(
+                    chart: activeChart,
+                    selectedMetric: $coord.evalChartYMetric,
+                    palette: p,
+                    onExportAndOpenHTML: {
+                        _ = try? coordinator.exportParetoChartArtifacts(for: activeChart, openHTMLInBrowser: true)
+                    },
+                    onSaveSVG: {
+                        if let exported = try? coordinator.exportParetoChartArtifacts(for: activeChart, openHTMLInBrowser: false) {
+                            coordinator.debugCaptureStore.revealInFinder(url: exported.svgURL)
+                        }
+                    }
+                )
+            }
+
+            if let matrixReport = selectedRecord?.evalMatrixReport ?? coordinator.latestUtteranceEvalReport {
+                utteranceMatrixResultsTable(report: matrixReport, palette: p)
+            } else if let corpusReport = coordinator.latestCorpusEvalReport {
+                corpusMatrixResultsTable(report: corpusReport, palette: p)
+            }
+        }
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(p.surfaceCard.swiftUIColor)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(p.borderHairline.swiftUIColor, lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private func evalTargetCheckboxRow(
+        title: String,
+        badge: String,
+        isSelected: Bool,
+        isCloud: Bool,
+        palette p: VoxResolvedPalette,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: isSelected ? "checkmark.square.fill" : "square")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(
+                        isSelected
+                            ? (isCloud ? p.signalPolish.swiftUIColor : p.signalRec.swiftUIColor)
+                            : p.inkSecondary.swiftUIColor
+                    )
+
+                Text(title)
+                    .font(.system(size: AppleDesignTokens.microFontSizePt, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(p.inkPrimary.swiftUIColor)
+                    .lineLimit(1)
+
+                Spacer()
+
+                statusBadge(
+                    text: badge,
+                    foreground: isCloud ? p.signalPolish : p.inkSecondary,
+                    background: isCloud ? p.signalPolishSoft : p.surfaceCompanion,
+                    border: p.borderHairline
+                )
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(isSelected ? p.surfaceCompanion.swiftUIColor : Color.clear)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func utteranceMatrixResultsTable(
+        report: VoxUtteranceEvalReport,
+        palette p: VoxResolvedPalette
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Utterance Matrix Results (\(report.cells.count) Pipelines · \(report.audioDurationMs) ms audio)")
+                .font(.system(size: AppleDesignTokens.microFontSizePt, weight: .semibold).monospacedDigit())
+                .foregroundStyle(p.inkSecondary.swiftUIColor)
+
+            ForEach(report.cells) { cell in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(cell.pipelineLabel)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(p.inkPrimary.swiftUIColor)
+
+                        statusBadge(
+                            text: cell.weights.formattedWeightLabel,
+                            foreground: cell.weights.isCloudReference ? p.signalPolish : p.inkSecondary,
+                            background: cell.weights.isCloudReference ? p.signalPolishSoft : p.surfaceCard,
+                            border: p.borderHairline
+                        )
+
+                        if let metrics = cell.metrics {
+                            statusBadge(
+                                text: String(format: "100%%-MER %.1f%% · CER %.1f%% · WER %.1f%%", metrics.mer.accuracyPct, metrics.cer.errorRatePct, metrics.wer.errorRatePct),
+                                foreground: metrics.zeroEdit ? p.signalOk : p.signalPolish,
+                                background: metrics.zeroEdit ? p.signalOkSoft : p.signalPolishSoft,
+                                border: metrics.zeroEdit ? p.signalOk : p.signalPolish
+                            )
+
+                            if metrics.zeroEdit {
+                                statusBadge(
+                                    text: "ZERO-EDIT",
+                                    foreground: p.signalOk,
+                                    background: p.signalOkSoft,
+                                    border: p.signalOk
+                                )
+                            }
+                        }
+
+                        Spacer()
+
+                        Text(
+                            String(
+                                format: "ASR %.1f ms · Polish %.1f ms · Total %.1f ms",
+                                cell.asrLatencyMs,
+                                cell.polishLatencyMs,
+                                cell.totalLatencyMs
+                            )
+                        )
+                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(
+                            cell.totalLatencyMs <= 120.0
+                                ? p.signalRec.swiftUIColor
+                                : (cell.totalLatencyMs <= 1_000.0 ? p.signalPolish.swiftUIColor : p.signalLocked.swiftUIColor)
+                        )
+                    }
+
+                    Text(cell.polishedTranscript.isEmpty ? "(Empty)" : cell.polishedTranscript)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(p.inkPrimary.swiftUIColor)
+                        .textSelection(.enabled)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(p.surfaceCompanion.swiftUIColor)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(p.borderHairline.swiftUIColor, lineWidth: 1)
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func corpusMatrixResultsTable(
+        report: VoxCorpusEvalReport,
+        palette p: VoxResolvedPalette
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Corpus Aggregate Results (\(report.clipCount) Clips · \(report.pipelines.count) Pipelines)")
+                .font(.system(size: AppleDesignTokens.microFontSizePt, weight: .semibold).monospacedDigit())
+                .foregroundStyle(p.inkSecondary.swiftUIColor)
+
+            ForEach(report.pipelines) { summary in
+                HStack(spacing: 8) {
+                    Text(summary.pipelineLabel)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(p.inkPrimary.swiftUIColor)
+
+                    statusBadge(
+                        text: summary.weights.formattedWeightLabel,
+                        foreground: summary.weights.isCloudReference ? p.signalPolish : p.inkSecondary,
+                        background: summary.weights.isCloudReference ? p.signalPolishSoft : p.surfaceCard,
+                        border: p.borderHairline
+                    )
+
+                    Spacer()
+
+                    Text(
+                        String(
+                            format: "100%%-MER %.2f%% · Zero-Edit %.1f%% · CER %.2f%% · WER %.2f%% · P50 %.1f ms",
+                            summary.accuracyPct,
+                            summary.zeroEditPct,
+                            summary.corpusCerPct,
+                            summary.corpusWerPct,
+                            summary.p50LatencyMs
+                        )
+                    )
+                    .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(p.inkPrimary.swiftUIColor)
+                }
+                .padding(8)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(p.surfaceCompanion.swiftUIColor)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(p.borderHairline.swiftUIColor, lineWidth: 1)
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func feedbackAndGroundTruthCard(
+        record: DebugUtteranceRecord,
+        palette p: VoxResolvedPalette
+    ) -> some View {
+        let store = coordinator.debugCaptureStore
+        let isBlocked = coordinator.isFeedbackBlockedBySecureShield(for: record)
+
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 8) {
+                Text("Feedback & Build Eval Case")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(p.inkPrimary.swiftUIColor)
+
+                if isBlocked {
+                    statusBadge(
+                        text: "LOCKED BY PASSWORD SHIELD",
+                        foreground: p.signalRec,
+                        background: p.signalRecSoft,
+                        border: p.signalRec
+                    )
+                } else if let metrics = record.liveMetrics {
+                    statusBadge(
+                        text: String(format: "100%% - MER %.1f%%", metrics.mer.accuracyPct),
+                        foreground: metrics.zeroEdit ? p.signalOk : p.signalPolish,
+                        background: metrics.zeroEdit ? p.signalOkSoft : p.signalPolishSoft,
+                        border: metrics.zeroEdit ? p.signalOk : p.signalPolish
+                    )
+                    statusBadge(
+                        text: String(format: "CER %.1f%% · WER %.1f%%", metrics.cer.errorRatePct, metrics.wer.errorRatePct),
+                        foreground: p.inkSecondary,
+                        background: p.surfaceCard,
+                        border: p.borderHairline
+                    )
+                    statusBadge(
+                        text: metrics.zeroEdit ? "ZERO-EDIT" : "EDITS \(metrics.mer.totalEdits)",
+                        foreground: metrics.zeroEdit ? p.signalOk : p.signalLocked,
+                        background: metrics.zeroEdit ? p.signalOkSoft : p.signalLockedSoft,
+                        border: metrics.zeroEdit ? p.signalOk : p.signalLocked
+                    )
+                }
+
+                Spacer()
+
+                let playingPipe = (store.playingURL == record.pipelineWavURL)
+                Button(playingPipe ? "Stop Conditioned Preview" : "Play Conditioned Preview") {
+                    store.togglePlayback(url: record.pipelineWavURL)
+                }
+                .controlSize(.mini)
+                .buttonStyle(.bordered)
+                .disabled(isBlocked)
+
+                if let beanURL = record.beanRawWavURL {
+                    let playingRaw = (store.playingURL == beanURL)
+                    Button(playingRaw ? "Stop Raw Preview" : "Play Raw Preview") {
+                        store.togglePlayback(url: beanURL)
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.bordered)
+                    .disabled(isBlocked)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Expected Transcript (Ground Truth · Live 100% - MER% & Zero-Edit)")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(p.inkSecondary.swiftUIColor)
+
+                TextField(
+                    "Type exact intended transcript to score MER/CER/WER and build an eval case…",
+                    text: Binding(
+                        get: { record.expectedTranscript },
+                        set: { coordinator.updateExpectedTranscript(for: record.id, expectedTranscript: $0) }
+                    )
+                )
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 12.5))
+                .disabled(isBlocked)
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Stage-Mapped Error Tags")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(p.inkSecondary.swiftUIColor)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(VoxFeedbackErrorTag.primaryInspectorTags) { tag in
+                            let selected = record.errorTags.contains(tag.rawValue)
+                            Button {
+                                store.toggleErrorTag(tag.rawValue, forRecordID: record.id)
+                            } label: {
+                                Text(tag.displayLabel)
+                                    .font(.system(size: 10, weight: selected ? .semibold : .medium))
+                                    .foregroundStyle(selected ? p.inkPrimary.swiftUIColor : p.inkSecondary.swiftUIColor)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(
+                                        Capsule(style: .continuous)
+                                            .fill(selected ? p.signalRecSoft.swiftUIColor : p.surfaceCard.swiftUIColor)
+                                    )
+                                    .overlay(
+                                        Capsule(style: .continuous)
+                                            .strokeBorder(
+                                                selected ? p.signalRec.swiftUIColor : p.borderHairline.swiftUIColor,
+                                                lineWidth: 1
+                                            )
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isBlocked)
+                        }
+                    }
+                }
+            }
+
+            HStack(spacing: 10) {
+                Toggle(
+                    "Include surrounding app & cursor context",
+                    isOn: Binding(
+                        get: { record.includeAppContext },
+                        set: { store.setIncludeAppContext($0, forRecordID: record.id) }
+                    )
+                )
+                .toggleStyle(.checkbox)
+                .font(.system(size: AppleDesignTokens.microFontSizePt))
+                .foregroundStyle(p.inkSecondary.swiftUIColor)
+                .disabled(isBlocked)
+
+                Spacer()
+
+                TextField(
+                    "Auto (<hf-user>/voxflow-eval-vault)",
+                    text: Binding(
+                        get: { coordinator.evalWorkbenchConfig.hfDatasetRepo ?? "" },
+                        set: { coordinator.updateHfDatasetRepoOverride($0) }
+                    )
+                )
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: AppleDesignTokens.microFontSizePt))
+                .frame(width: 220)
+                .disabled(isBlocked)
+
+                Button(coordinator.isSavingFeedbackCase ? "Saving…" : "Save to Local Eval Set") {
+                    Task {
+                        _ = await coordinator.saveFeedbackCaseForRecord(record.id)
+                    }
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+                .tint(p.signalPolish.swiftUIColor)
+                .disabled(isBlocked || coordinator.isSavingFeedbackCase)
+
+                Button(coordinator.isUploadingHfCase ? "Uploading…" : "Upload Recording via hf CLI") {
+                    Task {
+                        _ = await coordinator.uploadFeedbackCaseToHuggingFaceForRecord(record.id)
+                    }
+                }
+                .controlSize(.small)
+                .buttonStyle(.bordered)
+                .disabled(isBlocked || coordinator.isUploadingHfCase)
+            }
+
+            if let flacPath = record.savedFlacPath, !flacPath.isEmpty {
+                HStack(spacing: 8) {
+                    statusBadge(
+                        text: "LOCAL EVAL FLAC",
+                        foreground: p.signalOk,
+                        background: p.signalOkSoft,
+                        border: p.signalOk
+                    )
+                    Text(flacPath)
+                        .font(.system(size: 10.5).monospacedDigit())
+                        .foregroundStyle(p.inkSecondary.swiftUIColor)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+
+                    Button("Reveal FLAC") {
+                        store.revealInFinder(url: URL(fileURLWithPath: flacPath))
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.bordered)
+                }
+            }
+
+            if let hfURLString = record.hfDatasetUrl,
+               let hfURL = URL(string: hfURLString)
+            {
+                HStack(spacing: 8) {
+                    statusBadge(
+                        text: "HF PRIVATE DATASET",
+                        foreground: p.signalPolish,
+                        background: p.signalPolishSoft,
+                        border: p.signalPolish
+                    )
+                    Link(hfURLString, destination: hfURL)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(p.signalPolish.swiftUIColor)
+                        .lineLimit(1)
+                }
+            }
+
+            if let fbErr = coordinator.feedbackErrorBanner, !fbErr.isEmpty {
+                Text(fbErr)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(p.signalRec.swiftUIColor)
+            } else if let fbOk = coordinator.feedbackStatusBanner, !fbOk.isEmpty {
+                Text(fbOk)
+                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(p.signalOk.swiftUIColor)
+            }
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(p.surfaceCompanion.swiftUIColor)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(p.borderHairline.swiftUIColor, lineWidth: 1)
+        )
     }
 }

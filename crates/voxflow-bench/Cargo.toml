@@ -24,5 +24,6 @@ voxflow-ctx.workspace = true
 voxflow-dict.workspace = true
 voxflow-polish.workspace = true
 voxflow-core.workspace = true
+voxflow-eval.workspace = true
 serde.workspace = true
 serde_json.workspace = true

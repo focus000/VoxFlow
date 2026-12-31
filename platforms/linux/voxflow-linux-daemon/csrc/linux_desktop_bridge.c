@@ -129,6 +129,9 @@ typedef struct VfDesktopState {
     uint32_t tray_actions[32];
     size_t tray_action_head;
     size_t tray_action_count;
+    VfLinuxDebugInspectorCommand inspector_cmds[16];
+    size_t inspector_cmd_head;
+    size_t inspector_cmd_count;
     VfLinuxDebugInspectorState debug_state;
     VfLinuxDebugUtteranceRow debug_rows[VF_LINUX_DEBUG_MAX_ROWS];
     size_t debug_row_count;
@@ -144,16 +147,37 @@ typedef struct VfDesktopState {
     GtkWidget *debug_qwen_combo;
     GtkWidget *debug_qwen_backend_combo;
     GtkWidget *debug_qwen_badge_label;
+    GtkWidget *debug_dl_asr_0_6b_btn;
+    GtkWidget *debug_dl_asr_1_7b_btn;
+    GtkWidget *debug_dl_qwen_2b_btn;
+    GtkWidget *debug_dl_qwen_4b_btn;
     GtkListStore *debug_list_store;
     GtkWidget *debug_tree_view;
     GtkWidget *debug_detail_meta_label;
     GtkWidget *debug_detail_raw_label;
     GtkWidget *debug_detail_polished_label;
+    GtkWidget *debug_expected_entry;
+    GtkWidget *debug_magpie_url_entry;
+    GtkWidget *debug_magpie_models_entry;
+    GtkWidget *debug_run_eval_btn;
+    GtkWidget *debug_open_chart_btn;
+    GtkListStore *debug_eval_list_store;
+    GtkWidget *debug_eval_tree_view;
+    GtkWidget *debug_error_tag_combo;
+    GtkWidget *debug_error_tags_entry;
+    GtkWidget *debug_include_ctx_check;
+    GtkWidget *debug_hf_repo_entry;
+    GtkWidget *debug_save_case_btn;
+    GtkWidget *debug_upload_hf_btn;
     GtkWidget *debug_play_btn;
     GtkWidget *debug_clear_btn;
+    GtkWidget *debug_workbench_status_label;
     bool debug_suppress_cb;
+    bool debug_workbench_seeded;
     uint64_t debug_selected_id;
+    uint64_t debug_loaded_entry_id;
     char debug_selected_wav_path[VF_LINUX_DEBUG_PATH_CAP];
+    char debug_selected_chart_html_path[VF_LINUX_DEBUG_PATH_CAP];
 } VfDesktopState;
 
 static VfDesktopState g_desktop = {0};
@@ -893,6 +917,307 @@ static void on_debug_qwen_backend_combo_changed(GtkComboBox *combo, gpointer use
     }
 }
 
+enum {
+    VF_EVAL_COL_PIPELINE = 0,
+    VF_EVAL_COL_WEIGHT,
+    VF_EVAL_COL_LATENCY,
+    VF_EVAL_COL_ACCURACY,
+    VF_EVAL_COL_ZERO_EDIT,
+    VF_EVAL_COL_TRANSCRIPT,
+    VF_EVAL_NUM_COLS
+};
+
+static const VfLinuxDebugUtteranceRow *find_debug_row_by_id(uint64_t utterance_id) {
+    if (utterance_id == 0) {
+        return NULL;
+    }
+    for (size_t i = 0; i < g_desktop.debug_row_count; ++i) {
+        if (g_desktop.debug_rows[i].utterance_id == utterance_id) {
+            return &g_desktop.debug_rows[i];
+        }
+    }
+    return NULL;
+}
+
+static void format_eval_weight_cell(char *dst, size_t cap, bool is_cloud, uint64_t weight_bytes) {
+    if (is_cloud) {
+        snprintf(dst, cap, "%s", "Cloud Rail");
+    } else if (weight_bytes >= 1073741824ULL) {
+        snprintf(dst, cap, "%.2f GiB", (double)weight_bytes / 1073741824.0);
+    } else if (weight_bytes > 0) {
+        snprintf(dst, cap, "%.0f MB", (double)weight_bytes / 1048576.0);
+    } else {
+        snprintf(dst, cap, "%s", "0 MB");
+    }
+}
+
+static void populate_selected_utterance_eval_widgets(const VfLinuxDebugUtteranceRow *row, bool force_reload_entries) {
+    if (g_desktop.debug_eval_list_store) {
+        gtk_list_store_clear(g_desktop.debug_eval_list_store);
+        if (row) {
+            uint32_t count = row->eval_cell_count;
+            if (count > VF_LINUX_DEBUG_MAX_EVAL_CELLS) {
+                count = VF_LINUX_DEBUG_MAX_EVAL_CELLS;
+            }
+            for (uint32_t i = 0; i < count; ++i) {
+                const VfLinuxDebugEvalCell *cell = &row->eval_cells[i];
+                char weight_buf[32];
+                char lat_buf[32];
+                char acc_buf[32];
+                char zero_buf[16];
+                char tx_prev[256];
+
+                format_eval_weight_cell(
+                    weight_buf,
+                    sizeof(weight_buf),
+                    cell->is_cloud_reference,
+                    cell->total_weight_bytes
+                );
+                double lat = isfinite(cell->total_latency_ms) && cell->total_latency_ms >= 0.0
+                    ? cell->total_latency_ms
+                    : 0.0;
+                snprintf(lat_buf, sizeof(lat_buf), "%.1f ms", lat);
+                if (cell->has_metrics) {
+                    double acc = isfinite(cell->accuracy_pct) ? cell->accuracy_pct : 0.0;
+                    snprintf(acc_buf, sizeof(acc_buf), "%.1f%%", acc);
+                    snprintf(zero_buf, sizeof(zero_buf), "%s", cell->zero_edit ? "YES" : "NO");
+                } else {
+                    snprintf(acc_buf, sizeof(acc_buf), "%s", "n/a");
+                    snprintf(zero_buf, sizeof(zero_buf), "%s", "n/a");
+                }
+                sanitize_single_line_preview(tx_prev, sizeof(tx_prev), cell->transcript_utf8);
+
+                GtkTreeIter iter;
+                gtk_list_store_append(g_desktop.debug_eval_list_store, &iter);
+                gtk_list_store_set(
+                    g_desktop.debug_eval_list_store,
+                    &iter,
+                    VF_EVAL_COL_PIPELINE, cell->pipeline_utf8,
+                    VF_EVAL_COL_WEIGHT, weight_buf,
+                    VF_EVAL_COL_LATENCY, lat_buf,
+                    VF_EVAL_COL_ACCURACY, acc_buf,
+                    VF_EVAL_COL_ZERO_EDIT, zero_buf,
+                    VF_EVAL_COL_TRANSCRIPT, tx_prev,
+                    -1
+                );
+            }
+        }
+    }
+
+    if (row) {
+        bool switched_utterance = (g_desktop.debug_loaded_entry_id != row->utterance_id);
+        if (switched_utterance || force_reload_entries) {
+            g_desktop.debug_loaded_entry_id = row->utterance_id;
+            if (g_desktop.debug_expected_entry &&
+                (!gtk_widget_has_focus(g_desktop.debug_expected_entry) || switched_utterance)) {
+                const char *seed_exp = row->expected_utf8[0] != '\0'
+                    ? row->expected_utf8
+                    : row->polished_utf8;
+                gtk_entry_set_text(GTK_ENTRY(g_desktop.debug_expected_entry), seed_exp);
+            }
+            if (g_desktop.debug_error_tags_entry &&
+                (!gtk_widget_has_focus(g_desktop.debug_error_tags_entry) || switched_utterance)) {
+                gtk_entry_set_text(GTK_ENTRY(g_desktop.debug_error_tags_entry), row->error_tags_utf8);
+            }
+        }
+        const char *chart_candidate = row->chart_html_path_utf8[0] != '\0'
+            ? row->chart_html_path_utf8
+            : g_desktop.debug_state.default_chart_html_utf8;
+        snprintf(
+            g_desktop.debug_selected_chart_html_path,
+            sizeof(g_desktop.debug_selected_chart_html_path),
+            "%s",
+            chart_candidate
+        );
+    } else {
+        g_desktop.debug_loaded_entry_id = 0;
+        snprintf(
+            g_desktop.debug_selected_chart_html_path,
+            sizeof(g_desktop.debug_selected_chart_html_path),
+            "%s",
+            g_desktop.debug_state.default_chart_html_utf8
+        );
+    }
+
+    bool has_row = (row != NULL);
+    if (g_desktop.debug_run_eval_btn) {
+        gtk_widget_set_sensitive(
+            g_desktop.debug_run_eval_btn,
+            (has_row && !g_desktop.debug_state.eval_busy) ? TRUE : FALSE
+        );
+    }
+    if (g_desktop.debug_save_case_btn) {
+        gtk_widget_set_sensitive(
+            g_desktop.debug_save_case_btn,
+            (has_row && !g_desktop.debug_state.feedback_busy) ? TRUE : FALSE
+        );
+    }
+    if (g_desktop.debug_upload_hf_btn) {
+        gtk_widget_set_sensitive(
+            g_desktop.debug_upload_hf_btn,
+            (has_row && !g_desktop.debug_state.feedback_busy) ? TRUE : FALSE
+        );
+    }
+    if (g_desktop.debug_open_chart_btn) {
+        bool chart_ready = (g_desktop.debug_selected_chart_html_path[0] != '\0' &&
+                            access(g_desktop.debug_selected_chart_html_path, R_OK) == 0);
+        gtk_widget_set_sensitive(g_desktop.debug_open_chart_btn, chart_ready ? TRUE : FALSE);
+    }
+    if (g_desktop.debug_workbench_status_label) {
+        if (g_desktop.debug_state.workbench_status_utf8[0] != '\0') {
+            gtk_label_set_text(
+                GTK_LABEL(g_desktop.debug_workbench_status_label),
+                g_desktop.debug_state.workbench_status_utf8
+            );
+        } else if (row && (row->hf_dataset_url_utf8[0] != '\0' || row->saved_case_dir_utf8[0] != '\0')) {
+            char fb_buf[768];
+            if (row->hf_dataset_url_utf8[0] != '\0' && row->saved_case_dir_utf8[0] != '\0') {
+                snprintf(
+                    fb_buf,
+                    sizeof(fb_buf),
+                    "Saved: %.320s | HF Vault: %.360s",
+                    row->saved_case_dir_utf8,
+                    row->hf_dataset_url_utf8
+                );
+            } else if (row->hf_dataset_url_utf8[0] != '\0') {
+                snprintf(fb_buf, sizeof(fb_buf), "HF Vault: %.680s", row->hf_dataset_url_utf8);
+            } else {
+                snprintf(fb_buf, sizeof(fb_buf), "Saved Eval Case: %.680s", row->saved_case_dir_utf8);
+            }
+            gtk_label_set_text(GTK_LABEL(g_desktop.debug_workbench_status_label), fb_buf);
+        } else {
+            gtk_label_set_text(
+                GTK_LABEL(g_desktop.debug_workbench_status_label),
+                "Password Shield fields record 0 WAVs and 0 transcripts (ring cap 20)."
+            );
+        }
+    }
+}
+
+static void push_inspector_command(uint32_t cmd_tag) {
+    if (cmd_tag == VF_LINUX_INSPECTOR_CMD_NONE) {
+        return;
+    }
+    VfLinuxDebugInspectorCommand cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.cmd_tag = cmd_tag;
+    cmd.utterance_id = g_desktop.debug_selected_id;
+    cmd.include_app_context = g_desktop.debug_include_ctx_check &&
+        gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g_desktop.debug_include_ctx_check));
+
+    if (g_desktop.debug_expected_entry) {
+        const gchar *txt = gtk_entry_get_text(GTK_ENTRY(g_desktop.debug_expected_entry));
+        snprintf(cmd.expected_utf8, sizeof(cmd.expected_utf8), "%s", txt ? txt : "");
+    }
+    if (g_desktop.debug_magpie_url_entry) {
+        const gchar *txt = gtk_entry_get_text(GTK_ENTRY(g_desktop.debug_magpie_url_entry));
+        snprintf(cmd.magpie_url_utf8, sizeof(cmd.magpie_url_utf8), "%s", txt ? txt : "");
+    }
+    if (g_desktop.debug_magpie_models_entry) {
+        const gchar *txt = gtk_entry_get_text(GTK_ENTRY(g_desktop.debug_magpie_models_entry));
+        snprintf(cmd.magpie_models_utf8, sizeof(cmd.magpie_models_utf8), "%s", txt ? txt : "");
+    }
+    if (g_desktop.debug_error_tags_entry) {
+        const gchar *txt = gtk_entry_get_text(GTK_ENTRY(g_desktop.debug_error_tags_entry));
+        snprintf(cmd.error_tags_utf8, sizeof(cmd.error_tags_utf8), "%s", txt ? txt : "");
+    }
+    if (g_desktop.debug_hf_repo_entry) {
+        const gchar *txt = gtk_entry_get_text(GTK_ENTRY(g_desktop.debug_hf_repo_entry));
+        snprintf(cmd.hf_repo_utf8, sizeof(cmd.hf_repo_utf8), "%s", txt ? txt : "");
+    }
+
+    if (g_desktop.inspector_cmd_count >= 16u) {
+        g_desktop.inspector_cmd_head = (g_desktop.inspector_cmd_head + 1u) % 16u;
+        g_desktop.inspector_cmd_count -= 1u;
+    }
+    size_t slot = (g_desktop.inspector_cmd_head + g_desktop.inspector_cmd_count) % 16u;
+    g_desktop.inspector_cmds[slot] = cmd;
+    g_desktop.inspector_cmd_count += 1u;
+}
+
+static void on_debug_download_bundle_clicked(GtkButton *btn, gpointer user_data) {
+    (void)btn;
+    uint32_t tag = (uint32_t)GPOINTER_TO_UINT(user_data);
+    push_tray_action(tag);
+}
+
+static void on_debug_run_eval_clicked(GtkButton *btn, gpointer user_data) {
+    (void)btn;
+    (void)user_data;
+    if (g_desktop.debug_selected_id == 0) {
+        return;
+    }
+    push_inspector_command(VF_LINUX_INSPECTOR_CMD_RUN_EVAL);
+}
+
+static void on_debug_open_pareto_chart_clicked(GtkButton *btn, gpointer user_data) {
+    (void)btn;
+    (void)user_data;
+    if (g_desktop.debug_selected_chart_html_path[0] == '\0' ||
+        access(g_desktop.debug_selected_chart_html_path, R_OK) != 0) {
+        return;
+    }
+    gchar *opener = g_find_program_in_path("xdg-open");
+    if (!opener) {
+        return;
+    }
+    gchar *argv[3];
+    argv[0] = opener;
+    argv[1] = g_desktop.debug_selected_chart_html_path;
+    argv[2] = NULL;
+    (void)g_spawn_async(
+        NULL,
+        argv,
+        NULL,
+        (GSpawnFlags)(G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL),
+        NULL,
+        NULL,
+        NULL,
+        NULL
+    );
+    g_free(opener);
+}
+
+static void on_debug_error_tag_combo_changed(GtkComboBox *combo, gpointer user_data) {
+    (void)user_data;
+    if (g_desktop.debug_suppress_cb || !g_desktop.debug_error_tags_entry) {
+        return;
+    }
+    const gchar *tag_id = gtk_combo_box_get_active_id(combo);
+    if (!tag_id || strcmp(tag_id, "none") == 0) {
+        return;
+    }
+    const gchar *cur = gtk_entry_get_text(GTK_ENTRY(g_desktop.debug_error_tags_entry));
+    if (!cur || cur[0] == '\0') {
+        gtk_entry_set_text(GTK_ENTRY(g_desktop.debug_error_tags_entry), tag_id);
+    } else if (!str_contains_ascii_ci(cur, tag_id)) {
+        char merged[VF_LINUX_DEBUG_APP_CAP];
+        snprintf(merged, sizeof(merged), "%s, %s", cur, tag_id);
+        gtk_entry_set_text(GTK_ENTRY(g_desktop.debug_error_tags_entry), merged);
+    }
+    g_desktop.debug_suppress_cb = true;
+    gtk_combo_box_set_active(combo, 0);
+    g_desktop.debug_suppress_cb = false;
+}
+
+static void on_debug_save_case_clicked(GtkButton *btn, gpointer user_data) {
+    (void)btn;
+    (void)user_data;
+    if (g_desktop.debug_selected_id == 0) {
+        return;
+    }
+    push_inspector_command(VF_LINUX_INSPECTOR_CMD_SAVE_FEEDBACK);
+}
+
+static void on_debug_upload_hf_clicked(GtkButton *btn, gpointer user_data) {
+    (void)btn;
+    (void)user_data;
+    if (g_desktop.debug_selected_id == 0) {
+        return;
+    }
+    push_inspector_command(VF_LINUX_INSPECTOR_CMD_UPLOAD_HF);
+}
+
 static void on_debug_tree_selection_changed(GtkTreeSelection *selection, gpointer user_data) {
     (void)user_data;
     GtkTreeModel *model = NULL;
@@ -947,11 +1272,13 @@ static void on_debug_tree_selection_changed(GtkTreeSelection *selection, gpointe
             bool can_play = (wav_path && wav_path[0] != '\0' && access(wav_path, R_OK) == 0);
             gtk_widget_set_sensitive(g_desktop.debug_play_btn, can_play ? TRUE : FALSE);
         }
+        populate_selected_utterance_eval_widgets(find_debug_row_by_id(g_desktop.debug_selected_id), false);
         g_free(raw_full);
         g_free(polished_full);
         g_free(wav_path);
         g_free(app_prof);
     } else {
+        g_desktop.debug_selected_id = 0;
         g_desktop.debug_selected_wav_path[0] = '\0';
         if (g_desktop.debug_detail_meta_label) {
             gtk_label_set_text(
@@ -968,6 +1295,7 @@ static void on_debug_tree_selection_changed(GtkTreeSelection *selection, gpointe
         if (g_desktop.debug_play_btn) {
             gtk_widget_set_sensitive(g_desktop.debug_play_btn, FALSE);
         }
+        populate_selected_utterance_eval_widgets(NULL, false);
     }
 }
 
@@ -1054,7 +1382,7 @@ static void refresh_debug_inspector_widgets(bool repopulate_rows) {
         ver_buf,
         sizeof(ver_buf),
         "%s · Debug Inspector",
-        st->version_utf8[0] != '\0' ? st->version_utf8 : "VoxFlow v0.1.13"
+        st->version_utf8[0] != '\0' ? st->version_utf8 : "VoxFlow v0.1.14"
     );
     gtk_label_set_text(GTK_LABEL(g_desktop.debug_version_label), ver_buf);
 
@@ -1182,7 +1510,60 @@ static void refresh_debug_inspector_widgets(bool repopulate_rows) {
     }
     g_desktop.debug_suppress_cb = false;
 
+    if (g_desktop.debug_dl_asr_0_6b_btn) {
+        bool installed = (st->installed_asr_mask & (1u << VF_ASR_MODEL_NCNN_QWEN3_ASR_0_6B_INT8)) != 0u;
+        bool busy = (st->downloading_bundle_mask & VF_LINUX_PARETO_DL_BIT_ASR_0_6B) != 0u;
+        gtk_button_set_label(
+            GTK_BUTTON(g_desktop.debug_dl_asr_0_6b_btn),
+            installed ? "Qwen3-ASR-0.6B Ready" : (busy ? "Downloading Qwen3-ASR-0.6B…" : "Download Qwen3-ASR-0.6B")
+        );
+        gtk_widget_set_sensitive(g_desktop.debug_dl_asr_0_6b_btn, (!installed && !busy) ? TRUE : FALSE);
+    }
+    if (g_desktop.debug_dl_asr_1_7b_btn) {
+        bool installed = (st->installed_asr_mask & (1u << VF_ASR_MODEL_NCNN_QWEN3_ASR_1_7B_INT8)) != 0u;
+        bool busy = (st->downloading_bundle_mask & VF_LINUX_PARETO_DL_BIT_ASR_1_7B) != 0u;
+        gtk_button_set_label(
+            GTK_BUTTON(g_desktop.debug_dl_asr_1_7b_btn),
+            installed ? "Qwen3-ASR-1.7B Ready" : (busy ? "Downloading Qwen3-ASR-1.7B…" : "Download Qwen3-ASR-1.7B")
+        );
+        gtk_widget_set_sensitive(g_desktop.debug_dl_asr_1_7b_btn, (!installed && !busy) ? TRUE : FALSE);
+    }
+    if (g_desktop.debug_dl_qwen_2b_btn) {
+        bool installed = (st->installed_qwen_mask & (1u << VF_QWEN_BACKEND_NCNN_QWEN35_2B_INT8)) != 0u;
+        bool busy = (st->downloading_bundle_mask & VF_LINUX_PARETO_DL_BIT_QWEN_2B) != 0u;
+        gtk_button_set_label(
+            GTK_BUTTON(g_desktop.debug_dl_qwen_2b_btn),
+            installed ? "Qwen3.5-2B Ready" : (busy ? "Downloading Qwen3.5-2B…" : "Download Qwen3.5-2B")
+        );
+        gtk_widget_set_sensitive(g_desktop.debug_dl_qwen_2b_btn, (!installed && !busy) ? TRUE : FALSE);
+    }
+    if (g_desktop.debug_dl_qwen_4b_btn) {
+        bool installed = (st->installed_qwen_mask & (1u << VF_QWEN_BACKEND_NCNN_QWEN35_4B_INT8)) != 0u;
+        bool busy = (st->downloading_bundle_mask & VF_LINUX_PARETO_DL_BIT_QWEN_4B) != 0u;
+        gtk_button_set_label(
+            GTK_BUTTON(g_desktop.debug_dl_qwen_4b_btn),
+            installed ? "Qwen3.5-4B Ready" : (busy ? "Downloading Qwen3.5-4B…" : "Download Qwen3.5-4B")
+        );
+        gtk_widget_set_sensitive(g_desktop.debug_dl_qwen_4b_btn, (!installed && !busy) ? TRUE : FALSE);
+    }
+
+    if (!g_desktop.debug_workbench_seeded) {
+        if (g_desktop.debug_magpie_url_entry && st->magpie_url_utf8[0] != '\0') {
+            gtk_entry_set_text(GTK_ENTRY(g_desktop.debug_magpie_url_entry), st->magpie_url_utf8);
+        }
+        if (g_desktop.debug_magpie_models_entry && st->magpie_models_utf8[0] != '\0') {
+            gtk_entry_set_text(GTK_ENTRY(g_desktop.debug_magpie_models_entry), st->magpie_models_utf8);
+        }
+        if (g_desktop.debug_hf_repo_entry && st->hf_repo_utf8[0] != '\0') {
+            gtk_entry_set_text(GTK_ENTRY(g_desktop.debug_hf_repo_entry), st->hf_repo_utf8);
+        }
+        if (st->magpie_url_utf8[0] != '\0' || st->default_chart_html_utf8[0] != '\0') {
+            g_desktop.debug_workbench_seeded = true;
+        }
+    }
+
     if (!repopulate_rows || !g_desktop.debug_list_store) {
+        populate_selected_utterance_eval_widgets(find_debug_row_by_id(g_desktop.debug_selected_id), false);
         return;
     }
 
@@ -1254,8 +1635,10 @@ static void refresh_debug_inspector_widgets(bool repopulate_rows) {
     GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(g_desktop.debug_tree_view));
     if (have_select_iter) {
         gtk_tree_selection_select_iter(sel, &select_iter);
+        populate_selected_utterance_eval_widgets(find_debug_row_by_id(g_desktop.debug_selected_id), true);
     } else if (have_first_iter) {
         gtk_tree_selection_select_iter(sel, &first_iter);
+        populate_selected_utterance_eval_widgets(find_debug_row_by_id(g_desktop.debug_selected_id), true);
     } else {
         on_debug_tree_selection_changed(sel, NULL);
     }
@@ -1268,15 +1651,15 @@ static void ensure_debug_inspector_window_created(void) {
 
     GtkWidget *win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(win), "VoxFlow Debug Inspector");
-    gtk_window_set_default_size(GTK_WINDOW(win), 920, 620);
+    gtk_window_set_default_size(GTK_WINDOW(win), 1040, 820);
     g_signal_connect(win, "delete-event", G_CALLBACK(gtk_widget_hide_on_delete), NULL);
 
-    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     gtk_container_set_border_width(GTK_CONTAINER(root), 12);
     gtk_container_add(GTK_CONTAINER(win), root);
 
     GtkWidget *header_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-    GtkWidget *ver_lbl = gtk_label_new("VoxFlow v0.1.13 · Debug Inspector");
+    GtkWidget *ver_lbl = gtk_label_new("VoxFlow v0.1.14 · Debug Inspector");
     gtk_widget_set_halign(ver_lbl, GTK_ALIGN_START);
     apply_label_bold(ver_lbl);
     GtkWidget *hw_lbl = gtk_label_new("");
@@ -1390,6 +1773,47 @@ static void ensure_debug_inspector_window_created(void) {
     gtk_grid_attach(GTK_GRID(controls_grid), qwen_key, 0, 1, 1, 1);
     gtk_grid_attach(GTK_GRID(controls_grid), qwen_row_box, 1, 1, 1, 1);
     gtk_grid_attach(GTK_GRID(controls_grid), qwen_badge, 2, 1, 1, 1);
+
+    GtkWidget *dl_key = gtk_label_new("Pareto Bundles");
+    gtk_widget_set_halign(dl_key, GTK_ALIGN_START);
+    apply_label_bold(dl_key);
+
+    GtkWidget *dl_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget *dl_asr_0_6b_btn = gtk_button_new_with_label("Download Qwen3-ASR-0.6B");
+    g_signal_connect(
+        dl_asr_0_6b_btn,
+        "clicked",
+        G_CALLBACK(on_debug_download_bundle_clicked),
+        GUINT_TO_POINTER(VF_LINUX_TRAY_ACTION_DOWNLOAD_QWEN3_ASR_0_6B)
+    );
+    GtkWidget *dl_asr_1_7b_btn = gtk_button_new_with_label("Download Qwen3-ASR-1.7B");
+    g_signal_connect(
+        dl_asr_1_7b_btn,
+        "clicked",
+        G_CALLBACK(on_debug_download_bundle_clicked),
+        GUINT_TO_POINTER(VF_LINUX_TRAY_ACTION_DOWNLOAD_QWEN3_ASR_1_7B)
+    );
+    GtkWidget *dl_qwen_2b_btn = gtk_button_new_with_label("Download Qwen3.5-2B");
+    g_signal_connect(
+        dl_qwen_2b_btn,
+        "clicked",
+        G_CALLBACK(on_debug_download_bundle_clicked),
+        GUINT_TO_POINTER(VF_LINUX_TRAY_ACTION_DOWNLOAD_QWEN35_2B)
+    );
+    GtkWidget *dl_qwen_4b_btn = gtk_button_new_with_label("Download Qwen3.5-4B");
+    g_signal_connect(
+        dl_qwen_4b_btn,
+        "clicked",
+        G_CALLBACK(on_debug_download_bundle_clicked),
+        GUINT_TO_POINTER(VF_LINUX_TRAY_ACTION_DOWNLOAD_QWEN35_4B)
+    );
+    gtk_box_pack_start(GTK_BOX(dl_box), dl_asr_0_6b_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(dl_box), dl_asr_1_7b_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(dl_box), dl_qwen_2b_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(dl_box), dl_qwen_4b_btn, FALSE, FALSE, 0);
+
+    gtk_grid_attach(GTK_GRID(controls_grid), dl_key, 0, 2, 1, 1);
+    gtk_grid_attach(GTK_GRID(controls_grid), dl_box, 1, 2, 2, 1);
     gtk_box_pack_start(GTK_BOX(root), controls_grid, FALSE, FALSE, 0);
 
     GtkListStore *store = gtk_list_store_new(
@@ -1471,6 +1895,133 @@ static void ensure_debug_inspector_window_created(void) {
     gtk_grid_attach(GTK_GRID(detail_grid), pol_val, 1, 2, 1, 1);
     gtk_box_pack_start(GTK_BOX(root), detail_grid, FALSE, FALSE, 0);
 
+    gtk_box_pack_start(GTK_BOX(root), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL), FALSE, FALSE, 0);
+
+    GtkWidget *eval_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    GtkWidget *eval_inputs_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *exp_lbl = gtk_label_new("Expected Transcript");
+    apply_label_bold(exp_lbl);
+    GtkWidget *expected_entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(
+        GTK_ENTRY(expected_entry),
+        "Reference expected transcript for 100% - MER%, CER, WER, and Zero-Edit"
+    );
+    gtk_widget_set_hexpand(expected_entry, TRUE);
+
+    GtkWidget *magpie_url_lbl = gtk_label_new("Magpie URL");
+    apply_label_bold(magpie_url_lbl);
+    GtkWidget *magpie_url_entry = gtk_entry_new();
+    gtk_entry_set_text(GTK_ENTRY(magpie_url_entry), "http://127.0.0.1:3425/v1");
+    gtk_entry_set_width_chars(GTK_ENTRY(magpie_url_entry), 24);
+
+    GtkWidget *magpie_models_lbl = gtk_label_new("Remote Models");
+    apply_label_bold(magpie_models_lbl);
+    GtkWidget *magpie_models_entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(
+        GTK_ENTRY(magpie_models_entry),
+        "openai/gpt-4o-transcribe, polish:openai/gpt-4.1-mini"
+    );
+    gtk_entry_set_width_chars(GTK_ENTRY(magpie_models_entry), 28);
+
+    gtk_box_pack_start(GTK_BOX(eval_inputs_row), exp_lbl, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(eval_inputs_row), expected_entry, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(eval_inputs_row), magpie_url_lbl, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(eval_inputs_row), magpie_url_entry, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(eval_inputs_row), magpie_models_lbl, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(eval_inputs_row), magpie_models_entry, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(eval_box), eval_inputs_row, FALSE, FALSE, 0);
+
+    GtkWidget *eval_actions_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *run_eval_btn = gtk_button_new_with_label("Run Multi-Model Eval & Build Pareto Chart");
+    gtk_widget_set_sensitive(run_eval_btn, FALSE);
+    g_signal_connect(run_eval_btn, "clicked", G_CALLBACK(on_debug_run_eval_clicked), NULL);
+
+    GtkWidget *open_chart_btn = gtk_button_new_with_label("Open Pareto Chart (HTML)");
+    gtk_widget_set_sensitive(open_chart_btn, FALSE);
+    g_signal_connect(open_chart_btn, "clicked", G_CALLBACK(on_debug_open_pareto_chart_clicked), NULL);
+
+    gtk_box_pack_start(GTK_BOX(eval_actions_row), run_eval_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(eval_actions_row), open_chart_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(eval_box), eval_actions_row, FALSE, FALSE, 0);
+
+    GtkListStore *eval_store = gtk_list_store_new(
+        VF_EVAL_NUM_COLS,
+        G_TYPE_STRING,
+        G_TYPE_STRING,
+        G_TYPE_STRING,
+        G_TYPE_STRING,
+        G_TYPE_STRING,
+        G_TYPE_STRING
+    );
+    GtkWidget *eval_tree = gtk_tree_view_new_with_model(GTK_TREE_MODEL(eval_store));
+    g_object_unref(eval_store);
+    gtk_tree_view_set_headers_visible(GTK_TREE_VIEW(eval_tree), TRUE);
+    append_debug_tree_column(GTK_TREE_VIEW(eval_tree), "Pipeline", VF_EVAL_COL_PIPELINE, false, false, 230);
+    append_debug_tree_column(GTK_TREE_VIEW(eval_tree), "Weight", VF_EVAL_COL_WEIGHT, true, false, 88);
+    append_debug_tree_column(GTK_TREE_VIEW(eval_tree), "Latency", VF_EVAL_COL_LATENCY, true, false, 84);
+    append_debug_tree_column(GTK_TREE_VIEW(eval_tree), "100% - MER%", VF_EVAL_COL_ACCURACY, true, false, 96);
+    append_debug_tree_column(GTK_TREE_VIEW(eval_tree), "Zero-Edit", VF_EVAL_COL_ZERO_EDIT, true, false, 78);
+    append_debug_tree_column(GTK_TREE_VIEW(eval_tree), "Transcript Output", VF_EVAL_COL_TRANSCRIPT, false, true, 180);
+
+    GtkWidget *eval_scroll = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(
+        GTK_SCROLLED_WINDOW(eval_scroll),
+        GTK_POLICY_AUTOMATIC,
+        GTK_POLICY_AUTOMATIC
+    );
+    gtk_scrolled_window_set_shadow_type(GTK_SCROLLED_WINDOW(eval_scroll), GTK_SHADOW_IN);
+    gtk_widget_set_size_request(eval_scroll, -1, 128);
+    gtk_widget_set_vexpand(eval_scroll, TRUE);
+    gtk_container_add(GTK_CONTAINER(eval_scroll), eval_tree);
+    gtk_box_pack_start(GTK_BOX(eval_box), eval_scroll, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(root), eval_box, TRUE, TRUE, 0);
+
+    GtkWidget *fb_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *tag_lbl = gtk_label_new("Feedback Tags");
+    apply_label_bold(tag_lbl);
+    GtkWidget *tag_combo = gtk_combo_box_text_new();
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(tag_combo), "none", "Add Error Tag…");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(tag_combo), "homophone", "homophone");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(tag_combo), "tech_term", "tech_term");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(tag_combo), "zh_en_code_switch", "zh_en_code_switch");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(tag_combo), "vad_cutoff", "vad_cutoff");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(tag_combo), "mic_noise_gain", "mic_noise_gain");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(tag_combo), "hallucination", "hallucination");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(tag_combo), "accent_whisper", "accent_whisper");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(tag_combo), "self_correction_missed", "self_correction_missed");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(tag_combo), "polish_over_edit", "polish_over_edit");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(tag_combo), "punctuation_itn", "punctuation_itn");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(tag_combo), "wrong_tone_profile", "wrong_tone_profile");
+    gtk_combo_box_set_active(GTK_COMBO_BOX(tag_combo), 0);
+    g_signal_connect(tag_combo, "changed", G_CALLBACK(on_debug_error_tag_combo_changed), NULL);
+
+    GtkWidget *tags_entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(tags_entry), "homophone, tech_term");
+    gtk_widget_set_hexpand(tags_entry, TRUE);
+
+    GtkWidget *include_ctx_check = gtk_check_button_new_with_label("Include App Context");
+
+    GtkWidget *hf_repo_entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(hf_repo_entry), "<user>/voxflow-eval-vault");
+    gtk_entry_set_width_chars(GTK_ENTRY(hf_repo_entry), 22);
+
+    GtkWidget *save_case_btn = gtk_button_new_with_label("Save to Local Eval Set");
+    gtk_widget_set_sensitive(save_case_btn, FALSE);
+    g_signal_connect(save_case_btn, "clicked", G_CALLBACK(on_debug_save_case_clicked), NULL);
+
+    GtkWidget *upload_hf_btn = gtk_button_new_with_label("Upload Recording (hf CLI)");
+    gtk_widget_set_sensitive(upload_hf_btn, FALSE);
+    g_signal_connect(upload_hf_btn, "clicked", G_CALLBACK(on_debug_upload_hf_clicked), NULL);
+
+    gtk_box_pack_start(GTK_BOX(fb_row), tag_lbl, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(fb_row), tag_combo, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(fb_row), tags_entry, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(fb_row), include_ctx_check, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(fb_row), hf_repo_entry, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(fb_row), save_case_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(fb_row), upload_hf_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(root), fb_row, FALSE, FALSE, 0);
+
     GtkWidget *btn_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     GtkWidget *play_btn = gtk_button_new_with_label("Play Selected WAV");
     gtk_widget_set_sensitive(play_btn, FALSE);
@@ -1482,10 +2033,12 @@ static void ensure_debug_inspector_window_created(void) {
     GtkWidget *shield_note = gtk_label_new("Password Shield fields record 0 WAVs and 0 transcripts (ring cap 20).");
     gtk_widget_set_halign(shield_note, GTK_ALIGN_END);
     gtk_widget_set_hexpand(shield_note, TRUE);
+    gtk_label_set_selectable(GTK_LABEL(shield_note), TRUE);
+    gtk_label_set_ellipsize(GTK_LABEL(shield_note), PANGO_ELLIPSIZE_MIDDLE);
 
     gtk_box_pack_start(GTK_BOX(btn_bar), play_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(btn_bar), clear_btn, FALSE, FALSE, 0);
-    gtk_box_pack_end(GTK_BOX(btn_bar), shield_note, FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(btn_bar), shield_note, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(root), btn_bar, FALSE, FALSE, 0);
 
     g_desktop.debug_window = win;
@@ -1500,13 +2053,31 @@ static void ensure_debug_inspector_window_created(void) {
     g_desktop.debug_qwen_combo = qwen_combo;
     g_desktop.debug_qwen_backend_combo = qwen_backend_combo;
     g_desktop.debug_qwen_badge_label = qwen_badge;
+    g_desktop.debug_dl_asr_0_6b_btn = dl_asr_0_6b_btn;
+    g_desktop.debug_dl_asr_1_7b_btn = dl_asr_1_7b_btn;
+    g_desktop.debug_dl_qwen_2b_btn = dl_qwen_2b_btn;
+    g_desktop.debug_dl_qwen_4b_btn = dl_qwen_4b_btn;
     g_desktop.debug_list_store = store;
     g_desktop.debug_tree_view = tree;
     g_desktop.debug_detail_meta_label = meta_lbl;
     g_desktop.debug_detail_raw_label = raw_val;
     g_desktop.debug_detail_polished_label = pol_val;
+    g_desktop.debug_expected_entry = expected_entry;
+    g_desktop.debug_magpie_url_entry = magpie_url_entry;
+    g_desktop.debug_magpie_models_entry = magpie_models_entry;
+    g_desktop.debug_run_eval_btn = run_eval_btn;
+    g_desktop.debug_open_chart_btn = open_chart_btn;
+    g_desktop.debug_eval_list_store = eval_store;
+    g_desktop.debug_eval_tree_view = eval_tree;
+    g_desktop.debug_error_tag_combo = tag_combo;
+    g_desktop.debug_error_tags_entry = tags_entry;
+    g_desktop.debug_include_ctx_check = include_ctx_check;
+    g_desktop.debug_hf_repo_entry = hf_repo_entry;
+    g_desktop.debug_save_case_btn = save_case_btn;
+    g_desktop.debug_upload_hf_btn = upload_hf_btn;
     g_desktop.debug_play_btn = play_btn;
     g_desktop.debug_clear_btn = clear_btn;
+    g_desktop.debug_workbench_status_label = shield_note;
 
     refresh_debug_inspector_widgets(true);
 }
@@ -1539,6 +2110,11 @@ void vf_linux_desktop_sync_debug_inspector(
     g_desktop.debug_state.bean_mac_utf8[VF_BEAN_MAC_UTF8_CAP - 1u] = '\0';
     g_desktop.debug_state.bean_firmware_utf8[VF_BEAN_FIRMWARE_UTF8_CAP - 1u] = '\0';
     g_desktop.debug_state.bean_status_utf8[VF_BEAN_STATUS_UTF8_CAP - 1u] = '\0';
+    g_desktop.debug_state.magpie_url_utf8[VF_LINUX_DEBUG_PATH_CAP - 1u] = '\0';
+    g_desktop.debug_state.magpie_models_utf8[VF_LINUX_DEBUG_TEXT_CAP - 1u] = '\0';
+    g_desktop.debug_state.hf_repo_utf8[VF_LINUX_DEBUG_APP_CAP - 1u] = '\0';
+    g_desktop.debug_state.workbench_status_utf8[VF_LINUX_DEBUG_TEXT_CAP - 1u] = '\0';
+    g_desktop.debug_state.default_chart_html_utf8[VF_LINUX_DEBUG_PATH_CAP - 1u] = '\0';
 
     if (rows_changed) {
         size_t copy_n = row_count;
@@ -1552,6 +2128,18 @@ void vf_linux_desktop_sync_debug_inspector(
                 g_desktop.debug_rows[i].raw_utf8[VF_LINUX_DEBUG_TEXT_CAP - 1u] = '\0';
                 g_desktop.debug_rows[i].polished_utf8[VF_LINUX_DEBUG_TEXT_CAP - 1u] = '\0';
                 g_desktop.debug_rows[i].wav_path_utf8[VF_LINUX_DEBUG_PATH_CAP - 1u] = '\0';
+                g_desktop.debug_rows[i].expected_utf8[VF_LINUX_DEBUG_TEXT_CAP - 1u] = '\0';
+                g_desktop.debug_rows[i].error_tags_utf8[VF_LINUX_DEBUG_APP_CAP - 1u] = '\0';
+                g_desktop.debug_rows[i].saved_case_dir_utf8[VF_LINUX_DEBUG_PATH_CAP - 1u] = '\0';
+                g_desktop.debug_rows[i].hf_dataset_url_utf8[VF_LINUX_DEBUG_PATH_CAP - 1u] = '\0';
+                g_desktop.debug_rows[i].chart_html_path_utf8[VF_LINUX_DEBUG_PATH_CAP - 1u] = '\0';
+                if (g_desktop.debug_rows[i].eval_cell_count > VF_LINUX_DEBUG_MAX_EVAL_CELLS) {
+                    g_desktop.debug_rows[i].eval_cell_count = VF_LINUX_DEBUG_MAX_EVAL_CELLS;
+                }
+                for (uint32_t c = 0; c < g_desktop.debug_rows[i].eval_cell_count; ++c) {
+                    g_desktop.debug_rows[i].eval_cells[c].pipeline_utf8[VF_LINUX_DEBUG_APP_CAP - 1u] = '\0';
+                    g_desktop.debug_rows[i].eval_cells[c].transcript_utf8[VF_LINUX_DEBUG_TEXT_CAP - 1u] = '\0';
+                }
             }
         }
         g_desktop.debug_row_count = rows ? copy_n : 0u;
@@ -2558,6 +3146,16 @@ uint32_t vf_linux_desktop_poll_tray_action(void) {
     return action;
 }
 
+bool vf_linux_desktop_poll_inspector_command(VfLinuxDebugInspectorCommand *out_cmd) {
+    if (!out_cmd || g_desktop.inspector_cmd_count == 0) {
+        return false;
+    }
+    *out_cmd = g_desktop.inspector_cmds[g_desktop.inspector_cmd_head];
+    g_desktop.inspector_cmd_head = (g_desktop.inspector_cmd_head + 1u) % 16u;
+    g_desktop.inspector_cmd_count -= 1u;
+    return true;
+}
+
 void vf_linux_desktop_shutdown(void) {
     if (!g_desktop.initialized) {
         return;
@@ -2571,6 +3169,7 @@ void vf_linux_desktop_shutdown(void) {
         gtk_widget_destroy(g_desktop.debug_window);
         g_desktop.debug_window = NULL;
         g_desktop.debug_list_store = NULL;
+        g_desktop.debug_eval_list_store = NULL;
     }
     if (g_desktop.window) {
         gtk_widget_destroy(g_desktop.window);
@@ -2860,7 +3459,7 @@ int32_t vf_linux_hud_self_test(VfLinuxHudSelfTestReport *out_report) {
     dbg_st.case_battery_pct = 80;
     dbg_st.rms_dbfs = -22.5f;
     dbg_st.qwen_available = true;
-    snprintf(dbg_st.version_utf8, sizeof(dbg_st.version_utf8), "%s", "VoxFlow v0.1.13");
+    snprintf(dbg_st.version_utf8, sizeof(dbg_st.version_utf8), "%s", "VoxFlow v0.1.14");
     snprintf(dbg_st.hardware_utf8, sizeof(dbg_st.hardware_utf8), "%s", "SelfTest x86_64");
     snprintf(dbg_st.session_state_utf8, sizeof(dbg_st.session_state_utf8), "%s", "Idle");
     snprintf(dbg_st.audio_backend_utf8, sizeof(dbg_st.audio_backend_utf8), "%s", "closed_idle");
@@ -2883,6 +3482,25 @@ int32_t vf_linux_hud_self_test(VfLinuxHudSelfTestReport *out_report) {
     snprintf(dbg_row.raw_utf8, sizeof(dbg_row.raw_utf8), "%s", "raw utterance");
     snprintf(dbg_row.polished_utf8, sizeof(dbg_row.polished_utf8), "%s", "Polished utterance.");
     snprintf(dbg_row.wav_path_utf8, sizeof(dbg_row.wav_path_utf8), "%s", "/tmp/utt-1-bean.wav");
+    snprintf(dbg_row.expected_utf8, sizeof(dbg_row.expected_utf8), "%s", "Polished utterance.");
+    dbg_row.eval_cell_count = 1u;
+    dbg_row.eval_cells[0].total_weight_bytes = 233874624ULL;
+    dbg_row.eval_cells[0].total_latency_ms = 64.2;
+    dbg_row.eval_cells[0].accuracy_pct = 100.0;
+    dbg_row.eval_cells[0].has_metrics = true;
+    dbg_row.eval_cells[0].zero_edit = true;
+    snprintf(
+        dbg_row.eval_cells[0].pipeline_utf8,
+        sizeof(dbg_row.eval_cells[0].pipeline_utf8),
+        "%s",
+        "SenseVoice-INT8 ncnn + FastPolish"
+    );
+    snprintf(
+        dbg_row.eval_cells[0].transcript_utf8,
+        sizeof(dbg_row.eval_cells[0].transcript_utf8),
+        "%s",
+        "Polished utterance."
+    );
 
     vf_linux_desktop_sync_debug_inspector(&dbg_st, &dbg_row, 1u, true);
     XSync(dpy, False);
@@ -2901,7 +3519,40 @@ int32_t vf_linux_hud_self_test(VfLinuxHudSelfTestReport *out_report) {
                            (gtk_combo_box_get_active(GTK_COMBO_BOX(g_desktop.debug_asr_combo)) == 1) &&
                            (gtk_combo_box_get_active(GTK_COMBO_BOX(g_desktop.debug_qwen_combo)) == 1) &&
                            (g_desktop.debug_qwen_backend_combo != NULL) &&
-                           (gtk_combo_box_get_active(GTK_COMBO_BOX(g_desktop.debug_qwen_backend_combo)) == 2);
+                           (gtk_combo_box_get_active(GTK_COMBO_BOX(g_desktop.debug_qwen_backend_combo)) == 2) &&
+                           (g_desktop.debug_dl_asr_0_6b_btn != NULL) &&
+                           gtk_widget_get_sensitive(g_desktop.debug_dl_asr_0_6b_btn) &&
+                           (g_desktop.debug_dl_qwen_2b_btn != NULL) &&
+                           !gtk_widget_get_sensitive(g_desktop.debug_dl_qwen_2b_btn) &&
+                           (g_desktop.debug_run_eval_btn != NULL) &&
+                           gtk_widget_get_sensitive(g_desktop.debug_run_eval_btn) &&
+                           (g_desktop.debug_save_case_btn != NULL) &&
+                           gtk_widget_get_sensitive(g_desktop.debug_save_case_btn) &&
+                           (g_desktop.debug_upload_hf_btn != NULL) &&
+                           gtk_widget_get_sensitive(g_desktop.debug_upload_hf_btn) &&
+                           (g_desktop.debug_eval_list_store != NULL) &&
+                           (gtk_tree_model_iter_n_children(GTK_TREE_MODEL(g_desktop.debug_eval_list_store), NULL) == 1);
+
+    if (debug_window_ok) {
+        gtk_button_clicked(GTK_BUTTON(g_desktop.debug_dl_asr_0_6b_btn));
+        gtk_button_clicked(GTK_BUTTON(g_desktop.debug_run_eval_btn));
+        gtk_button_clicked(GTK_BUTTON(g_desktop.debug_save_case_btn));
+        vf_linux_desktop_pump_events();
+        uint32_t dl_act = vf_linux_desktop_poll_tray_action();
+        VfLinuxDebugInspectorCommand cmd_eval;
+        VfLinuxDebugInspectorCommand cmd_save;
+        bool got_eval = vf_linux_desktop_poll_inspector_command(&cmd_eval);
+        bool got_save = vf_linux_desktop_poll_inspector_command(&cmd_save);
+        debug_window_ok = debug_window_ok &&
+                          (dl_act == VF_LINUX_TRAY_ACTION_DOWNLOAD_QWEN3_ASR_0_6B) &&
+                          got_eval &&
+                          (cmd_eval.cmd_tag == VF_LINUX_INSPECTOR_CMD_RUN_EVAL) &&
+                          (cmd_eval.utterance_id == 1u) &&
+                          (strcmp(cmd_eval.expected_utf8, "Polished utterance.") == 0) &&
+                          got_save &&
+                          (cmd_save.cmd_tag == VF_LINUX_INSPECTOR_CMD_SAVE_FEEDBACK) &&
+                          (cmd_save.utterance_id == 1u);
+    }
     if (g_desktop.debug_window) {
         gboolean hid = gtk_widget_hide_on_delete(g_desktop.debug_window);
         vf_linux_desktop_pump_events();

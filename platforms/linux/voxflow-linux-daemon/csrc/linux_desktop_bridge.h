@@ -25,6 +25,12 @@ enum VfLinuxHudBackendTag {
 #define VF_LINUX_DEBUG_TEXT_CAP 512u
 #define VF_LINUX_DEBUG_PATH_CAP 512u
 #define VF_LINUX_DEBUG_MAX_ROWS 20u
+#define VF_LINUX_DEBUG_MAX_EVAL_CELLS 16u
+
+#define VF_LINUX_PARETO_DL_BIT_ASR_0_6B (1u << 0)
+#define VF_LINUX_PARETO_DL_BIT_ASR_1_7B (1u << 1)
+#define VF_LINUX_PARETO_DL_BIT_QWEN_2B (1u << 2)
+#define VF_LINUX_PARETO_DL_BIT_QWEN_4B (1u << 3)
 
 enum VfLinuxTrayActionTag {
     VF_LINUX_TRAY_ACTION_NONE = 0,
@@ -47,8 +53,41 @@ enum VfLinuxTrayActionTag {
     VF_LINUX_TRAY_ACTION_SET_QWEN_BACKEND_AUTO = 17,
     VF_LINUX_TRAY_ACTION_SET_QWEN_BACKEND_0_6B = 18,
     VF_LINUX_TRAY_ACTION_SET_QWEN_BACKEND_2B = 19,
-    VF_LINUX_TRAY_ACTION_SET_QWEN_BACKEND_4B = 20
+    VF_LINUX_TRAY_ACTION_SET_QWEN_BACKEND_4B = 20,
+    VF_LINUX_TRAY_ACTION_DOWNLOAD_QWEN3_ASR_0_6B = 21,
+    VF_LINUX_TRAY_ACTION_DOWNLOAD_QWEN3_ASR_1_7B = 22,
+    VF_LINUX_TRAY_ACTION_DOWNLOAD_QWEN35_2B = 23,
+    VF_LINUX_TRAY_ACTION_DOWNLOAD_QWEN35_4B = 24
 };
+
+enum VfLinuxInspectorCmdTag {
+    VF_LINUX_INSPECTOR_CMD_NONE = 0,
+    VF_LINUX_INSPECTOR_CMD_RUN_EVAL = 1,
+    VF_LINUX_INSPECTOR_CMD_SAVE_FEEDBACK = 2,
+    VF_LINUX_INSPECTOR_CMD_UPLOAD_HF = 3
+};
+
+typedef struct VfLinuxDebugInspectorCommand {
+    uint32_t cmd_tag;
+    uint64_t utterance_id;
+    bool include_app_context;
+    char expected_utf8[VF_LINUX_DEBUG_TEXT_CAP];
+    char magpie_url_utf8[VF_LINUX_DEBUG_PATH_CAP];
+    char magpie_models_utf8[VF_LINUX_DEBUG_TEXT_CAP];
+    char error_tags_utf8[VF_LINUX_DEBUG_APP_CAP];
+    char hf_repo_utf8[VF_LINUX_DEBUG_APP_CAP];
+} VfLinuxDebugInspectorCommand;
+
+typedef struct VfLinuxDebugEvalCell {
+    uint64_t total_weight_bytes;
+    double total_latency_ms;
+    double accuracy_pct;
+    bool is_cloud_reference;
+    bool has_metrics;
+    bool zero_edit;
+    char pipeline_utf8[VF_LINUX_DEBUG_APP_CAP];
+    char transcript_utf8[VF_LINUX_DEBUG_TEXT_CAP];
+} VfLinuxDebugEvalCell;
 
 typedef struct VfLinuxDebugInspectorState {
     uint32_t asr_model_tag;
@@ -56,6 +95,7 @@ typedef struct VfLinuxDebugInspectorState {
     uint32_t qwen_backend_tag;
     uint32_t installed_asr_mask;
     uint32_t installed_qwen_mask;
+    uint32_t downloading_bundle_mask;
     uint32_t bean_phase_tag;
     int32_t bean_battery_pct;
     int32_t case_battery_pct;
@@ -63,6 +103,8 @@ typedef struct VfLinuxDebugInspectorState {
     bool qwen_available;
     bool secure_field_active;
     bool bean_hot_mic_standby;
+    bool eval_busy;
+    bool feedback_busy;
     char version_utf8[VF_LINUX_DEBUG_VERSION_CAP];
     char hardware_utf8[VF_LINUX_DEBUG_HARDWARE_CAP];
     char session_state_utf8[VF_LINUX_DEBUG_SESSION_CAP];
@@ -70,6 +112,11 @@ typedef struct VfLinuxDebugInspectorState {
     char bean_mac_utf8[VF_BEAN_MAC_UTF8_CAP];
     char bean_firmware_utf8[VF_BEAN_FIRMWARE_UTF8_CAP];
     char bean_status_utf8[VF_BEAN_STATUS_UTF8_CAP];
+    char magpie_url_utf8[VF_LINUX_DEBUG_PATH_CAP];
+    char magpie_models_utf8[VF_LINUX_DEBUG_TEXT_CAP];
+    char hf_repo_utf8[VF_LINUX_DEBUG_APP_CAP];
+    char workbench_status_utf8[VF_LINUX_DEBUG_TEXT_CAP];
+    char default_chart_html_utf8[VF_LINUX_DEBUG_PATH_CAP];
 } VfLinuxDebugInspectorState;
 
 typedef struct VfLinuxDebugUtteranceRow {
@@ -81,11 +128,18 @@ typedef struct VfLinuxDebugUtteranceRow {
     uint32_t qwen_mode_tag;
     uint32_t qwen_backend_tag;
     uint32_t polish_tier_tag;
+    uint32_t eval_cell_count;
     float rms_dbfs;
     char app_profile_utf8[VF_LINUX_DEBUG_APP_CAP];
     char raw_utf8[VF_LINUX_DEBUG_TEXT_CAP];
     char polished_utf8[VF_LINUX_DEBUG_TEXT_CAP];
     char wav_path_utf8[VF_LINUX_DEBUG_PATH_CAP];
+    char expected_utf8[VF_LINUX_DEBUG_TEXT_CAP];
+    char error_tags_utf8[VF_LINUX_DEBUG_APP_CAP];
+    char saved_case_dir_utf8[VF_LINUX_DEBUG_PATH_CAP];
+    char hf_dataset_url_utf8[VF_LINUX_DEBUG_PATH_CAP];
+    char chart_html_path_utf8[VF_LINUX_DEBUG_PATH_CAP];
+    VfLinuxDebugEvalCell eval_cells[VF_LINUX_DEBUG_MAX_EVAL_CELLS];
 } VfLinuxDebugUtteranceRow;
 
 typedef struct VfLinuxHudSelfTestReport {
@@ -131,7 +185,10 @@ void vf_linux_desktop_set_bean_tray_state(
 /** Pops the next queued `VfLinuxTrayActionTag` (`VF_LINUX_TRAY_ACTION_NONE` when empty). */
 uint32_t vf_linux_desktop_poll_tray_action(void);
 
-/** Synchronizes live pipeline overrides, Anker Bean telemetry, RMS meter, and recent utterances into the GTK3 Debug Inspector. */
+/** Pops the next queued `VfLinuxDebugInspectorCommand` (`false` when empty). */
+bool vf_linux_desktop_poll_inspector_command(VfLinuxDebugInspectorCommand *out_cmd);
+
+/** Synchronizes live pipeline overrides, Anker Bean telemetry, RMS meter, workbench state, and recent utterances into the GTK3 Debug Inspector. */
 void vf_linux_desktop_sync_debug_inspector(
     const VfLinuxDebugInspectorState *state,
     const VfLinuxDebugUtteranceRow *rows,

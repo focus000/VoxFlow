@@ -735,6 +735,132 @@ int32_t vf_ncnn_quantize_bf16_to_wq801(
     const char *out_wq801_bin_utf8
 );
 
+/** Host-platform ASR callback invoked by desktop evaluation matrix runs for CoreML ANE and Apple Speech targets. */
+typedef int32_t (*VfEvalTranscribeAsrFn)(
+    void *user_data,
+    uint32_t asr_model_tag,
+    const float *pcm_16k_f32,
+    size_t sample_count,
+    const char *hotwords_json_utf8,
+    size_t hotwords_json_len,
+    char *out_transcript_utf8,
+    size_t out_cap,
+    size_t *out_written,
+    double *out_latency_ms
+);
+
+/** Host-platform neural SLM polish callback invoked by desktop evaluation matrix runs for CoreML ANE Qwen targets. */
+typedef int32_t (*VfEvalPolishSlmFn)(
+    void *user_data,
+    uint32_t qwen_backend_tag,
+    const char *raw_utf8,
+    size_t raw_len,
+    uint32_t profile_tag,
+    const char *selected_utf8,
+    size_t selected_len,
+    char *out_polished_utf8,
+    size_t out_cap,
+    size_t *out_written,
+    double *out_latency_ms
+);
+
+/** Downward host evaluation callback table bridging macOS Swift `CoreMLANERunner` into `voxflow-eval`. */
+typedef struct VfEvalHostBridgeVTable {
+    void *user_data;
+    VfEvalTranscribeAsrFn transcribe_asr;
+    VfEvalPolishSlmFn polish_slm;
+} VfEvalHostBridgeVTable;
+
+/** Evaluates a single utterance across an `(ASR x Polish)` JSON specification and writes UTF-8 JSON (`VF_ERR_BUFFER_TOO_SMALL` sets `*out_required_len = len + 1`; `VF_OK` sets `*out_required_len = len`). */
+int32_t vf_eval_run_utterance_json(
+    const char *request_json_utf8,
+    size_t request_json_len,
+    const VfEvalHostBridgeVTable *host_bridge,
+    char *out_json_utf8,
+    size_t out_cap,
+    size_t *out_required_len
+);
+
+/** Evaluates a multi-clip corpus across `(ASR x Polish)`, optionally writes `.svg`/`.html` Pareto artifacts, and writes UTF-8 JSON. */
+int32_t vf_eval_run_corpus_json(
+    const char *request_json_utf8,
+    size_t request_json_len,
+    const VfEvalHostBridgeVTable *host_bridge,
+    char *out_json_utf8,
+    size_t out_cap,
+    size_t *out_required_len
+);
+
+/** Probes a Magpie gateway (`GET /api/hello`, `/models?kind=transcription`, `/models`) and writes `MagpieDiscoveryReport` UTF-8 JSON. */
+int32_t vf_eval_discover_magpie_json(
+    const char *config_json_utf8,
+    size_t config_json_len,
+    char *out_json_utf8,
+    size_t out_cap,
+    size_t *out_required_len
+);
+
+/** Loads `<state_dir>/debug_workbench.json` (`NULL` or empty `state_dir_utf8` resolves default state directory) into `out_json_utf8`. */
+int32_t vf_eval_load_workbench_config_json(
+    const char *state_dir_utf8,
+    char *out_json_utf8,
+    size_t out_cap,
+    size_t *out_required_len
+);
+
+/** Atomically persists `DebugWorkbenchConfig` UTF-8 JSON (`0600`) to `<state_dir>/debug_workbench.json`. */
+int32_t vf_eval_save_workbench_config_json(
+    const char *state_dir_utf8,
+    const char *config_json_utf8,
+    size_t config_json_len
+);
+
+/** Saves a non-secure dictation feedback case (`dsp_in_16k.flac` + `case.json` + `manifest.jsonl`) and writes `SavedEvalCaseReceipt` UTF-8 JSON. */
+int32_t vf_eval_save_feedback_case_json(
+    const char *request_json_utf8,
+    size_t request_json_len,
+    char *out_json_utf8,
+    size_t out_cap,
+    size_t *out_required_len
+);
+
+/** Uploads a saved local feedback case directory to a private HuggingFace Dataset repo via `hf` CLI and writes `HfUploadReceipt` UTF-8 JSON. */
+int32_t vf_eval_upload_hf_case_json(
+    const char *case_dir_utf8,
+    const char *repo_override_utf8,
+    char *out_json_utf8,
+    size_t out_cap,
+    size_t *out_required_len
+);
+
+/** Lists saved non-secure user feedback cases in `<eval_set_dir>/user_cases/` and writes `{"cases":[...]}` UTF-8 JSON. */
+int32_t vf_eval_list_cases_json(
+    const char *eval_set_dir_utf8,
+    char *out_json_utf8,
+    size_t out_cap,
+    size_t *out_required_len
+);
+
+/** Recomputes `CER`, `WER`, mixed CJK-Latin `MER`, and `Zero-Edit` in `< 0.1 ms` for live ground-truth editing. */
+int32_t vf_eval_score_text_json(
+    const char *request_json_utf8,
+    size_t request_json_len,
+    char *out_json_utf8,
+    size_t out_cap,
+    size_t *out_required_len
+);
+
+/** Renders a `ParetoBenchmarkChart` JSON payload as standalone `.svg` (`metric_tag`: `0..=2`) or interactive `.html`. */
+int32_t vf_eval_render_pareto_chart(
+    const char *chart_json_utf8,
+    size_t chart_json_len,
+    uint32_t metric_tag,
+    bool as_interactive_html,
+    char *out_utf8,
+    size_t out_cap,
+    size_t *out_required_len
+);
+
 #ifdef __cplusplus
 }
 #endif

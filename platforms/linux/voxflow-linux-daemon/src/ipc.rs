@@ -19,6 +19,7 @@ use crate::debug_inspector::DebugStatusSummary;
 pub const ENV_SOCKET_PATH: &str = "VOXFLOW_SOCKET";
 pub const ENV_DATA_DIR: &str = "VOXFLOW_DATA_DIR";
 pub const ENV_STATE_DIR: &str = "VOXFLOW_STATE_DIR";
+pub const ENV_EVAL_SET_DIR: &str = "VOXFLOW_EVAL_SET_DIR";
 pub const ENV_DEBUG_CAPTURE_DIR: &str = "VOXFLOW_DEBUG_CAPTURE_DIR";
 pub const BINARY_FRAME_MAGIC: [u8; 2] = [b'V', b'F'];
 pub const MAX_IPC_FRAME_BYTES: usize = 512 * 1024;
@@ -136,6 +137,30 @@ pub fn resolve_debug_capture_dir() -> PathBuf {
 /// Resolves the persisted `debug_overrides.json` path storing [`voxflow_types::PipelineOverrideConfig`].
 pub fn resolve_debug_overrides_path() -> PathBuf {
     resolve_voxflow_state_dir().join("debug_overrides.json")
+}
+
+/// Resolves the local user evaluation dataset directory (`$VOXFLOW_EVAL_SET_DIR` or `<state_dir>/eval-set`).
+pub fn resolve_linux_eval_set_dir() -> PathBuf {
+    if let Some(override_dir) = env::var_os(ENV_EVAL_SET_DIR) {
+        if !override_dir.is_empty() {
+            return PathBuf::from(override_dir);
+        }
+    }
+    if env::var_os(ENV_STATE_DIR).is_some_and(|v| !v.is_empty())
+        || env::var_os(ENV_DATA_DIR).is_some_and(|v| !v.is_empty())
+    {
+        return resolve_voxflow_state_dir().join("eval-set");
+    }
+    voxflow_eval::resolve_default_eval_set_dir()
+}
+
+/// Resolves the default `<state_dir>/benchmark-pareto.svg` and `<state_dir>/benchmark-pareto.html` paths.
+pub fn resolve_default_pareto_chart_paths() -> (PathBuf, PathBuf) {
+    let dir = resolve_voxflow_state_dir();
+    (
+        dir.join("benchmark-pareto.svg"),
+        dir.join("benchmark-pareto.html"),
+    )
 }
 
 fn current_euid() -> u32 {
@@ -390,6 +415,7 @@ pub enum IpcRequest {
         qwen_backend: QwenBackendSelection,
     },
     DebugClearCaptures,
+    DebugReloadCaptures,
     DebugOpenInspector,
     Status,
     Ping,

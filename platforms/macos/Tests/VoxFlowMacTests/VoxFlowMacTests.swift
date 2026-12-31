@@ -2699,11 +2699,11 @@ struct MacBookProDeduplicationAndSpeechRegressionTests {
         #expect(downloadingStatus.menuBarSummary == "Engine: Downloading Local Speech Models…")
     }
 
-    @Test("Electron / Cursor / WeChat AX Bypass & Monotonic v0.1.13 Version Rank")
+    @Test("Electron / Cursor / WeChat AX Bypass & Monotonic v0.1.14 Version Rank")
     @MainActor
     func electronAxBypassAndVersionRank() {
-        #expect(VoxFlowCoordinator.appVersionDisplayString == "v0.1.13")
-        #expect(VoxFlowCoordinator.versionRank() == 113)
+        #expect(VoxFlowCoordinator.appVersionDisplayString == "v0.1.14")
+        #expect(VoxFlowCoordinator.versionRank() == 114)
 
         let injector = AXContextInjector()
         for bundleID in [

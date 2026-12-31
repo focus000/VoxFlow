@@ -317,11 +317,11 @@ public final class VoxFlowCoordinator {
     public static let openWelcomeNotificationName = Notification.Name("com.voxflow.macos.openWelcome")
     public static let openDebugInspectorNotificationName = Notification.Name("com.voxflow.macos.openDebugInspector")
 
-    /// Semantic release version formatted as `vX.Y.Z` from `CFBundleShortVersionString` (falling back to `"v0.1.13"` in unbundled SPM tests).
+    /// Semantic release version formatted as `vX.Y.Z` from `CFBundleShortVersionString` (falling back to `"v0.1.14"` in unbundled SPM tests).
     public nonisolated static var appVersionDisplayString: String {
         let raw = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !raw.isEmpty else { return "v0.1.13" }
+        guard !raw.isEmpty else { return "v0.1.14" }
         return raw.hasPrefix("v") ? raw : "v\(raw)"
     }
 
@@ -347,7 +347,7 @@ public final class VoxFlowCoordinator {
         {
             return buildInt
         }
-        return 113
+        return 114
     }
 
     nonisolated private static let modelAutoFetchGuard = OSAllocatedUnfairLock(initialState: false)
@@ -378,6 +378,8 @@ public final class VoxFlowCoordinator {
     public let beanSession: VoxBeanSession?
     public let beanBluetoothClient: AnkerBeanBluetoothClient?
     public let debugCaptureStore: DebugCaptureStore
+    public let evalStateDirectory: URL?
+    public let evalSetDirectory: URL
 
     public private(set) var hudSnapshot: HudCapsuleSnapshot = .idle
     public private(set) var beanStatus: BeanDriveSnapshot = .unpaired
@@ -389,6 +391,33 @@ public final class VoxFlowCoordinator {
     public private(set) var engineRuntimeStatus: ANERuntimeStatus
     public private(set) var isMicrophoneAuthorized: Bool
     public private(set) var isAccessibilityTrusted: Bool
+
+    /// Persisted Magpie gateway, selected remote models, and HuggingFace Dataset vault config (`debug_workbench.json`), decoupled from live IME overrides.
+    public var evalWorkbenchConfig: VoxDebugWorkbenchConfig = VoxDebugWorkbenchConfig()
+    /// Decoupled multi-model ASR selection matrix (`Local Pareto ASR + Magpie Remote ASR`) that never mutates `debugASRModelChoice`.
+    public var evalSelectedAsrTargets: [VoxEvalAsrTarget] = []
+    /// Decoupled multi-model post-ASR polish matrix (`Bypass / Deterministic FastPolish / Local SLM / Magpie Remote Polish`) that never mutates `debugQwenPolishMode` or `debugQwenBackendChoice`.
+    public var evalSelectedPolishTargets: [VoxEvalPolishTarget] = [.deterministicFastPolish]
+    /// Target WAV variant (`Conditioned Pipeline WAV` vs `Anker Bean Raw WAV`) evaluated by 1-click multi-model matrix runs.
+    public var evalWavVariant: DebugWavVariant = .conditionedPipeline
+    /// Active Y-axis metric tab (`100% - MER%`, `Zero-Edit Rate`, or `100% - Verbatim`) on the inline Pareto chart.
+    public var evalChartYMetric: VoxChartYMetric = .accuracy
+    /// Quick-add model ID draft for Magpie remote ASR or chat polish models.
+    public var magpieQuickAddModelID: String = ""
+    public private(set) var magpieDiscoveryReport: VoxMagpieDiscoveryReport?
+    public private(set) var latestUtteranceEvalReport: VoxUtteranceEvalReport?
+    public private(set) var latestCorpusEvalReport: VoxCorpusEvalReport?
+    public private(set) var latestParetoChart: VoxParetoBenchmarkChart?
+    public private(set) var isDiscoveringMagpie: Bool = false
+    public private(set) var isRunningEvalMatrix: Bool = false
+    public private(set) var isSavingFeedbackCase: Bool = false
+    public private(set) var isUploadingHfCase: Bool = false
+    public private(set) var evalStatusBanner: String?
+    public private(set) var evalErrorBanner: String?
+    public private(set) var feedbackStatusBanner: String?
+    public private(set) var feedbackErrorBanner: String?
+    public private(set) var lastExportedSvgURL: URL?
+    public private(set) var lastExportedHtmlURL: URL?
 
     /// Runtime ASR recognizer override controlled from the Debug Inspector (`.auto` by default).
     public var debugASRModelChoice: DebugASRModelChoice = .auto {
@@ -568,6 +597,68 @@ public final class VoxFlowCoordinator {
         let createdDebugStore = DebugCaptureStore(storageDirectory: resolvedDebugDir)
         createdDebugStore.refreshModelAvailability(aneRunner: aneRunner)
         self.debugCaptureStore = createdDebugStore
+
+        let resolvedEvalStateDir: URL?
+        if let explicitStateEnv = environment["VOXFLOW_STATE_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicitStateEnv.isEmpty
+        {
+            resolvedEvalStateDir = URL(fileURLWithPath: explicitStateEnv, isDirectory: true)
+        } else if resolvedDebugDir != nil {
+            resolvedEvalStateDir = createdDebugStore.storageDirectory.deletingLastPathComponent()
+        } else {
+            resolvedEvalStateDir = nil
+        }
+        self.evalStateDirectory = resolvedEvalStateDir
+
+        if let explicitEvalEnv = environment["VOXFLOW_EVAL_SET_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicitEvalEnv.isEmpty
+        {
+            self.evalSetDirectory = URL(fileURLWithPath: explicitEvalEnv, isDirectory: true)
+        } else if let resolvedEvalStateDir {
+            self.evalSetDirectory = resolvedEvalStateDir.appendingPathComponent("eval-set", isDirectory: true)
+        } else {
+            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            self.evalSetDirectory = appSupport
+                .appendingPathComponent("VoxFlow", isDirectory: true)
+                .appendingPathComponent("eval-set", isDirectory: true)
+        }
+
+        let loadedWorkbench = (try? VoxEvalBridge.loadWorkbenchConfig(stateDirectory: resolvedEvalStateDir))
+            ?? VoxDebugWorkbenchConfig()
+        self.evalWorkbenchConfig = loadedWorkbench
+
+        var initialAsrs: [VoxEvalAsrTarget] = []
+        if createdDebugStore.isCoreMLBundleInstalled || aneRunner.isCoreMLANEActive {
+            initialAsrs.append(.local(.coremlSenseVoiceANE))
+        }
+        if createdDebugStore.ncnnModelState.isReady {
+            initialAsrs.append(.local(.ncnnSenseVoiceInt8))
+        }
+        if initialAsrs.isEmpty {
+            initialAsrs.append(.local(.coremlSenseVoiceANE))
+        }
+        for magpieID in loadedWorkbench.selectedMagpieAsrModels {
+            let target = VoxEvalAsrTarget.magpie(modelID: magpieID)
+            if !initialAsrs.contains(target) {
+                initialAsrs.append(target)
+            }
+        }
+        self.evalSelectedAsrTargets = initialAsrs
+
+        var initialPolishes: [VoxEvalPolishTarget] = [.deterministicFastPolish]
+        for magpiePolishID in loadedWorkbench.selectedMagpiePolishModels {
+            let target = VoxEvalPolishTarget.magpieChat(modelID: magpiePolishID)
+            if !initialPolishes.contains(target) {
+                initialPolishes.append(target)
+            }
+        }
+        self.evalSelectedPolishTargets = initialPolishes
+
+        if let restoredRecord = createdDebugStore.selectedRecord {
+            self.latestUtteranceEvalReport = restoredRecord.evalMatrixReport
+            self.latestParetoChart = restoredRecord.evalParetoChart
+        }
 
         let resolvedBeanDir: URL?
         if let customBeanStorageDirectory {
@@ -883,7 +974,17 @@ public final class VoxFlowCoordinator {
         }
     }
 
-    /// Launches SHA-256-verified download and atomic installation of `voxflow-models-ncnn-v0.1.10.tar.gz` into `~/Library/Application Support/VoxFlow/models`.
+    /// Launches SHA-256-verified download or retry of base Apple Silicon CoreML ANE SenseVoice & Silero VAD models.
+    public func downloadBaseCoreMLModelsFromUI() {
+        let store = debugCaptureStore
+        let runner = aneRunner
+        Task { @MainActor [weak self] in
+            _ = await store.downloadAndInstallBaseCoreMLModels(aneRunner: runner)
+            self?.engineRuntimeStatus = runner.runtimeStatus
+        }
+    }
+
+    /// Launches SHA-256-verified download and atomic installation of `voxflow-models-ncnn-v0.1.13.tar.gz` into `~/Library/Application Support/VoxFlow/models`.
     public func downloadNcnnComparisonModelsFromUI() {
         let store = debugCaptureStore
         let runner = aneRunner
@@ -898,6 +999,547 @@ public final class VoxFlowCoordinator {
         let runner = aneRunner
         Task { @MainActor in
             _ = await store.downloadAndInstallOptionalBundle(bundle, aneRunner: runner)
+        }
+    }
+
+    /// Persists `evalWorkbenchConfig` (`0600` atomic `debug_workbench.json`) including selected Magpie ASR and polish model IDs.
+    public func persistEvalWorkbenchConfig() {
+        var updated = evalWorkbenchConfig
+        updated.selectedMagpieAsrModels = evalSelectedAsrTargets.compactMap { target in
+            if case .magpie(let modelID, _) = target {
+                return modelID
+            }
+            return nil
+        }
+        updated.selectedMagpiePolishModels = evalSelectedPolishTargets.compactMap { target in
+            if case .magpieChat(let modelID) = target {
+                return modelID
+            }
+            return nil
+        }
+        evalWorkbenchConfig = updated
+        do {
+            try VoxEvalBridge.saveWorkbenchConfig(updated, stateDirectory: evalStateDirectory)
+        } catch {
+            evalErrorBanner = error.localizedDescription
+        }
+    }
+
+    /// Updates Magpie OpenAI-compatible gateway connection credentials and persists `debug_workbench.json`.
+    public func updateMagpieGateway(baseURL: String, apiKey: String) {
+        evalWorkbenchConfig.magpie.baseURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? VoxMagpieGatewayConfig.defaultBaseURL
+            : baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        evalWorkbenchConfig.magpie.apiKey = apiKey
+        persistEvalWorkbenchConfig()
+    }
+
+    /// Updates the optional private HuggingFace Dataset repo override (`<owner>/<repo>` or empty for auto `<hf-user>/voxflow-eval-vault`).
+    public func updateHfDatasetRepoOverride(_ repo: String) {
+        let trimmed = repo.trimmingCharacters(in: .whitespacesAndNewlines)
+        evalWorkbenchConfig.hfDatasetRepo = trimmed.isEmpty ? nil : trimmed
+        persistEvalWorkbenchConfig()
+    }
+
+    /// Returns `true` when `target` is checked in the decoupled Multi-Model Eval ASR matrix.
+    public func isEvalAsrTargetSelected(_ target: VoxEvalAsrTarget) -> Bool {
+        evalSelectedAsrTargets.contains(target)
+    }
+
+    /// Toggles `target` inside the decoupled Multi-Model Eval ASR matrix without touching `debugASRModelChoice`.
+    public func toggleEvalAsrTarget(_ target: VoxEvalAsrTarget) {
+        if let idx = evalSelectedAsrTargets.firstIndex(of: target) {
+            if evalSelectedAsrTargets.count > 1 {
+                evalSelectedAsrTargets.remove(at: idx)
+            }
+        } else {
+            evalSelectedAsrTargets.append(target)
+        }
+        persistEvalWorkbenchConfig()
+    }
+
+    /// Returns `true` when `target` is checked in the decoupled Multi-Model Eval Polish matrix.
+    public func isEvalPolishTargetSelected(_ target: VoxEvalPolishTarget) -> Bool {
+        evalSelectedPolishTargets.contains(target)
+    }
+
+    /// Toggles `target` inside the decoupled Multi-Model Eval Polish matrix without touching `debugQwenPolishMode` or `debugQwenBackendChoice`.
+    public func toggleEvalPolishTarget(_ target: VoxEvalPolishTarget) {
+        if let idx = evalSelectedPolishTargets.firstIndex(of: target) {
+            if evalSelectedPolishTargets.count > 1 {
+                evalSelectedPolishTargets.remove(at: idx)
+            }
+        } else {
+            evalSelectedPolishTargets.append(target)
+        }
+        persistEvalWorkbenchConfig()
+    }
+
+    /// Adds and selects a remote Magpie ASR model ID (for example `openai/gpt-4o-transcribe`, `qwen-cn/qwen3-asr-flash`, `google/gemini-2.5-flash`, `volcengine/doubao-seed-asr-2.0`).
+    public func addMagpieAsrModel(_ rawModelID: String) {
+        let clean = rawModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        let target = VoxEvalAsrTarget.magpie(modelID: clean)
+        if !evalSelectedAsrTargets.contains(target) {
+            evalSelectedAsrTargets.append(target)
+        }
+        if !evalWorkbenchConfig.selectedMagpieAsrModels.contains(clean) {
+            evalWorkbenchConfig.selectedMagpieAsrModels.append(clean)
+        }
+        persistEvalWorkbenchConfig()
+    }
+
+    /// Adds and selects a remote Magpie chat polish model ID (for example `openai/gpt-4.1-mini` or `google/gemini-2.5-flash`).
+    public func addMagpiePolishModel(_ rawModelID: String) {
+        let clean = rawModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        let target = VoxEvalPolishTarget.magpieChat(modelID: clean)
+        if !evalSelectedPolishTargets.contains(target) {
+            evalSelectedPolishTargets.append(target)
+        }
+        if !evalWorkbenchConfig.selectedMagpiePolishModels.contains(clean) {
+            evalWorkbenchConfig.selectedMagpiePolishModels.append(clean)
+        }
+        persistEvalWorkbenchConfig()
+    }
+
+    /// All unique Magpie ASR candidate model IDs combining discovered endpoints, saved config, and active selections.
+    public var availableMagpieAsrModelIDs: [String] {
+        var seen = Set<String>()
+        var ordered: [String] = []
+        if let disc = magpieDiscoveryReport {
+            for entry in disc.allAsrCapableModels where seen.insert(entry.id).inserted {
+                ordered.append(entry.id)
+            }
+        }
+        for id in evalWorkbenchConfig.selectedMagpieAsrModels where seen.insert(id).inserted {
+            ordered.append(id)
+        }
+        for target in evalSelectedAsrTargets {
+            if case .magpie(let id, _) = target, seen.insert(id).inserted {
+                ordered.append(id)
+            }
+        }
+        return ordered
+    }
+
+    /// All unique Magpie chat polish candidate model IDs combining discovered `/models`, saved config, and active selections.
+    public var availableMagpiePolishModelIDs: [String] {
+        var seen = Set<String>()
+        var ordered: [String] = []
+        if let disc = magpieDiscoveryReport {
+            for entry in disc.chatModels where seen.insert(entry.id).inserted {
+                ordered.append(entry.id)
+            }
+        }
+        for id in evalWorkbenchConfig.selectedMagpiePolishModels where seen.insert(id).inserted {
+            ordered.append(id)
+        }
+        for target in evalSelectedPolishTargets {
+            if case .magpieChat(let id) = target, seen.insert(id).inserted {
+                ordered.append(id)
+            }
+        }
+        return ordered
+    }
+
+    /// Probes the configured Magpie gateway (`GET /api/hello`, `/models?kind=transcription`, `/models`) off the main actor.
+    @discardableResult
+    public func discoverMagpieGatewayModels() async -> VoxMagpieDiscoveryReport? {
+        guard !isDiscoveringMagpie else { return nil }
+        isDiscoveringMagpie = true
+        evalErrorBanner = nil
+        persistEvalWorkbenchConfig()
+        let gatewayConfig = evalWorkbenchConfig.magpie
+        defer { isDiscoveringMagpie = false }
+
+        do {
+            let report = try await Task.detached(priority: .userInitiated) {
+                try VoxEvalBridge.discoverMagpieModels(config: gatewayConfig)
+            }.value
+            magpieDiscoveryReport = report
+            let gwTitle = [report.gatewayName, report.gatewayVersion]
+                .compactMap { $0 }
+                .joined(separator: " ")
+            evalStatusBanner = "Discovered \(report.allAsrCapableModels.count) ASR + \(report.chatModels.count) chat models\(gwTitle.isEmpty ? "" : " (\(gwTitle))")"
+            return report
+        } catch {
+            evalErrorBanner = error.localizedDescription
+            return nil
+        }
+    }
+
+    /// Runs the decoupled `(ASR x Polish)` evaluation matrix on `recordID` without mutating live IME dictation overrides, setting `audioNeedsConditioning = true` for `.ankerBeanRaw` and `false` for `.conditionedPipeline`.
+    @discardableResult
+    public func runMultiModelEvalOnRecord(
+        _ recordID: UUID,
+        wavVariant: DebugWavVariant? = nil
+    ) async -> VoxUtteranceEvalReport? {
+        guard !isRunningEvalMatrix else { return nil }
+        guard let record = debugCaptureStore.records.first(where: { $0.id == recordID }),
+              !record.isSecureField
+        else {
+            return nil
+        }
+
+        let requestedVariant = wavVariant ?? evalWavVariant
+        let resolvedVariant: DebugWavVariant
+        let audioURL: URL
+        if requestedVariant == .ankerBeanRaw, let beanURL = record.beanRawWavURL {
+            resolvedVariant = .ankerBeanRaw
+            audioURL = beanURL
+        } else {
+            resolvedVariant = .conditionedPipeline
+            audioURL = record.pipelineWavURL
+        }
+
+        let asrTargets = evalSelectedAsrTargets
+        let polishTargets = evalSelectedPolishTargets
+        guard !asrTargets.isEmpty, !polishTargets.isEmpty else {
+            evalErrorBanner = "Select at least 1 ASR model and 1 polish target."
+            return nil
+        }
+
+        let needsConditioning = (resolvedVariant == .ankerBeanRaw)
+        let expectedTrimmed = record.expectedTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let request = VoxUtteranceEvalRequest(
+            clipID: "utt-\(record.sessionID)",
+            samples16k: [],
+            audioPath: audioURL.path,
+            audioNeedsConditioning: needsConditioning,
+            asrTargets: asrTargets,
+            polishTargets: polishTargets,
+            contextProfile: VoxEvalContextProfile(
+                tag: record.contextProfile,
+                languageHint: record.languageHint,
+                selectedText: record.selectedText.isEmpty ? nil : record.selectedText
+            ),
+            locale: record.localeIdentifier,
+            selectedText: record.selectedText.isEmpty ? nil : record.selectedText,
+            hotwords: lexiconStore.entries.map(\.canonical),
+            expectedTranscript: expectedTrimmed.isEmpty ? nil : expectedTrimmed,
+            verbatimReference: nil,
+            magpieConfig: evalWorkbenchConfig.magpie,
+            modelsDir: aneRunner.ncnnModelsDirectory?.path,
+            coremlDir: aneRunner.modelDirectory.path
+        )
+
+        isRunningEvalMatrix = true
+        evalErrorBanner = nil
+        let runner = aneRunner
+        defer { isRunningEvalMatrix = false }
+
+        do {
+            let report = try await Task.detached(priority: .userInitiated) {
+                try VoxEvalBridge.runUtteranceMatrix(request, aneRunner: runner)
+            }.value
+            let chart = VoxParetoBenchmarkChart.fromUtteranceReport(report)
+            debugCaptureStore.setEvalMatrixResult(report: report, chart: chart, forRecordID: recordID)
+            latestUtteranceEvalReport = report
+            latestParetoChart = chart
+            evalStatusBanner = "Evaluated \(report.cells.count) pipeline cells (\(asrTargets.count) ASR x \(polishTargets.count) Polish) on \(resolvedVariant.rawValue)"
+            return report
+        } catch {
+            evalErrorBanner = error.localizedDescription
+            return nil
+        }
+    }
+
+    /// Evaluates a saved multi-clip corpus (`<evalSetDirectory>/user_cases` or `models/eval-corpus`) across all selected `(ASR x Polish)` models and updates `latestParetoChart`.
+    @discardableResult
+    public func runMultiModelEvalOnSavedEvalSet(
+        corpusDirectory: URL? = nil,
+        maxClips: Int? = nil
+    ) async -> VoxCorpusEvalReport? {
+        guard !isRunningEvalMatrix else { return nil }
+        let fm = FileManager.default
+        let resolvedCorpusDir: URL
+        if let corpusDirectory {
+            resolvedCorpusDir = corpusDirectory
+        } else {
+            let userCasesDir = evalSetDirectory.appendingPathComponent("user_cases", isDirectory: true)
+            let repoCorpusDir = aneRunner.ncnnModelsDirectory?.appendingPathComponent("eval-corpus", isDirectory: true)
+            if fm.fileExists(atPath: userCasesDir.appendingPathComponent("manifest.jsonl").path) {
+                resolvedCorpusDir = userCasesDir
+            } else if let repoCorpusDir,
+                      fm.fileExists(atPath: repoCorpusDir.appendingPathComponent("manifest.jsonl").path)
+            {
+                resolvedCorpusDir = repoCorpusDir
+            } else {
+                evalErrorBanner = "No saved eval set found yet. Save at least 1 utterance via 'Save to Local Eval Set' first."
+                return nil
+            }
+        }
+
+        let asrTargets = evalSelectedAsrTargets
+        let polishTargets = evalSelectedPolishTargets
+        guard !asrTargets.isEmpty, !polishTargets.isEmpty else {
+            evalErrorBanner = "Select at least 1 ASR model and 1 polish target."
+            return nil
+        }
+
+        let request = VoxCorpusEvalRequest(
+            corpusDir: resolvedCorpusDir.path,
+            maxClips: maxClips,
+            asrTargets: asrTargets,
+            polishTargets: polishTargets,
+            magpieConfig: evalWorkbenchConfig.magpie,
+            modelsDir: aneRunner.ncnnModelsDirectory?.path,
+            coremlDir: aneRunner.modelDirectory.path
+        )
+
+        isRunningEvalMatrix = true
+        evalErrorBanner = nil
+        let runner = aneRunner
+        defer { isRunningEvalMatrix = false }
+
+        do {
+            let report = try await Task.detached(priority: .userInitiated) {
+                try VoxEvalBridge.runCorpusMatrix(request, aneRunner: runner)
+            }.value
+            latestCorpusEvalReport = report
+            latestParetoChart = report.chart
+            evalStatusBanner = "Completed \(report.clipCount)-clip corpus matrix across \(report.pipelines.count) pipelines"
+            return report
+        } catch {
+            evalErrorBanner = error.localizedDescription
+            return nil
+        }
+    }
+
+    /// Exports standalone `benchmark-pareto.svg` and interactive `benchmark-pareto.html` via `vf_eval_render_pareto_chart`, optionally opening the HTML report.
+    @discardableResult
+    public func exportParetoChartArtifacts(
+        for chart: VoxParetoBenchmarkChart? = nil,
+        outputDirectory: URL? = nil,
+        openHTMLInBrowser: Bool = false
+    ) throws -> (svgURL: URL, htmlURL: URL) {
+        guard let targetChart = chart ?? latestParetoChart ?? debugCaptureStore.selectedRecord?.evalParetoChart else {
+            throw VoxCoreFFIError(
+                rawCode: VoxFFIStatus.invalidValue.rawValue,
+                detail: "No Pareto benchmark chart available to export"
+            )
+        }
+        let svgContent = try VoxEvalBridge.renderParetoChart(
+            targetChart,
+            metric: evalChartYMetric,
+            asInteractiveHTML: false
+        )
+        let htmlContent = try VoxEvalBridge.renderParetoChart(
+            targetChart,
+            metric: evalChartYMetric,
+            asInteractiveHTML: true
+        )
+
+        let outDir = outputDirectory ?? debugCaptureStore.storageDirectory
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+        let svgURL = outDir.appendingPathComponent("benchmark-pareto.svg", isDirectory: false)
+        let htmlURL = outDir.appendingPathComponent("benchmark-pareto.html", isDirectory: false)
+
+        try Data(svgContent.utf8).write(to: svgURL, options: .atomic)
+        try Data(htmlContent.utf8).write(to: htmlURL, options: .atomic)
+
+        lastExportedSvgURL = svgURL
+        lastExportedHtmlURL = htmlURL
+        evalStatusBanner = "Saved \(svgURL.lastPathComponent) and \(htmlURL.lastPathComponent)"
+        if openHTMLInBrowser {
+            NSWorkspace.shared.open(htmlURL)
+        }
+        return (svgURL, htmlURL)
+    }
+
+    /// Updates editable ground-truth `expectedTranscript` on `recordID`, recomputing live `100% - MER%`, `CER`, `WER`, `Zero-Edit`, and any matrix cells in `< 0.5 ms`.
+    public func updateExpectedTranscript(
+        for recordID: UUID,
+        expectedTranscript: String
+    ) {
+        guard let record = debugCaptureStore.records.first(where: { $0.id == recordID }),
+              !record.isSecureField
+        else {
+            return
+        }
+        let trimmedExpected = expectedTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let liveScore: VoxUtteranceEvalMetrics?
+        if trimmedExpected.isEmpty {
+            liveScore = nil
+        } else {
+            liveScore = try? VoxEvalBridge.scoreText(
+                VoxScoreTextRequest(
+                    hypothesis: record.polishedTranscript.isEmpty ? record.rawTranscript : record.polishedTranscript,
+                    expectedRef: trimmedExpected,
+                    rawTranscript: record.rawTranscript
+                )
+            )
+        }
+
+        var updatedReport = record.evalMatrixReport
+        var updatedChart = record.evalParetoChart
+        if var existingReport = updatedReport {
+            existingReport.expectedTranscript = trimmedExpected.isEmpty ? nil : trimmedExpected
+            for idx in existingReport.cells.indices {
+                if trimmedExpected.isEmpty {
+                    existingReport.cells[idx].metrics = nil
+                } else {
+                    existingReport.cells[idx].metrics = try? VoxEvalBridge.scoreText(
+                        VoxScoreTextRequest(
+                            hypothesis: existingReport.cells[idx].polishedTranscript,
+                            expectedRef: trimmedExpected,
+                            rawTranscript: existingReport.cells[idx].rawTranscript
+                        )
+                    )
+                }
+            }
+            let rebuiltChart = VoxParetoBenchmarkChart.fromUtteranceReport(existingReport)
+            updatedReport = existingReport
+            updatedChart = rebuiltChart
+            if debugCaptureStore.selectedRecord?.id == recordID {
+                latestUtteranceEvalReport = existingReport
+                latestParetoChart = rebuiltChart
+            }
+        }
+
+        debugCaptureStore.updateGroundTruth(
+            forRecordID: recordID,
+            expectedTranscript: expectedTranscript,
+            liveMetrics: liveScore,
+            updatedMatrixReport: updatedReport,
+            updatedChart: updatedChart
+        )
+    }
+
+    /// True when feedback packaging or HuggingFace upload must be blocked due to `Password Shield` / `isSecureField`.
+    public func isFeedbackBlockedBySecureShield(for record: DebugUtteranceRecord? = nil) -> Bool {
+        if debugCaptureStore.isPasswordShieldActive
+            || activeContextIsSecure
+            || hudSnapshot.secureLock
+            || lastObservedContext.isSecureField
+            || axInjector.simulatedSecureFieldOverride == true
+        {
+            return true
+        }
+        if let record, record.isSecureField {
+            return true
+        }
+        return false
+    }
+
+    /// Saves a non-secure captured utterance to `<evalSetDirectory>/user_cases/<case_id>/` as lossless `.flac` + redacted `case.json` + `manifest.jsonl`.
+    @discardableResult
+    public func saveFeedbackCaseForRecord(
+        _ recordID: UUID,
+        explicitCaseID: String? = nil
+    ) async -> VoxSavedEvalCaseReceipt? {
+        guard !isSavingFeedbackCase else { return nil }
+        guard let record = debugCaptureStore.records.first(where: { $0.id == recordID }) else {
+            return nil
+        }
+        if isFeedbackBlockedBySecureShield(for: record) {
+            feedbackErrorBanner = "Blocked by Password Shield: secure field utterances cannot be saved or uploaded."
+            return nil
+        }
+
+        let trimmedExpected = record.expectedTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedExpected = trimmedExpected.isEmpty
+            ? (record.polishedTranscript.isEmpty ? record.rawTranscript : record.polishedTranscript)
+            : trimmedExpected
+        let parsedTags = record.errorTags.compactMap(VoxFeedbackErrorTag.init(rawValue:))
+
+        let req = VoxSaveEvalCaseRequest(
+            evalSetDir: evalSetDirectory.path,
+            caseID: explicitCaseID,
+            isSecureField: record.isSecureField,
+            includeAppContext: record.includeAppContext,
+            dspPcm16k: [],
+            dspAudioPath: record.pipelineWavURL.path,
+            rawMicPcm16k: nil,
+            rawMicAudioPath: record.beanRawWavURL?.path,
+            rawTranscript: record.rawTranscript,
+            polishedOutput: record.polishedTranscript,
+            expectedExact: resolvedExpected,
+            errorTags: parsedTags,
+            notes: record.feedbackNotes,
+            lang: record.localeIdentifier,
+            contextProfile: VoxEvalContextProfile(
+                tag: record.contextProfile,
+                languageHint: record.languageHint,
+                selectedText: record.selectedText.isEmpty ? nil : record.selectedText
+            ),
+            appName: record.appName,
+            appID: record.appBundleID,
+            windowTitle: record.windowTitle,
+            cursorBefore: record.cursorBefore,
+            cursorAfter: record.cursorAfter,
+            selectedText: record.selectedText.isEmpty ? nil : record.selectedText,
+            screenContext: record.screenContext,
+            hotwords: lexiconStore.entries.map(\.canonical),
+            asrModelID: record.asrBackendUsed,
+            slmModelID: record.polishEngineUsed,
+            asrLatencyMs: record.asrLatencyMs,
+            polishLatencyMs: record.polishLatencyMs
+        )
+
+        isSavingFeedbackCase = true
+        feedbackErrorBanner = nil
+        defer { isSavingFeedbackCase = false }
+
+        do {
+            let receipt = try await Task.detached(priority: .userInitiated) {
+                try VoxEvalBridge.saveFeedbackCase(req)
+            }.value
+            debugCaptureStore.setSavedCaseReceipt(receipt, forRecordID: recordID)
+            feedbackStatusBanner = "Saved eval case \(receipt.caseID) (\(URL(fileURLWithPath: receipt.dspAudioPath).lastPathComponent))"
+            return receipt
+        } catch {
+            feedbackErrorBanner = error.localizedDescription
+            return nil
+        }
+    }
+
+    /// Uploads a non-secure feedback case to a private HuggingFace Dataset repo via `hf` CLI (`vf_eval_upload_hf_case_json`), saving locally first if needed.
+    @discardableResult
+    public func uploadFeedbackCaseToHuggingFaceForRecord(
+        _ recordID: UUID,
+        repoOverride: String? = nil
+    ) async -> VoxHfUploadReceipt? {
+        guard !isUploadingHfCase else { return nil }
+        guard let initialRecord = debugCaptureStore.records.first(where: { $0.id == recordID }) else {
+            return nil
+        }
+        if isFeedbackBlockedBySecureShield(for: initialRecord) {
+            feedbackErrorBanner = "Blocked by Password Shield: secure field utterances cannot be uploaded."
+            return nil
+        }
+
+        var targetCaseDirPath = initialRecord.savedCaseDir
+        if targetCaseDirPath == nil || !FileManager.default.fileExists(atPath: targetCaseDirPath!) {
+            guard let saved = await saveFeedbackCaseForRecord(recordID) else {
+                return nil
+            }
+            targetCaseDirPath = saved.caseDir
+        }
+        guard let validCaseDir = targetCaseDirPath else {
+            return nil
+        }
+
+        let resolvedRepo = repoOverride ?? evalWorkbenchConfig.hfDatasetRepo
+        isUploadingHfCase = true
+        feedbackErrorBanner = nil
+        defer { isUploadingHfCase = false }
+
+        do {
+            let caseURL = URL(fileURLWithPath: validCaseDir, isDirectory: true)
+            let receipt = try await Task.detached(priority: .userInitiated) {
+                try VoxEvalBridge.uploadFeedbackCaseToHuggingFace(
+                    caseDirectory: caseURL,
+                    repoOverride: resolvedRepo
+                )
+            }.value
+            debugCaptureStore.setHfUploadReceipt(receipt, forRecordID: recordID)
+            feedbackStatusBanner = "Uploaded \(receipt.caseID) to private dataset \(receipt.repoID)"
+            return receipt
+        } catch {
+            feedbackErrorBanner = error.localizedDescription
+            return nil
         }
     }
 

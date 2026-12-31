@@ -21,3 +21,4 @@ serde_json.workspace = true
 [target.'cfg(not(target_os = "ios"))'.dependencies]
 voxflow-asr.workspace = true
 voxflow-hw.workspace = true
+voxflow-eval.workspace = true

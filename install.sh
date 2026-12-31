@@ -57,7 +57,7 @@ Installs the latest VoxFlow GitHub release for this machine.
   Linux x86_64 without apt    voxflow-<tag>-linux-x86_64.tar.gz into ~/.local
 
 Environment:
-  VOXFLOW_VERSION         install this tag instead of the latest release (v0.1.13 or 0.1.13)
+  VOXFLOW_VERSION         install this tag instead of the latest release (v0.1.14 or 0.1.14)
   VOXFLOW_INSTALL_MODE    system or user (default: auto)
   VOXFLOW_INSTALL_METHOD  Linux only: deb or tarball (default: deb when dpkg and apt-get exist)
 EOF
