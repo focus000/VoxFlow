@@ -583,7 +583,16 @@ pub fn transcode_bytes_to_canonical_16k_wav(
             .and_then(|()| read_wav_16khz_mono(&tmp_wav));
         let _ = fs::remove_file(&tmp_in);
         let _ = fs::remove_file(&tmp_wav);
-        res?
+        match res {
+            Ok(decoded) => decoded,
+            Err(host_err) => {
+                if let Some(native_flac) = try_decode_native_16k_mono_flac(raw_bytes) {
+                    native_flac
+                } else {
+                    return Err(host_err);
+                }
+            }
+        }
     };
 
     let canonical_wav = encode_wav_bytes(

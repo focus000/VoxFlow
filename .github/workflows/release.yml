@@ -36,7 +36,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            aria2 build-essential cmake ninja-build pkg-config curl git zip file python3 clang dpkg-dev \
+            aria2 build-essential cmake ninja-build pkg-config curl git zip file flac python3 clang dpkg-dev \
             libasound2-dev libgtk-3-dev libwayland-dev libxtst-dev \
             libx11-dev libxfixes-dev libxext-dev libibus-1.0-dev libfcitx5core-dev \
             libfcitx5utils-dev libvulkan1 mesa-vulkan-drivers
